@@ -515,7 +515,8 @@ final class RosterModel {
         }
         looks = Dictionary(bots.map { ($0.id, $0.look) }, uniquingKeysWith: { first, _ in first })
         previews = Dictionary(bots.compactMap { bot in
-            bot.chat.map { (bot.id, ReplyFormat.preview(of: $0.preview)) }
+            // Hermes's notice of background work is the newest row while the bot answers it.
+            bot.chat.map { (bot.id, BackgroundNotice.preview($0.preview) ?? ReplyFormat.preview(of: $0.preview)) }
         }, uniquingKeysWith: { first, _ in first })
         for bot in bots where chats[bot.id] == nil { chats[bot.id] = newChat(for: bot) }
         if let pending = pendingNotificationBotID, !bots.isEmpty {

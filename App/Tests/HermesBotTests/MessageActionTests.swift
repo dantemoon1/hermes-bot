@@ -301,6 +301,26 @@ struct MessageActionTests {
         #expect(ChatModel.latestTurn(in: alone, shown: Transcript.items(from: alone))?.hadAttachments == true)
     }
 
+    /// Hermes's unmarked notice about background work may count as the person's turn on the
+    /// gateway (an older Hermes, or a batch header on a current one: see `isPersons`), so its
+    /// Undo could take the notice: neither Undo nor Retry is offered past one. A row the
+    /// gateway marked is no one's turn and leaves them on the person's message.
+    @Test func noUndoOrRetryPastHermesBackgroundNotice() {
+        let notice = "[IMPORTANT: Background process p1 completed normally (exit code 0).\nCommand: du -sh ~\nOutput:\n4G]"
+        let messages = [
+            ChatMessage(id: 1, role: "user", text: "how full is the disk?"),
+            ChatMessage(id: 2, role: "assistant", text: "Scanning."),
+            ChatMessage(id: 3, role: "user", text: notice),
+            ChatMessage(id: 4, role: "assistant", text: "4 GB."),
+        ]
+        #expect(ChatModel.latestTurn(in: messages, shown: Transcript.items(from: messages)) == nil)
+        // Once the person speaks again, their own message has the actions as before.
+        let after = messages + [ChatMessage(id: 5, role: "user", text: "thanks"), ChatMessage(id: 6, role: "assistant", text: "Anytime.")]
+        #expect(ChatModel.latestTurn(in: after, shown: Transcript.items(from: after))?.asked == 5)
+        let marked = [messages[0], messages[1], ChatMessage(id: 3, role: "user", text: notice, displayKind: "process_complete"), messages[3]]
+        #expect(ChatModel.latestTurn(in: marked, shown: Transcript.items(from: marked))?.asked == 1)
+    }
+
     /// Reactions that do not go leave the row as the gateway last said it was, not as an
     /// earlier pick that never went either.
     @Test func failedReactionsFallBackToWhatTheGatewayHas() async throws {

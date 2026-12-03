@@ -933,7 +933,10 @@ final class ChatModel {
     static func latestTurn(in messages: [ChatMessage], shown: [TranscriptItem]) -> LatestTurn? {
         guard let index = messages.lastIndex(where: { $0.isPersons && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
         let asked = messages[index]
-        guard let place = shown.firstIndex(where: { $0.id == TranscriptItem.user(id: asked.id, text: "").id }) else { return nil }
+        // The last turn must be shown as the person's. Hermes's unmarked notice of background
+        // work is counted as a turn here (`isPersons`), since a Hermes from before its session
+        // rules may count it and its undo would then take the notice: so no Undo or Retry past one.
+        guard let place = shown.firstIndex(where: { if case .user(asked.id, _) = $0 { true } else { false } }) else { return nil }
         let answer = shown[place...].last(where: { if case .bot = $0 { true } else { false } })
         let parts = SentParts(stored: asked.text)
         var answerID: Int?
@@ -1138,6 +1141,7 @@ final class ChatModel {
                         let receipt = try await live.client.send(text, in: live.chat, profile: bot.name, hidden: hidden)
                         arrived = true
                         took = true
+                        if !hidden { StarPrompt.shared.messageSent() }
                         // Not taken into the running turn, it gets a turn of its own. That turn
                         // may already have been seen to begin, before this receipt got here.
                         if receipt != .joined, thisSend == sendCount, turnsBegun == begunBefore { owesATurn = true }
@@ -1282,6 +1286,7 @@ final class ChatModel {
             accepted = true
             tell(true)
             staged = nil
+            if !hidden { StarPrompt.shared.messageSent() }
             // They went with it.
             roster.picturesWent(in: open)
             try Task.checkCancellation()
@@ -2033,6 +2038,9 @@ struct ChatView: View {
     /// How large the chat's words are, ⌘+ and ⌘− (kept on this Mac).
     @AppStorage(TextZoom.key) private var zoom = 1.0
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// How far down the chat what floats at its top right reaches, 0 with nothing there.
+    @State private var floatsTo: CGFloat = 0
 
     private static var scrollBarWidth: CGFloat {
         NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
@@ -2057,6 +2065,9 @@ struct ChatView: View {
                 let shownIDs = Set(items.map(\.id))
                 let placed = Dictionary(grouping: chat.notes.filter { $0.after.map(shownIDs.contains) ?? false }, by: { $0.after! })
                 let gone = chat.notes.filter { $0.after.map { !shownIDs.contains($0) } ?? false }
+                // Below the fade, and below what floats at the top right (the field for finding,
+                // the card asking for a star) where that reaches further.
+                let clearTop = max(Self.clearTop(isFinding), floatsTo > 0 ? floatsTo + 4 : 0)
                 ScrollViewReader { scroller in
                 ScrollView {
                     // Not lazy: what is shown is a page or a few of the chat's latest rows
@@ -2164,7 +2175,7 @@ struct ChatView: View {
                 // Where nothing floats over the chat: below the fade under the bot's name and
                 // above the message box. A page's line must be there for the page to send.
                 // The field for finding, while it is open, can reach below the fade.
-                .environment(\.chatClear, Self.clearTop(isFinding)...max(Self.clearTop(isFinding), pane.size.height - (chat.cannotSend ? 0 : composerHeight + 16)))
+                .environment(\.chatClear, clearTop...max(clearTop, pane.size.height - (chat.cannotSend ? 0 : composerHeight + 16)))
                 // Sending shows the message, wherever the chat had been scrolled to.
                 .onChange(of: chat.scrollCount) { position.scrollTo(edge: .bottom) }
                 // A question the bot is waiting on is brought into sight when it comes.
@@ -2223,22 +2234,33 @@ struct ChatView: View {
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    if isFinding {
-                        FindBar(
-                            query: $findQuery, count: finds.count,
-                            place: currentFind.flatMap { finds.firstIndex(of: $0) },
-                            asks: chat.findAsks,
-                            step: {
-                                currentFind = ChatFind.step($0, from: currentFind, in: finds)
-                                findJumps += 1
-                            },
-                            close: closeFind
-                        )
-                        // Beside the bot's name where there is room, under it where not.
-                        .padding(.top, (pane.size.width - pillWidth) / 2 >= FindBar.width + 16 + Self.scrollBarWidth + 8 ? 10 : 56)
-                        .padding(.trailing, 16 + Self.scrollBarWidth)
-                        .transition(.opacity)
+                    let asksForStar = StarPrompt.shared.isShowing && !isCovered
+                    let widest = max(isFinding ? FindBar.width : 0, asksForStar ? StarPromptCard.width : 0)
+                    VStack(alignment: .trailing, spacing: 8) {
+                        if isFinding {
+                            FindBar(
+                                query: $findQuery, count: finds.count,
+                                place: currentFind.flatMap { finds.firstIndex(of: $0) },
+                                asks: chat.findAsks,
+                                step: {
+                                    currentFind = ChatFind.step($0, from: currentFind, in: finds)
+                                    findJumps += 1
+                                },
+                                close: closeFind
+                            )
+                            .transition(.opacity)
+                        }
+                        if asksForStar {
+                            StarPromptCard(prompt: StarPrompt.shared)
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -6)))
+                        }
                     }
+                    // Beside the bot's name where there is room, under it where not.
+                    .padding(.top, (pane.size.width - pillWidth) / 2 >= widest + 16 + Self.scrollBarWidth + 8 ? 10 : 56)
+                    .padding(.trailing, 16 + Self.scrollBarWidth)
+                    // How far down what floats here reaches: a page's line must be below it.
+                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(Self.pane)).maxY }) { floatsTo = widest > 0 ? $0 : 0 }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: asksForStar)
                 }
                 }
             }
@@ -2348,14 +2370,14 @@ struct ChatView: View {
     }
 
     /// The blocks a message shows its words in, as its bubble lays them out. None for a
-    /// date or a line about tools used, which are not looked through.
+    /// date, a line about tools used or a notice of background work, which are not looked through.
     static func shownBlocks(of item: TranscriptItem, in chat: ChatModel) -> [StyledBlock]? {
         let text: String
         switch item {
         case .bot(_, let said): text = said
         // As the bubble has it: a stored message without what was attached.
         case .user(let id, let sent): text = id < 0 ? sent : chat.parts(of: sent).words
-        case .date, .activity: return nil
+        case .date, .activity, .notice: return nil
         }
         guard !text.isEmpty else { return nil }
         return chat.styled[item.id] ?? [StyledBlock(id: 0, kind: .paragraph, raw: text, text: AttributedString(text))]
@@ -2365,7 +2387,7 @@ struct ChatView: View {
     private func look(of item: TranscriptItem, in chat: ChatModel) -> RowLook {
         var look = RowLook(zoom: TextZoom.clamped(zoom))
         switch item {
-        case .date, .activity:
+        case .date, .activity, .notice:
             return look
         case .bot(let id, let text):
             look.reactions = chat.reactions[id] ?? []
@@ -2566,6 +2588,24 @@ struct MessageRow: View, Equatable {
                 .lineLimit(1)
                 .padding(.top, 4)
                 .padding(.bottom, -4)
+        case .notice(_, let notice):
+            // Hermes telling the bot its background work moved on: a quiet line, as Hermes's
+            // own app shows it, never the person's bubble. The command it ran is on hover.
+            HStack(spacing: 5) {
+                Text(notice.summary)
+                    .lineLimit(1)
+                if let command = notice.command {
+                    Text("·")
+                    Text(verbatim: ShownText.visible(command, oneLine: true))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(theme.secondaryText)
+            .frame(maxWidth: 560)
+            .help(notice.command.map { ShownText.visible($0, oneLine: true) } ?? "")
         case .bot(let id, let text):
             WithActions(
                 text: text, isLeading: true,
@@ -2773,8 +2813,6 @@ struct ReplyPart: View, Equatable {
             // A view of its own for each file: what one fetched is never shown for another
             // whose name took its place.
             HandedFile(path: block.raw, bot: bot, roster: roster, isSettled: isSettled)
-                // Its card is the same size however large the words are.
-                .lineSpacing(4)
                 .id(block.raw)
         case .page:
             InlinePage(path: block.raw, bot: bot, roster: roster, chat: chat, key: ChatModel.pageKey(itemID, block.id), isSettled: isSettled)

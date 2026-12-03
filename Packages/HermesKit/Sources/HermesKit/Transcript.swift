@@ -8,6 +8,8 @@ public enum TranscriptItem: Sendable, Equatable, Identifiable {
     case bot(id: Int, text: String)
     /// Work the bot did between messages, as the names of the tools it used, in order.
     case activity(id: Int, tools: [String])
+    /// Hermes telling the bot about its background work, stored as a message from the person.
+    case notice(id: Int, notice: BackgroundNotice)
 
     public var id: String {
         switch self {
@@ -15,6 +17,7 @@ public enum TranscriptItem: Sendable, Equatable, Identifiable {
         case .user(let id, _): "user-\(id)"
         case .bot(let id, _): "bot-\(id)"
         case .activity(let id, _): "activity-\(id)"
+        case .notice(let id, _): "notice-\(id)"
         }
     }
 }
@@ -61,7 +64,12 @@ public enum Transcript {
                 guard !text.isEmpty, !message.isHidden else { continue }
                 flushTools()
                 stamp(message.date)
-                items.append((.user(id: message.id, text: text), message.date))
+                // Hermes's notice about background work is not the person's either.
+                if let notice = BackgroundNotice.read(text, kind: message.displayKind) {
+                    items.append((.notice(id: message.id, notice: notice), message.date))
+                } else {
+                    items.append((.user(id: message.id, text: text), message.date))
+                }
             case "assistant":
                 if silence.contains(text) {
                     // A turn the bot chose to keep quiet shows nothing, its work included.

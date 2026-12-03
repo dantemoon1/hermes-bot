@@ -27,6 +27,8 @@ struct InlinePage: View {
     /// with why said on it.
     @State private var showsCard = false
     @State private var why = "This page can't be shown here."
+    /// The gateway said the page's file is not there.
+    @State private var isGone = false
     /// As the page says it is, once it has said.
     @State private var height: CGFloat?
     @State private var partMissing = false
@@ -60,7 +62,7 @@ struct InlinePage: View {
         let theme = Theme(scheme)
         VStack(alignment: .leading, spacing: 6) {
             if showsCard {
-                HandedFile(path: path, bot: bot, roster: roster, isSettled: isSettled, why: why)
+                HandedFile(path: path, bot: bot, roster: roster, isSettled: isSettled, why: why, isGone: isGone)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ZStack {
@@ -196,6 +198,9 @@ struct InlinePage: View {
             } catch is CancellationError {
             } catch {
                 why = HandedFile.text(for: error)
+                // Only the page's own file: a file beside it that is missing is passed over
+                // (`PageFiles.fetch`), so a 404 here is the page itself.
+                isGone = HandedFile.isGone(error)
                 showsCard = true
                 if wanted > 0 { chat?.pageWasRead(at: key, well: false) }
             }

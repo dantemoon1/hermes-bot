@@ -12,7 +12,7 @@ Not affiliated with Nous Research.
 ## What it does
 
 - Your bots in a sidebar, each with its own face and one permanent chat. A blue dot when one has said something new, even a routine that ran on its own.
-- Replies arrive word by word and are laid out properly: lists, tables, code.
+- Replies arrive word by word and are laid out properly: lists, tables, code. Hermes's notes about a bot's background jobs show as one quiet line, not as a message from you.
 - Bots can draw in the chat. A bot writes a small HTML page (a chart, a widget) and it shows inside its reply, in the app's colours, with no network access at all. Click a button in one and the bot can update it.
 - Send files and pictures; bots hand files and pictures back.
 - When a bot needs you mid-task (may it run a command, a question, a password it needs), it asks in the chat and you answer there. If you're in another chat or the app is in the background, the bot's row says it's waiting and you get a notification. In Settings you choose how often your bots ask before a risky step: every time, only for risky things, or never.
