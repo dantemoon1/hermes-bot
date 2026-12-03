@@ -32,7 +32,11 @@ public struct ChatMessage: Sendable, Identifiable, Equatable, Decodable {
     public var isHidden: Bool { displayKind == "hidden" }
 
     /// Something the person said: a user row the gateway counts as a turn of theirs, as its
-    /// own undo does. A row of any other kind (a hidden turn, a notice) is not.
+    /// own undo does. A row of any other kind (a hidden turn, a notice the gateway marked) is
+    /// not. Hermes's notice of background work left unmarked is counted, though it is not shown
+    /// as theirs (`BackgroundNotice`): a current Hermes passes over it, but one before its
+    /// session rules may count it, and then its undo would take the notice rather than the
+    /// message, so Undo and Retry are not offered past one (`ChatModel.latestTurn`).
     public var isPersons: Bool {
         role == "user" && ((displayKind ?? "").isEmpty || displayKind == "steer")
     }

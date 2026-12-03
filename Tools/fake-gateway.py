@@ -8,6 +8,8 @@
     python3 Tools/fake-gateway.py 9120 unsaved   # a description or soul is answered as not saved
     python3 Tools/fake-gateway.py 9149 long      # the main bot's chat holds 500 mixed messages, and
                                                  # "long" in a message gets a long reply streamed fast
+    python3 Tools/fake-gateway.py 9149 notice    # the main bot's chat ends with Hermes's notice of a  
+                                                 # background job, stored as the person's message
     (in any mode, a message saying "ask me approve", "ask me clarify secret", … gets questions: see REQUESTS)
     HERMES_URL=127.0.0.1:9119 HERMES_TOKEN=demo swift run HermesBot
 
@@ -1902,6 +1904,24 @@ if __name__ == "__main__":
         APPROVAL_MODES["garden"] = "smart"
     if BUSY_MODE == "long":
         CHATS["chat-main"] = long_chat()
+        changed("chat-main")
+    if BUSY_MODE == "notice":
+        # A job the bot left running in the background finished, and Hermes told it so with a
+        # notice stored as the person's message (agent/completion_notices/rendering.py).
+        rows, last = CHATS["chat-main"], CHATS["chat-main"][-1]
+        stamp = last["timestamp"]
+        for offset, (role, gap, content, tools) in enumerate((
+            ("user", 600, "can you check the garden sensor log for the week?", None),
+            ("assistant", 5, "I'm reading the log now. It's a big file, so it'll take a minute.", ["terminal"]),
+            ("user", 70, "[IMPORTANT: Background process proc_5e1f0a completed normally (exit code 0).\n"
+                         "Command: grep -c 'dry' ~/garden/sensors-week.log\nOutput:\n14]", None),
+            ("assistant", 4, "The sensors read **dry** 14 times this week, all in bed C. It needs more water.", None),
+        )):
+            stamp += gap
+            row = {"id": last["id"] + offset + 1, "role": role, "content": content, "timestamp": stamp}
+            if tools:
+                row["tool_calls"] = [{"function": {"name": name, "arguments": "{}"}} for name in tools]
+            rows.append(row)
         changed("chat-main")
     REDIRECT_TO = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     if BUSY_MODE.endswith("+late-ready"):

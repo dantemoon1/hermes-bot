@@ -20,6 +20,9 @@ struct HandedFile: View {
     var isOwn = false
     /// Why it is shown as a file, when it was to have been shown as something else.
     var why: String?
+    /// The gateway said the file is not there (deleted since, as Hermes does to its scratch
+    /// folder): there is nothing to save, so no Save is offered.
+    var isGone = false
     /// On screen, or near it. A picture far up a long chat is not fetched until it is.
     @State private var isInSight = false
     @State private var picture: NSImage?
@@ -29,6 +32,8 @@ struct HandedFile: View {
     @State private var problem: String?
     @State private var isSaving = false
     @State private var saved = false
+    /// Found gone here, by fetching it to show or to save.
+    @State private var foundGone = false
     @Environment(\.colorScheme) private var scheme
 
     private var name: String { ReplyFormat.name(of: path) }
@@ -84,6 +89,7 @@ struct HandedFile: View {
             } catch is CancellationError {
             } catch {
                 problem = Self.text(for: error)
+                foundGone = Self.isGone(error)
                 showsCard = true
             }
         }
@@ -132,24 +138,31 @@ struct HandedFile: View {
                     .foregroundStyle(theme.secondaryText)
                     .lineLimit(2)
             }
-            Spacer(minLength: 8)
-            WhenHovered { isHovered in
-                Button(action: save) {
-                    Text(isSaving ? "Saving…" : "Save")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(theme.text)
-                        .padding(.horizontal, 11)
-                        .frame(height: 26)
-                        .background(isHovered ? theme.raisedHover : theme.raised, in: Capsule())
-                        .overlay(Capsule().strokeBorder(theme.hairline))
+            if !isGone, !foundGone {
+                Spacer(minLength: 8)
+                WhenHovered { isHovered in
+                    Button(action: save) {
+                        Text(isSaving ? "Saving…" : "Save")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.text)
+                            .padding(.horizontal, 11)
+                            .frame(height: 26)
+                            .background(isHovered ? theme.raisedHover : theme.raised, in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.hairline))
+                    }
                 }
+                .buttonStyle(.plain)
+                .disabled(isSaving || !isSettled)
+                .help("Save to Downloads")
             }
-            .buttonStyle(.plain)
-            .disabled(isSaving || !isSettled)
-            .help("Save to Downloads")
         }
+        // Not the reply's own line spacing, which it sits inside: a note of two lines
+        // then spilled out of the card. It grows for such a note rather than cutting it.
+        .lineSpacing(0)
         .padding(.horizontal, 10)
-        .frame(width: 320, height: 50)
+        .padding(.vertical, 8)
+        .frame(width: 320, alignment: .leading)
+        .frame(minHeight: 50)
         .background(theme.codeBlock, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.bubbleEdge))
         .accessibilityElement(children: .combine)
@@ -175,6 +188,7 @@ struct HandedFile: View {
                 problem = "Couldn't save it: \(error.localizedDescription)"
             } catch {
                 problem = Self.text(for: error)
+                foundGone = Self.isGone(error)
             }
         }
     }
@@ -229,6 +243,12 @@ struct HandedFile: View {
             safe = kind.isEmpty || kind.utf8.count > 20 ? String(safe.dropLast()) : String(base.dropLast()) + "." + kind
         }
         return safe.isEmpty ? "File" : safe
+    }
+
+    /// Whether the gateway said the file is not there.
+    static func isGone(_ error: any Error) -> Bool {
+        if case GatewayError.rejected(code: 404, _) = error { return true }
+        return false
     }
 
     static func text(for error: any Error) -> String {

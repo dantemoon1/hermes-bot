@@ -23,6 +23,10 @@ struct FilesTests {
         let gone = GatewayError.rejected(code: 404, message: "This file is no longer on the gateway.")
         await #expect(throws: gone) { try await roster.file(at: "/demo/missing.png", from: bot) }
         #expect(HandedFile.text(for: gone) == "This file is no longer on the gateway.")
+        // Gone, so the card offers no Save; any other failure still may be tried again.
+        #expect(HandedFile.isGone(gone))
+        #expect(!HandedFile.isGone(GatewayError.rejected(code: 403, message: "")))
+        #expect(!HandedFile.isGone(GatewayError.notConnected))
         // Asked for again, what was fetched is handed back whole: its kind and name too.
         #expect(try await roster.file(at: "/demo/beds.png", from: bot) == picture)
         // Once the bot has answered again, the file is fetched afresh: it may have been

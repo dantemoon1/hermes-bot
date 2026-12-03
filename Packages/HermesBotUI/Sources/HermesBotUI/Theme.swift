@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The app's colours. Neutral greys only: avatars carry the colour.
+/// The app's colours. Mostly neutral greys: avatars carry the colour, with a few small accents.
 public struct Theme: Sendable {
     public let sidebar: Color
     public let canvas: Color
@@ -30,6 +30,8 @@ public struct Theme: Sendable {
     /// The dot on a bot that has said something not yet read: the one colour outside the
     /// avatars, as in the reference.
     public let unread: Color
+    /// The star on the card asking for a star on GitHub.
+    public let star: Color
     public let text: Color
     public let secondaryText: Color
     /// Behind each place a find in the chat turned up: a quiet grey, no colour.
@@ -62,6 +64,7 @@ public struct Theme: Sendable {
         raisedHover = Color(hex: dark ? 0x3A3A3A : 0xE6E6E6)
         hover = dark ? .white.opacity(0.07) : .black.opacity(0.05)
         unread = Color(hex: dark ? 0x4C8DF6 : 0x2F7BF5)
+        star = Color(hex: dark ? 0xF5C542 : 0xE8A800)
         hairline = dark ? .white.opacity(0.08) : .black.opacity(0.08)
         text = Color(hex: dark ? 0xF2F2F2 : 0x141414)
         secondaryText = Color(hex: dark ? 0x8C8C8C : 0x6E6E6E)
