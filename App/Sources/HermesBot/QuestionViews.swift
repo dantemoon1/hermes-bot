@@ -11,8 +11,8 @@ import SwiftUI
 /// what is being typed in the message box never lands in it, and Return there never answers.
 struct QuestionCard: View {
     let asked: ChatQuestions.Asked
-    let bot: Bot
-    let look: AvatarLook
+    let target: ChatTarget
+    let look: AvatarLook?
     let gatewayName: String
     let chat: ChatModel
     /// This card answers the shortcuts for allowing and denying: it is the first approval
@@ -20,28 +20,62 @@ struct QuestionCard: View {
     let takesShortcuts: Bool
     @Environment(\.colorScheme) private var scheme
 
+    init(
+        asked: ChatQuestions.Asked,
+        target: ChatTarget,
+        look: AvatarLook?,
+        gatewayName: String,
+        chat: ChatModel,
+        takesShortcuts: Bool
+    ) {
+        self.asked = asked
+        self.target = target
+        self.look = look
+        self.gatewayName = gatewayName
+        self.chat = chat
+        self.takesShortcuts = takesShortcuts
+    }
+
+    init(
+        asked: ChatQuestions.Asked,
+        bot: Bot,
+        look: AvatarLook,
+        gatewayName: String,
+        chat: ChatModel,
+        takesShortcuts: Bool
+    ) {
+        self.init(
+            asked: asked,
+            target: ChatTarget(bot),
+            look: look,
+            gatewayName: gatewayName,
+            chat: chat,
+            takesShortcuts: takesShortcuts
+        )
+    }
+
     var body: some View {
         let theme = Theme(scheme)
         Group {
             switch asked.question.kind {
             case .approval(let approval):
-                ApprovalCard(asked: asked, approval: approval, bot: bot, takesShortcuts: takesShortcuts) { chat.questions.answer(asked.instance, with: $0, for: bot) }
+                ApprovalCard(asked: asked, approval: approval, target: target, takesShortcuts: takesShortcuts) { chat.questions.answer(asked.instance, with: $0, for: target) }
             case .clarify:
                 // Asked in the panel over the message box, not here.
                 EmptyView()
             case .secret(let name, let prompt):
-                SecretCard(asked: asked, name: name, prompt: prompt, bot: bot, look: look, gatewayName: gatewayName) { chat.questions.answer(asked.instance, with: $0, for: bot) }
+                SecretCard(asked: asked, name: name, prompt: prompt, target: target, look: look, gatewayName: gatewayName) { chat.questions.answer(asked.instance, with: $0, for: target) }
             case .sudo(let command):
-                SudoCard(asked: asked, command: command, bot: bot, look: look, gatewayName: gatewayName) { chat.questions.answer(asked.instance, with: $0, for: bot) }
+                SudoCard(asked: asked, command: command, target: target, look: look, gatewayName: gatewayName) { chat.questions.answer(asked.instance, with: $0, for: target) }
             case .connection(let connection):
-                ConnectionCard(asked: asked, connection: connection, bot: bot, look: look, gatewayName: gatewayName,
+                ConnectionCard(asked: asked, connection: connection, target: target, look: look, gatewayName: gatewayName,
                                mayAct: { chat.questions.mayAct(asked.instance) },
-                               retry: { chat.questions.retry(asked.instance, row: $0, for: bot) },
+                               retry: { chat.questions.retry(asked.instance, row: $0, for: target) },
                                opened: { chat.questions.opened(asked.instance, row: $0) },
                                askedFields: chat.questions.fields(of: connection.opID),
                                draft: { chat.questions.draft(of: connection.opID, row: $0, field: $1) },
                                setDraft: { chat.questions.setDraft($2, of: connection.opID, row: $0, field: $1) },
-                               clearDrafts: { chat.questions.clearDrafts(of: connection.opID, row: $0) }) { chat.questions.respond(asked.instance, with: $0, for: bot) }
+                               clearDrafts: { chat.questions.clearDrafts(of: connection.opID, row: $0) }) { chat.questions.respond(asked.instance, with: $0, for: target) }
             }
         }
         .padding(14)
@@ -116,15 +150,19 @@ enum CardParts {
     }
 
     /// The bot's own words, said to be the bot's.
-    static func botSays(_ bot: Bot, _ words: String, _ theme: Theme) -> some View {
+    static func botSays(_ target: ChatTarget, _ words: String, _ theme: Theme) -> some View {
         // A few lines at most: a bot's words cannot push what the card is about out of sight.
-        (Text(verbatim: "\(bot.title) says: ").fontWeight(.medium) + Text(verbatim: "“\(ShownText.visible(words, oneLine: false, prose: true))”"))
+        (Text(verbatim: "\(target.speakerTitle) says: ").fontWeight(.medium) + Text(verbatim: "“\(ShownText.visible(words, oneLine: false, prose: true))”"))
             .font(.system(size: 12))
             .foregroundStyle(theme.secondaryText)
             .lineLimit(5)
             .truncationMode(.tail)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    static func botSays(_ bot: Bot, _ words: String, _ theme: Theme) -> some View {
+        botSays(ChatTarget(bot), words, theme)
     }
 
     static func note(_ symbol: String, _ text: String, _ theme: Theme) -> some View {
@@ -213,7 +251,7 @@ struct Countdown: View {
 private struct ApprovalCard: View {
     let asked: ChatQuestions.Asked
     let approval: Approval
-    let bot: Bot
+    let target: ChatTarget
     let takesShortcuts: Bool
     let answer: (QuestionAnswer) -> Void
     @State private var isGivingReason = false
@@ -244,7 +282,7 @@ private struct ApprovalCard: View {
                 CardParts.note("exclamationmark.triangle", risk, theme)
             }
             if let description = approval.description, description != subject {
-                CardParts.botSays(bot, description, theme)
+                CardParts.botSays(target, description, theme)
             }
             if let problem = asked.problem {
                 CardParts.note("exclamationmark.circle", problem, theme)
@@ -410,8 +448,8 @@ private struct SecretCard: View {
     let asked: ChatQuestions.Asked
     let name: String
     let prompt: String
-    let bot: Bot
-    let look: AvatarLook
+    let target: ChatTarget
+    let look: AvatarLook?
     let gatewayName: String
     let answer: (QuestionAnswer) -> Bool
     @State private var value = ""
@@ -428,11 +466,11 @@ private struct SecretCard: View {
                         Spacer(minLength: 6)
                         CardParts.tag("Secret", theme)
                     }
-                    RequestedBy(bot: bot, look: look, place: "Saved on", gatewayName: gatewayName)
+                    RequestedBy(target: target, look: look, place: "Saved on", gatewayName: gatewayName)
                 }
             }
             if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                CardParts.botSays(bot, prompt, theme)
+                CardParts.botSays(target, prompt, theme)
             }
             SecretField(placeholder: name.isEmpty ? "Value" : "Paste value for \(ShownText.visible(name, oneLine: true))", value: $value, canReveal: true, submit: send)
             CardParts.note("shield", "Goes only to \(gatewayName). Not kept in this app or this chat.", theme)
@@ -464,8 +502,8 @@ private struct SecretCard: View {
 private struct SudoCard: View {
     let asked: ChatQuestions.Asked
     let command: String
-    let bot: Bot
-    let look: AvatarLook
+    let target: ChatTarget
+    let look: AvatarLook?
     let gatewayName: String
     let answer: (QuestionAnswer) -> Bool
     @State private var value = ""
@@ -478,7 +516,7 @@ private struct SudoCard: View {
             CardParts.well(theme) {
                 VStack(alignment: .leading, spacing: 5) {
                     CardParts.code(command.isEmpty ? "(no command given)" : command, theme)
-                    RequestedBy(bot: bot, look: look, place: "Runs on", gatewayName: gatewayName)
+                    RequestedBy(target: target, look: look, place: "Runs on", gatewayName: gatewayName)
                 }
             }
             SecretField(placeholder: "Password", value: $value, canReveal: false, submit: send)
@@ -514,8 +552,8 @@ private struct SudoCard: View {
 struct ConnectionCard: View {
     let asked: ChatQuestions.Asked
     let connection: ConnectionRequest
-    let bot: Bot
-    let look: AvatarLook
+    let target: ChatTarget
+    let look: AvatarLook?
     let gatewayName: String
     let mayAct: () -> Bool
     let retry: (String) -> Bool
@@ -542,10 +580,10 @@ struct ConnectionCard: View {
         let isDirectory = connection.suggested != nil && targets.isEmpty
         VStack(alignment: .leading, spacing: 10) {
             CardParts.header("link", title, waits: nil, since: asked.asked, until: connection.deadline, theme)
-            RequestedBy(bot: bot, look: look, place: "On", gatewayName: gatewayName)
+            RequestedBy(target: target, look: look, place: "On", gatewayName: gatewayName)
             if isDirectory {
                 // The directory card: every app the gateway can connect. This app has no such list.
-                CardParts.note("info.circle", "\(bot.title) wants to show the apps you can connect. Hermes Bot can't list them here yet; connect them in Hermes's own app, then press Continue.", theme)
+                CardParts.note("info.circle", "\(target.speakerTitle) wants to show the apps you can connect. Hermes Bot can't list them here yet; connect them in Hermes's own app, then press Continue.", theme)
                 if let suggested = connection.suggested, !suggested.isEmpty {
                     CardParts.note("star", "Suggested: " + suggested.map { ShownText.visible($0, oneLine: true) }.joined(separator: ", "), theme)
                 }
@@ -791,7 +829,7 @@ struct ConnectionCard: View {
                 CardParts.note("exclamationmark.triangle", "Hermes didn't say where this comes from, so it can't be installed from here.", theme)
             }
             // The bot by its name, not its id on the gateway.
-            let into = source.targetProfile.map { "Installs into \($0 == bot.name ? bot.title : ShownText.visible($0, oneLine: true))" }
+            let into = source.targetProfile.map { "Installs into \($0 == self.target.profile ? self.target.speakerTitle : ShownText.visible($0, oneLine: true))" }
             let platforms = source.platforms.isEmpty ? nil : "For " + source.platforms.map(Self.platform).joined(separator: ", ")
             let line = [into, platforms].compactMap { $0 }.joined(separator: " · ")
             if !line.isEmpty {
@@ -989,8 +1027,8 @@ struct ConnectionCard: View {
 
 /// "Requested by [face] Bot · Saved on Gateway"
 private struct RequestedBy: View {
-    let bot: Bot
-    let look: AvatarLook
+    let target: ChatTarget
+    let look: AvatarLook?
     let place: String
     let gatewayName: String
     @Environment(\.colorScheme) private var scheme
@@ -999,8 +1037,14 @@ private struct RequestedBy: View {
         let theme = Theme(scheme)
         HStack(spacing: 5) {
             Text("Requested by").foregroundStyle(theme.secondaryText)
-            BotAvatar(look, size: 13)
-            Text(bot.title).foregroundStyle(theme.text)
+            if let look {
+                BotAvatar(look, size: 13)
+            } else {
+                Image(systemName: "bubble.left")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            Text(target.speakerTitle).foregroundStyle(theme.text)
             Text("·").foregroundStyle(theme.secondaryText)
             Text(place).foregroundStyle(theme.secondaryText)
             Text(gatewayName).foregroundStyle(theme.text).lineLimit(1).truncationMode(.middle)
@@ -1058,9 +1102,20 @@ struct QuestionLine: View {
 struct ClarifyPanel: View {
     let asked: ChatQuestions.Asked
     let clarify: Clarify
-    let bot: Bot
+    let target: ChatTarget
     let questions: ChatQuestions
     @Environment(\.colorScheme) private var scheme
+
+    init(asked: ChatQuestions.Asked, clarify: Clarify, target: ChatTarget, questions: ChatQuestions) {
+        self.asked = asked
+        self.clarify = clarify
+        self.target = target
+        self.questions = questions
+    }
+
+    init(asked: ChatQuestions.Asked, clarify: Clarify, bot: Bot, questions: ChatQuestions) {
+        self.init(asked: asked, clarify: clarify, target: ChatTarget(bot), questions: questions)
+    }
 
     var body: some View {
         let theme = Theme(scheme)
@@ -1069,7 +1124,7 @@ struct ClarifyPanel: View {
         let question = clarify.questions[place]
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Text("\(bot.title) asks")
+                Text("\(target.speakerTitle) asks")
                     .font(.system(size: 12.5))
                     .foregroundStyle(theme.secondaryText)
                 Spacer()
@@ -1077,7 +1132,7 @@ struct ClarifyPanel: View {
                     Countdown(until: asked.asked.addingTimeInterval(Double(waits.components.seconds)))
                 }
                 WhenHovered { isHovered in
-                    Button { questions.answer(asked.instance, with: .skipped, for: bot) } label: {
+                    Button { questions.answer(asked.instance, with: .skipped, for: target) } label: {
                         Text("Cancel")
                             .font(.system(size: 12.5))
                             .foregroundStyle(isHovered ? theme.text : theme.secondaryText)

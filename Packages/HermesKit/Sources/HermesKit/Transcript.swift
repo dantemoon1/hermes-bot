@@ -10,6 +10,8 @@ public enum TranscriptItem: Sendable, Equatable, Identifiable {
     case activity(id: Int, tools: [String])
     /// Hermes telling the bot about its background work, stored as a message from the person.
     case notice(id: Int, notice: BackgroundNotice)
+    /// What another bot said to this one, stored as a message from the person.
+    case fromBot(id: Int, message: BotMessage)
 
     public var id: String {
         switch self {
@@ -18,6 +20,7 @@ public enum TranscriptItem: Sendable, Equatable, Identifiable {
         case .bot(let id, _): "bot-\(id)"
         case .activity(let id, _): "activity-\(id)"
         case .notice(let id, _): "notice-\(id)"
+        case .fromBot(let id, _): "frombot-\(id)"
         }
     }
 }
@@ -67,6 +70,10 @@ public enum Transcript {
                 // Hermes's notice about background work is not the person's either.
                 if let notice = BackgroundNotice.read(text, kind: message.displayKind) {
                     items.append((.notice(id: message.id, notice: notice), message.date))
+                } else if message.id >= 0, let said = BotMessage.read(text), !said.words.isEmpty {
+                    // Nor is what another bot said to this one. One of ours still on its way
+                    // is the words as typed, whatever they say.
+                    items.append((.fromBot(id: message.id, message: said), message.date))
                 } else {
                     items.append((.user(id: message.id, text: text), message.date))
                 }

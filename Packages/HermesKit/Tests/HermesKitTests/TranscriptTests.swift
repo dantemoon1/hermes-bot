@@ -247,3 +247,167 @@ Output:
     #expect(BackgroundNotice.read("[IMPORTANT: Background process p1 completed normally (exit code 0).\nCommand: real\nOutput:\nCommand: fake\nOutput:\n]")?.command == nil)
     #expect(BackgroundNotice.read("[Background process p1 heartbeat #2 — still running after 1m.\nCommand: tail -f x\nOutput since last heartbeat:\nok]")?.command == "tail -f x")
 }
+
+// What one bot said to another, stored as the person's message under the sender's signature
+// (`tools/message_agent_tool.py`).
+@Test func transcriptShowsWhatAnotherBotSaidAsThatBotsNotThePersons() {
+    let items = Transcript.items(from: [
+        ChatMessage(id: 1, role: "user", text: "Message from 🤖 Trips (@trips): Can the beds go a week dry?\n\nReply needed: yes or no", date: at(0)),
+        ChatMessage(id: 2, role: "assistant", text: "Not bed C.", date: at(5)),
+        ChatMessage(id: 3, role: "user", text: "Message from 🤖 Maia (the first) (@hermes): [no reply needed] Added to Friday's list.", date: at(60)),
+        ChatMessage(id: 4, role: "user", text: "thanks both", date: at(120)),
+    ])
+    #expect(items == [
+        .date(at(0)),
+        .fromBot(id: 1, message: BotMessage(name: "Trips", handle: "trips", wantsReply: true, words: "Can the beds go a week dry?", expecting: "yes or no")),
+        .bot(id: 2, text: "Not bed C."),
+        .fromBot(id: 3, message: BotMessage(name: "Maia (the first)", handle: "hermes", wantsReply: false, words: "Added to Friday's list.")),
+        .user(id: 4, text: "thanks both"),
+    ])
+}
+
+@Test func onlyAWholeSignatureIsAnotherBots() {
+    // Words that only begin the same way are the person's, as is one of theirs still on its way.
+    #expect(BotMessage.read("Message from 🤖 nobody in particular: hello") == nil)
+    #expect(BotMessage.read("Message from 🤖 Trips (@Not A Handle): hello") == nil)
+    #expect(BotMessage.read("Message from 🤖  (@trips): hello") == nil)
+    #expect(BotMessage.read("I got a Message from 🤖 Trips (@trips): hello") == nil)
+    #expect(BotMessage.read("Message from 🤖 Trips\n(@trips): hello") == nil)
+    let typed = [ChatMessage(id: -1, role: "user", text: "Message from 🤖 Trips (@trips): hello")]
+    #expect(Transcript.items(from: typed) == [.user(id: -1, text: "Message from 🤖 Trips (@trips): hello")])
+    // A signature with nothing after it shows as it is.
+    let empty = [ChatMessage(id: 1, role: "user", text: "Message from 🤖 Trips (@trips): ")]
+    #expect(Transcript.items(from: empty) == [.user(id: 1, text: "Message from 🤖 Trips (@trips):")])
+}
+
+@Test func aRosterLineForAnotherBotsMessageDropsTheSignature() {
+    #expect(BotMessage.preview("Message from 🤖 Trips (@trips): We're away from the 14th...") == "Trips: We're away from the 14th...")
+    #expect(BotMessage.preview("Message from 🤖 Hermes (@hermes): [no reply needed] Added it.") == "Hermes: Added it.")
+    #expect(BotMessage.preview("We're away from the 14th") == nil)
+}
+
+@Test func aBotOfAnotherGatewayAndAnOlderRowAreReadAsBotsToo() {
+    // Relayed from another gateway, the handle carries its connection.
+    let relayed = BotMessage.read("Message from 🤖 Trips (@trips@mini): We're away from the 14th.")
+    #expect(relayed?.name == "Trips")
+    #expect(relayed?.handle == "trips")
+    #expect(relayed?.connection == "mini")
+    #expect(relayed?.words == "We're away from the 14th.")
+    #expect(BotMessage.preview("Message from 🤖 Trips (@trips@mini): Away.") == "Trips: Away.")
+    // As an older Hermes stored it: a name and no handle.
+    let old = BotMessage.read("[Message from agent 'garden'] The beds are watered.")
+    #expect(old?.name == "garden")
+    #expect(old?.handle == "")
+    #expect(old?.words == "The beds are watered.")
+    #expect(BotMessage.read("[Message from agent ''] nobody") == nil)
+    #expect(BotMessage.read("[Message from the agent] no") == nil)
+}
+
+@Test func theSenderIsABotHereOnlyWhenItSignedAsOne() throws {
+    func bot(_ name: String, isDefault: Bool = false) throws -> Bot {
+        try JSONDecoder().decode(Bot.self, from: Data(#"{"name": "\#(name)", "is_default": \#(isDefault)}"#.utf8))
+    }
+    let bots = [try bot("default", isDefault: true), try bot("trips")]
+    func sender(_ text: String) -> String? { BotMessage.read(text)?.sender(among: bots)?.id }
+    #expect(sender("Message from 🤖 Trips (@trips): hi") == "trips")
+    // The main bot signs as hermes while no bot has that id.
+    #expect(sender("Message from 🤖 Hermes (@hermes): hi") == "default")
+    #expect(BotMessage.read("Message from 🤖 Hermes (@hermes): hi")?.sender(among: bots + [try bot("hermes")])?.id == "hermes")
+    // A bot of another gateway is not the bot here of the same id; nor is a bot gone.
+    #expect(sender("Message from 🤖 Trips (@trips@mini): hi") == nil)
+    #expect(sender("Message from 🤖 Old (@old): hi") == nil)
+    #expect(sender("[Message from agent 'trips'] hi") == nil)
+}
+
+@Test func whatABotSaidKeepsACodeIndentAndLosesTheSpaceAroundIt() {
+    #expect(BotMessage.read("Message from 🤖 A (@a):   hello  \n\n")?.words == "hello")
+    #expect(BotMessage.read("Message from 🤖 A (@a):\n\n    x = 1\nmore")?.words == "    x = 1\nmore")
+    #expect(BotMessage.read("Message from 🤖 A (@a): [no reply needed]  done")?.words == "done")
+    #expect(BotMessage.read("Message from 🤖 A (@a): [no reply needed]")?.wantsReply == false)
+    #expect(BotMessage.read("Message from 🤖 A (@a): [no reply needed]ness")?.words == "[no reply needed]ness")
+    // A preview Hermes cut short before the signature closed stays as it is.
+    #expect(BotMessage.preview("Message from 🤖 A Very Long Name For A Bot That Goes On (@a-very-long-ha") == nil)
+}
+
+@Test func theTermsOfABotsRequestAreReadApartFromWhatItSaid() {
+    let both = BotMessage.read("Message from 🤖 Trips (@trips): Can we move Friday's check?\n\nConstraints: under 100 words\nReply needed: yes or no")
+    #expect(both?.words == "Can we move Friday's check?")
+    #expect(both?.constraints == "under 100 words")
+    #expect(both?.expecting == "yes or no")
+    // As a bot that put "false" where it should have said it wants no reply.
+    let odd = BotMessage.read("Message from 🤖 health (@health): Checking that messaging works.\n\nReply needed: false")
+    #expect(odd?.words == "Checking that messaging works.")
+    #expect(odd?.expecting == "false")
+    #expect(odd?.wantsReply == true)
+    // The message's own paragraphs stay, and a line like these inside it is its own.
+    let long = BotMessage.read("Message from 🤖 A (@a): First.\n\nSecond.\n\nConstraints: short")
+    #expect(long?.words == "First.\n\nSecond.")
+    #expect(BotMessage.read("Message from 🤖 A (@a): Reply needed: is what I'd call this")?.words == "Reply needed: is what I'd call this")
+    // A term may run over several lines, as the sender wrote it: each is its own to the next label.
+    let many = BotMessage.read("Message from 🤖 Trips (@trips): Can you review?\n\nConstraints: under 100 words\nUse bullets\nReply needed: yes or no\nand why")
+    #expect(many?.words == "Can you review?")
+    #expect(many?.constraints == "under 100 words\nUse bullets")
+    #expect(many?.expecting == "yes or no\nand why")
+    #expect(BotMessage.read("Message from 🤖 A (@a): One.\n\nReply needed: yes\nand more")?.expecting == "yes\nand more")
+    // A block that only looks like one further in is the message's own.
+    #expect(BotMessage.read("Message from 🤖 A (@a): One.\n\nSee below\nReply needed: yes")?.words == "One.\n\nSee below\nReply needed: yes")
+    #expect(BotMessage.read("Message from 🤖 A (@a): One.\n\nConstraints: \nReply needed: yes")?.expecting == nil)
+    #expect(BotMessage.read("Message from 🤖 A (@a): One.\n\nReply needed: yes\nConstraints: short")?.constraints == nil)
+    #expect(BotMessage.preview("Message from 🤖 Trips (@trips): Away.\n\nReply needed: yes") == "Trips: Away.")
+}
+
+@Test func aMessageToAnotherBotComingBackIsReadForHowItEnded() {
+    // As Hermes builds the runner's line (`_delivery_command`): the mode, the message's file,
+    // the bot's home and, last, the command line that names the bot.
+    func notice(_ outcome: String, to bot: String = "default", author: String = "") -> BackgroundNotice? {
+        BackgroundNotice.read("""
+        [IMPORTANT: Background process proc_1 completed normally (exit code 0).
+        Command: /opt/hermes/.venv/bin/python /opt/hermes/bots/dm_delivery.py --run-delivery \(author)query-file /tmp/dm-1.json --profile-home /opt/data/profiles/\(bot) /opt/hermes/.venv/bin/hermes -p \(bot)
+        Output:
+        {"outcome": "\(outcome)", "status": "settled", "delivery_id": "d1"}]
+        """)
+    }
+    #expect(notice("Your teammate answered.")?.delivery == .init(profile: "default", outcome: .answered))
+    #expect(notice("@garden answered.", to: "garden")?.delivery == .init(profile: "garden", handle: "garden", outcome: .answered))
+    #expect(notice("@garden finished its turn without replying.", to: "garden")?.delivery?.outcome == .delivered)
+    #expect(notice("@garden never answered: its gateway is not reachable. Do not resend blindly.", to: "garden")?.delivery?.outcome == .unanswered)
+    #expect(notice("Your teammate answered.")?.summary == "Another bot answered")
+    #expect(notice("Your teammate answered.")?.command == nil)
+    // Who wrote it rides in the line too, and names no bot to answer.
+    #expect(notice("@garden answered.", to: "garden", author: "--author '{\"id\":\"bot:default\",\"via\":\"hermes -p default\"}' ")?.delivery?.profile == "garden")
+
+    func job(_ command: String, _ output: String) -> BackgroundNotice? {
+        BackgroundNotice.read("[IMPORTANT: Background process proc_3 completed normally (exit code 0).\nCommand: \(command)\nOutput:\n\(output)]")
+    }
+    // To a bot of a peer gateway, the line names only the sender: left as any job, never
+    // said with the sender's own name.
+    let peer = job("python /opt/hermes/bots/dm_delivery.py --run-delivery stdin /tmp/dm-2.json /opt/hermes/.venv/bin/hermes -p default peer dm trips@mini", "The 9:40 train.")
+    #expect(peer?.delivery == nil)
+    #expect(peer?.command?.contains("peer dm") == true)
+    // To several at once: every bot's sentence in one.
+    let all = job("python /opt/hermes/bots/dm_delivery.py --fan-out /tmp/fanout-k3.json", #"{"outcome": "@garden answered. @trips answered."}"#)
+    #expect(all?.delivery?.isSeveral == true)
+    #expect(all?.summary == "The other bots answered")
+    #expect(all?.command == nil)
+    #expect(job("python dm_delivery.py --fan-out /tmp/f.json", #"{"outcome": "@garden answered. @trips never answered: its turn is still running."}"#)?.summary == "Not every bot answered")
+    // To a bot on another machine.
+    let far = job("python /opt/hermes/bots/dm_delivery.py --wait-reply /opt/data/replies/r1.json '@garden on mini' 300", "Reply from @garden on mini:\nWatered.")
+    #expect(far?.summary == "@garden on mini answered")
+    #expect(far?.command == nil)
+    // A job that only printed such a line is not one.
+    let quoting = job("cat delivery.log", "Command: python dm_delivery.py --run-delivery query-file /tmp/x.json hermes -p garden\n{\"outcome\": \"@garden answered.\"}")
+    #expect(quoting?.delivery == nil)
+    #expect(quoting?.command == "cat delivery.log")
+    // Only its title came: a message to that bot, how it ended unknown.
+    let titled = BackgroundNotice.read("Background Process Failed (exit 1): python dm_delivery.py --run-delivery query-file /tmp/x.json hermes -p trips", kind: "process_complete")
+    #expect(titled?.delivery == .init(profile: "trips", outcome: .unknown))
+    #expect(titled?.command == nil)
+    // The job still running is a job still running, whatever it carries.
+    let running = BackgroundNotice.read("[Background process proc_1 heartbeat #2 — still running after 2m (next in 60s when there is new output; you will also be told when it exits).\nCommand: python dm_delivery.py --run-delivery query-file /tmp/dm-1.json hermes -p garden\nOutput since last heartbeat:\n]")
+    #expect(running?.delivery == nil)
+    #expect(running?.summary == "A background job is still running")
+    // Any other job is as before.
+    let other = BackgroundNotice.read("[IMPORTANT: Background process proc_2 completed normally (exit code 0).\nCommand: make test\nOutput:\nok]")
+    #expect(other?.delivery == nil)
+    #expect(other?.command == "make test")
+}

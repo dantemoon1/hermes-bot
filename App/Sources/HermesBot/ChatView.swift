@@ -32,6 +32,9 @@ final class ChatModel {
     private(set) var phase = Phase.loading
     /// The stored chat, as last read.
     private(set) var stored: [TranscriptItem] = []
+    /// The newest row of the stored chat as last read in and shown: what "on screen as far
+    /// as it goes" is checked against before a regular chat is noted as read.
+    private(set) var newestStoredRow: Int?
     /// What the bot has asked in this chat and is waiting on, and lines for what is over.
     let questions = ChatQuestions()
     /// When each row shown was said, where known: places the line a question leaves.
@@ -58,6 +61,22 @@ final class ChatModel {
         var rewind: Rewind { Rewind(rowID: asked, emptiesChat: isFirst) }
     }
     private(set) var latest: LatestTurn?
+    /// For each turn Hermes counts as the person's in the stored chat, oldest first, whether
+    /// it is shown as something else: another bot's message, or Hermes's unmarked notice.
+    /// Hermes's own undo and retry would take those, so `/undo` and `/retry` look here first.
+    private(set) var turnsNotThePersons: [Bool] = []
+    /// The stored chat was read whole, so `turnsNotThePersons` holds every turn there is. A
+    /// long chat is read only as far back as its window.
+    private(set) var turnsAreAll = false
+
+    /// One of the last `count` turns Hermes would take back is not the person's, or cannot
+    /// be known to be: a count that reaches back past what was read of a long chat may take
+    /// a turn never looked at.
+    func undoWouldTakeAnothers(_ count: Int = 1) -> Bool {
+        let count = max(1, count)
+        if count > turnsNotThePersons.count, !turnsAreAll { return true }
+        return turnsNotThePersons.suffix(count).contains(true)
+    }
     /// Reactions on stored rows, by row.
     private(set) var reactions: [Int: [Reaction]] = [:]
     /// The emoji offered for reacting.
@@ -558,26 +577,40 @@ final class ChatModel {
     /// How many rows the chat was last shown for.
     @ObservationIgnored private var windowShown = ChatModel.pageSize
 
+    /// Stable identity for SwiftUI view continuity across draft-to-persisted chat promotion.
+    let viewID = UUID()
+
+    /// The chat as it is open on this connection, if it is: one opened on a connection since
+    /// lost is not this one's.
+    func liveChat(on client: GatewayClient) -> LiveChat? {
+        live?.client === client ? live?.chat : nil
+    }
+
     /// Another read of the chat was asked for while a page of older rows was being read, for
-    /// the bot as it then was: it is made once that read is done, so nothing overtakes it.
-    @ObservationIgnored private var readAfterOlder: Bot?
+    /// the target as it then was: it is made once that read is done, so nothing overtakes it.
+    @ObservationIgnored private var readAfterOlder: ChatTarget?
 
     /// Reads a page more of the chat's history, above what is shown. True when it is shown.
     /// The window stays as it was if it is not (the read failed, or a message sent meanwhile
     /// set it aside).
     @discardableResult
     func loadOlder(_ bot: Bot, from roster: RosterModel) async -> Bool {
+        await loadOlder(ChatTarget(bot), from: roster)
+    }
+
+    @discardableResult
+    func loadOlder(_ target: ChatTarget, from roster: RosterModel) async -> Bool {
         guard canLoadOlder else { return false }
         isLoadingOlder = true
         let was = window, olderBefore = olderShown
         window = min(window + Self.pageSize, Self.mostShown)
-        await read(bot, from: roster)
+        await read(target, from: roster)
         let shown = olderShown != olderBefore
         if !shown, window > was { window = was }
         isLoadingOlder = false
-        // What was asked for meanwhile (the chat moved on elsewhere), now, for the bot as it
-        // was last asked for, with the window as it stands. Any read asked for from here goes
-        // straight ahead.
+        // What was asked for meanwhile (the chat moved on elsewhere), now, for the target as
+        // it was last asked for, with the window as it stands. Any read asked for from here
+        // goes straight ahead.
         if let waiting = readAfterOlder {
             readAfterOlder = nil
             await read(waiting, from: roster)
@@ -594,11 +627,57 @@ final class ChatModel {
     /// on screen while it is read again. While a page of older rows is being read, this read
     /// is made after it.
     func load(_ bot: Bot, from roster: RosterModel) async {
-        if isLoadingOlder {
-            readAfterOlder = bot
+        await load(ChatTarget(bot), from: roster)
+    }
+
+    func load(_ target: ChatTarget, from roster: RosterModel) async {
+        if target.isDraft {
+            stored = []
+            hasOlder = false
+            phase = .loaded
+            shows += 1
             return
         }
-        await read(bot, from: roster)
+        if isLoadingOlder {
+            readAfterOlder = target
+            return
+        }
+        await read(target, from: roster)
+    }
+
+    @discardableResult
+    private func read(_ target: ChatTarget, from roster: RosterModel) async -> Bool {
+        switch target.kind {
+        case .bot(let bot):
+            return await read(bot, from: roster)
+        case .draft:
+            stored = []
+            hasOlder = false
+            phase = .loaded
+            shows += 1
+            return true
+        case .regular:
+            guard !isWorking, !isAbandoned else { return false }
+            loadCount += 1
+            let thisLoad = loadCount
+            let asked = window
+            let clock = reactionClock
+            do {
+                let messages = try await roster.messages(for: target, limit: asked)
+                guard thisLoad == loadCount, !isAbandoned else { return false }
+                freshen(show(messages, asked: asked, readFrom: clock), of: target, through: roster)
+                roster.didShow(target)
+                return true
+            } catch is CancellationError {
+                return false
+            } catch {
+                guard thisLoad == loadCount, !isAbandoned else { return false }
+                if phase != .loaded {
+                    phase = .failed(roster.text(for: error))
+                }
+                return false
+            }
+        }
     }
 
     /// True when what was read is shown.
@@ -635,6 +714,9 @@ final class ChatModel {
         // Read for a larger window than there is now (the chat was opened again meanwhile):
         // only the window's worth is shown.
         let messages = read.count > window ? Array(read.suffix(window)) : read
+        // The last row as the gateway orders them, not the highest id: after a chat has been
+        // compressed Hermes orders rows by where each first stood, so the two can differ.
+        newestStoredRow = read.last?.id
         let asked = min(asked, window)
         // A read that came back full may have left older rows behind.
         hasOlder = messages.count >= asked && asked < Self.mostShown
@@ -650,6 +732,7 @@ final class ChatModel {
         let saidBefore = Dictionary(stored.compactMap { item -> (TranscriptItem.ID, String)? in
             switch item {
             case .bot(_, let text), .user(_, let text): (item.id, text)
+            case .fromBot(_, let message): (item.id, message.words)
             default: nil
             }
         }, uniquingKeysWith: { first, _ in first })
@@ -671,6 +754,12 @@ final class ChatModel {
         reactions = read
         confirmedReactions = confirmed
         latest = Self.latestTurn(in: messages, shown: stored)
+        let shownAsPersons = Set(stored.compactMap { if case .user(let id, _) = $0 { id } else { nil } })
+        turnsNotThePersons = messages
+            .filter { $0.isPersons && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { !shownAsPersons.contains($0.id) }
+        // Fewer rows than were asked for is all of them.
+        turnsAreAll = messages.count < asked
         askingAgain = nil
         // Only a read that holds the whole chat, or reaches back as far as the row, can say
         // whether it is gone; one that cannot leaves the question for a later read.
@@ -689,6 +778,9 @@ final class ChatModel {
                 if saidBefore[item.id] == text, let kept = styledBefore[item.id], kept.last?.isGreyed != true { return (item.id, kept) }
                 if case .user(let id, _) = item { return (item.id, Self.style(id < 0 ? text : parts(of: text).words)) }
                 return (item.id, Self.style(reply: text))
+            case .fromBot(_, let message):
+                if let kept = styledBefore[item.id], saidBefore[item.id] == message.words { return (item.id, kept) }
+                return (item.id, Self.style(reply: message.words))
             default: return nil
             }
         }, uniquingKeysWith: { first, _ in first })
@@ -735,8 +827,12 @@ final class ChatModel {
     /// read again, with the files beside it, and drawn again if it changed. A picture or
     /// card already on screen keeps what it showed; the new reply's own is fetched afresh.
     private func freshen(_ named: (pages: Set<String>, files: Set<String>), of bot: Bot, through roster: RosterModel) {
+        freshen(named, of: ChatTarget(bot), through: roster)
+    }
+
+    private func freshen(_ named: (pages: Set<String>, files: Set<String>), of target: ChatTarget, through roster: RosterModel) {
         guard !named.pages.isEmpty || !named.files.isEmpty else { return }
-        roster.forget(named.pages.union(named.files), of: bot)
+        roster.forget(named.pages.union(named.files), of: target)
         // A page showing a file named by either, `::preview` or `MEDIA:`, is read again.
         for path in named.pages.union(named.files) { rereads[path] = Self.nextReading() }
     }
@@ -854,6 +950,10 @@ final class ChatModel {
     /// any page's last message, and perhaps after the chat has been opened: a page that has
     /// gone, or moved its line out of sight, meanwhile sends nothing.
     func send(fromPage words: String, at key: String, showing path: String, to bot: Bot, through roster: RosterModel, seen: @escaping @MainActor () -> Bool) async -> Bool {
+        await send(fromPage: words, at: key, showing: path, to: ChatTarget(bot), through: roster, seen: seen)
+    }
+
+    func send(fromPage words: String, at key: String, showing path: String, to target: ChatTarget, through roster: RosterModel, seen: @escaping @MainActor () -> Bool) async -> Bool {
         guard !cannotSend, phase == .loaded, !isAbandoned else { return false }
         // One at a time from a page: while one has not gone, its line shows it, so no other
         // may go meanwhile under a line that shows something else.
@@ -861,7 +961,7 @@ final class ChatModel {
         pageSends += 1
         let number = pageSends
         return await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
-            let went = send(words, hidden: true, to: bot, through: roster, seen: seen) { [weak self] took in
+            let went = send(words, hidden: true, to: target, through: roster, seen: seen) { [weak self] took in
                 if let self {
                     switch took {
                     case true?: self.changeLines(where: { $0.send == number }) { $0.pending = false }
@@ -975,9 +1075,13 @@ final class ChatModel {
     /// The person's reaction on a row, if any.
     func myReaction(on id: Int) -> String? { reactions[id]?.first(where: \.isPersons)?.emoji }
 
+    func react(_ emoji: String, to row: Int, of bot: Bot, through roster: RosterModel) {
+        react(emoji, to: row, of: ChatTarget(bot), through: roster)
+    }
+
     /// Sets the person's reaction on a stored row; the same one again takes it off. Shown at
     /// once, and sent after any still on its way for that row, so the gateway ends as shown.
-    func react(_ emoji: String, to row: Int, of bot: Bot, through roster: RosterModel) {
+    func react(_ emoji: String, to row: Int, of target: ChatTarget, through roster: RosterModel) {
         guard canReact(row) else { return }
         let before = reactions[row] ?? []
         let chosen: String? = before.first(where: \.isPersons)?.emoji == emoji ? nil : emoji
@@ -996,8 +1100,8 @@ final class ChatModel {
             do {
                 let client = try await roster.liveClient()
                 guard !isAbandoned else { throw CancellationError() }
-                let open = try await liveChat(of: bot, on: client, through: roster)
-                now = try await client.react(chosen, toRow: row, in: open, profile: bot.name)
+                let open = try await liveChat(of: target, on: client, through: roster)
+                now = try await client.react(chosen, toRow: row, in: open, profile: target.profile)
             } catch {
                 problem = error
             }
@@ -1021,9 +1125,13 @@ final class ChatModel {
         reacting[row] = task
     }
 
+    func undo(_ bot: Bot, through roster: RosterModel) {
+        undo(ChatTarget(bot), through: roster)
+    }
+
     /// Takes the person's last message back out of the chat, with the answer to it, and puts
     /// its words in the composer unless something is already typed there.
-    func undo(_ bot: Bot, through roster: RosterModel) {
+    func undo(_ target: ChatTarget, through roster: RosterModel) {
         guard let latest, canUndo(latest.asked) else { return }
         // Nothing can be sent or read in meanwhile; there is nothing to stop.
         loadCount += 1
@@ -1033,15 +1141,15 @@ final class ChatModel {
             do {
                 let client = try await roster.liveClient()
                 guard !isAbandoned else { throw CancellationError() }
-                let open = try await liveChat(of: bot, on: client, through: roster)
+                let open = try await liveChat(of: target, on: client, through: roster)
                 // The fence first, then the check: anything said after the check moves the
                 // fence, and the gateway then refuses the cut.
-                let fence = try await client.rewindFence(in: open, profile: bot.name)
-                try await stillLatest(latest, of: bot, through: roster)
+                let fence = try await client.rewindFence(in: open, profile: target.profile)
+                try await stillLatest(latest, of: target, through: roster)
                 // Without an answer it may still have been done: then the next read, which
                 // finds the row gone, gives the words back.
                 wordsIfGone = (latest.asked, latest.words)
-                try await client.undo(latest.rewind, fence: fence, in: open, profile: bot.name)
+                try await client.undo(latest.rewind, fence: fence, in: open, profile: target.profile)
                 wordsIfGone = nil
                 if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     draft = latest.words
@@ -1057,20 +1165,32 @@ final class ChatModel {
                 }
             } catch {}
             // The chat as the gateway now has it.
-            settle(bot, through: roster, readStored: true)
+            settle(target, through: roster, readStored: true)
         }
     }
 
-    /// Drops the bot's last answer and asks the person's message again in its place.
     func retry(_ bot: Bot, through roster: RosterModel) {
+        retry(ChatTarget(bot), through: roster)
+    }
+
+    /// Drops the bot's last answer and asks the person's message again in its place.
+    func retry(_ target: ChatTarget, through roster: RosterModel) {
         guard let latest, let answer = latest.answer, canRetry(answer) else { return }
-        send(latest.words, hidden: false, to: bot, through: roster, rewinding: latest)
+        send(latest.words, hidden: false, to: target, through: roster, rewinding: latest)
     }
 
     /// Fails unless the person's last message on the gateway is still the one shown: another
     /// device may have said something meanwhile, and the cut must not take that too.
-    private func stillLatest(_ latest: LatestTurn, of bot: Bot, through roster: RosterModel) async throws {
-        let now = roster.bots.first(where: { $0.id == bot.id }) ?? bot
+    private func stillLatest(_ latest: LatestTurn, of target: ChatTarget, through roster: RosterModel) async throws {
+        let now: ChatTarget
+        switch target.kind {
+        case .bot(let bot):
+            now = (roster.bots.first(where: { $0.id == bot.id }) ?? bot).chatTarget
+        case .regular(let chat):
+            now = (roster.regularChats.first(where: { $0.id == chat.id }) ?? chat).chatTarget
+        case .draft:
+            now = target
+        }
         let messages = try await roster.messages(for: now)
         guard !isAbandoned else { throw CancellationError() }
         guard messages.last(where: \.isPersons)?.id == latest.asked else {
@@ -1078,17 +1198,22 @@ final class ChatModel {
         }
     }
 
+    @discardableResult
+    func send(to bot: Bot, through roster: RosterModel, words: String? = nil) -> Bool {
+        send(to: ChatTarget(bot), through: roster, words: words)
+    }
+
     /// Sends the draft to the bot and follows its answer. While the bot is answering, the
     /// draft goes to it as more for the same answer. `words`, when given, are sent in place
     /// of the draft, which is left alone, and nothing picked goes with them: a message a
     /// slash command hands back. False when nothing could be sent just now.
     @discardableResult
-    func send(to bot: Bot, through roster: RosterModel, words: String? = nil) -> Bool {
+    func send(to target: ChatTarget, through roster: RosterModel, words: String? = nil) -> Bool {
         let fromBox = words == nil
         let text = (words ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         // Not while a picked file is still being read: it would be left for the next message.
         guard !text.isEmpty || (fromBox && !attachments.isEmpty), !fromBox || filesBeingRead == 0 else { return false }
-        return send(text, hidden: false, given: !fromBox, to: bot, through: roster)
+        return send(text, hidden: false, given: !fromBox, to: target, through: roster)
     }
 
     /// Sends `text`, from the composer or, `hidden`, from a page. A hidden one leaves the
@@ -1098,7 +1223,7 @@ final class ChatModel {
     /// than the box (a slash command): they leave the box and what is attached alone.
     /// `rewinding` is the turn it is asked again in place of (Retry).
     @discardableResult
-    private func send(_ text: String, hidden: Bool, given: Bool = false, to bot: Bot, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil) -> Bool {
+    private func send(_ text: String, hidden: Bool, given: Bool = false, to target: ChatTarget, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil) -> Bool {
         // Nothing goes while a change to approvals is on its way: it would run under the old ones.
         guard !cannotSend, phase == .loaded, !approvalsHeld else { return false }
         // Words alone can join an answer under way; what is attached waits for a message
@@ -1124,7 +1249,7 @@ final class ChatModel {
                 await earlier?.value
                 // A new soul being saved is had by the turn this may begin. Waited for
                 // before anything is decided, so a Stop meanwhile keeps this from going.
-                await roster.personalitySettled(for: bot)
+                await roster.personalitySettled(for: target)
                 var problem: String?
                 var arrived = false
                 var took = false
@@ -1138,7 +1263,7 @@ final class ChatModel {
                 if mayGo, !approvalsHeld, thisSend == sendCount, stage == .answering, isFollowing, !stopRequested, !isAbandoned {
                     do {
                         let begunBefore = turnsBegun
-                        let receipt = try await live.client.send(text, in: live.chat, profile: bot.name, hidden: hidden)
+                        let receipt = try await live.client.send(text, in: live.chat, profile: target.profile, hidden: hidden)
                         arrived = true
                         took = true
                         if !hidden { StarPrompt.shared.messageSent() }
@@ -1146,7 +1271,7 @@ final class ChatModel {
                         // may already have been seen to begin, before this receipt got here.
                         if receipt != .joined, thisSend == sendCount, turnsBegun == begunBefore { owesATurn = true }
                         // Stop was pressed while it was on its way: it must not start the bot again.
-                        if stopRequested { try? await live.client.stop(live.chat, profile: bot.name) }
+                        if stopRequested { try? await live.client.stop(live.chat, profile: target.profile) }
                     } catch {
                         switch error {
                         // 4090 covers "it may be queued" as well as a refusal; the gateway's
@@ -1217,11 +1342,11 @@ final class ChatModel {
         }
         // Shown from here as a message on its way, in place of the one asked again.
         askingAgain = rewinding?.asked
-        sending = Task { await deliver(text, hidden: hidden, with: files, to: bot, through: roster, seen: seen, receipt: receipt, rewinding: rewinding) }
+        sending = Task { await deliver(text, hidden: hidden, with: files, to: target, through: roster, seen: seen, receipt: receipt, rewinding: rewinding) }
         return true
     }
 
-    private func deliver(_ text: String, hidden: Bool = false, with files: [PickedFile] = [], to bot: Bot, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil) async {
+    private func deliver(_ text: String, hidden: Bool = false, with files: [PickedFile] = [], to target: ChatTarget, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil) async {
         // Kept here as well as in `turn`, so nothing that clears the screen can leave this waiting.
         var answer = LiveTurn()
         var accepted = false
@@ -1238,25 +1363,40 @@ final class ChatModel {
         /// Takes back what was handed over for this message, while it has not gone.
         var staged: (() -> Void)?
         defer { if !accepted { staged?() } }
+        var activeTarget = target
         do {
             let client = try await roster.liveClient()
             // Left for another gateway meanwhile: that connection is not this chat's to use.
             guard !isAbandoned else { throw CancellationError() }
             // A new soul being saved is had by this turn: the chat is told to take it up, or a
             // chat not started yet starts with it, before anything goes.
-            await roster.personalitySettled(for: bot)
+            await roster.personalitySettled(for: activeTarget)
             try Task.checkCancellation()
             guard !isAbandoned else { throw CancellationError() }
-            var open = try await liveChat(of: bot, on: client, through: roster)
+            var open = try await liveChat(of: activeTarget, on: client, through: roster)
+            if activeTarget.isDraft {
+                    // What the chat was made with, which after a first try whose answer was lost
+                // may not be what the pickers say now.
+                let made = roster.regularState.draftCreation
+                let modelLabel = (made.map { $0.model?.model } ?? roster.regularState.draftModel?.model) ?? roster.mainBot?.model
+                let created = roster.promoteDraftChat(
+                    to: open,
+                    profile: activeTarget.profile,
+                    client: client,
+                    firstPrompt: text.isEmpty ? "New Chat" : text,
+                    modelLabel: modelLabel
+                )
+                activeTarget = ChatTarget(created)
+            }
             // The fence first, then the check: anything said after the check moves the fence.
             var fence: RewindFence?
             if let rewinding {
-                fence = try await client.rewindFence(in: open, profile: bot.name)
-                try await stillLatest(rewinding, of: bot, through: roster)
+                fence = try await client.rewindFence(in: open, profile: activeTarget.profile)
+                try await stillLatest(rewinding, of: activeTarget, through: roster)
             }
             // Pictures from a message that did not go may still be waiting in this chat.
             // Nothing is sent into it until they are known to be gone.
-            open = try await emptied(open, of: bot, on: client, through: roster)
+            open = try await emptied(open, of: activeTarget, on: client, through: roster)
             let steps = await client.turnEvents(in: open)
             try Task.checkCancellation()
             // What is attached is handed to the gateway first, and the message then names it.
@@ -1266,8 +1406,9 @@ final class ChatModel {
                 // Whatever happens from here until the gateway has said it has the
                 // message, the pictures handed over are taken back.
                 let into = open
-                staged = { [weak self] in self?.takeBack(in: into, on: client, for: bot, through: roster) }
-                (message, pictures) = try await attach(files, to: text, in: open, on: client, for: bot, through: roster)
+                let targetForTakeBack = activeTarget
+                staged = { [weak self] in self?.takeBack(in: into, on: client, for: targetForTakeBack, through: roster) }
+                (message, pictures) = try await attach(files, to: text, in: open, on: client, for: activeTarget, through: roster)
             }
             // A page's waits its turn, and goes only if the page is still in sight.
             if let seen {
@@ -1275,14 +1416,14 @@ final class ChatModel {
                 try Task.checkCancellation()
             }
             // And any soul saved while the files went.
-            await roster.personalitySettled(for: bot)
+            await roster.personalitySettled(for: activeTarget)
             try Task.checkCancellation()
             guard !isAbandoned else { throw CancellationError() }
             // A change to approvals asked for while this waited goes first: sent now, it
             // would run under the approvals being left. Nothing is awaited from here to the send.
             guard !approvalsHeld else { throw ApprovalsWereChanging() }
             stage = .submitting
-            let receipt = try await client.send(message, in: open, profile: bot.name, pictures: pictures, hidden: hidden, rewinding: rewinding?.rewind, fence: fence)
+            let receipt = try await client.send(message, in: open, profile: activeTarget.profile, pictures: pictures, hidden: hidden, rewinding: rewinding?.rewind, fence: fence)
             accepted = true
             tell(true)
             staged = nil
@@ -1364,10 +1505,20 @@ final class ChatModel {
                         if !isAbandoned {
                             // The roster first: an answer can move the chat on to a new id.
                             // And it may have written again to a file it handed over before.
-                            roster.answered(bot)
-                            await roster.refreshBots()
+                            roster.answered(activeTarget)
+                            let now: ChatTarget?
+                            switch activeTarget.kind {
+                            case .bot(let bot):
+                                _ = await roster.refreshBots()
+                                now = roster.bots.first(where: { $0.id == bot.id }).map(ChatTarget.init)
+                            case .regular(let chat):
+                                _ = await roster.refreshRegularChats()
+                                now = (roster.regularChats.first(where: { $0.id == chat.id }) ?? chat).chatTarget
+                            case .draft:
+                                now = nil
+                            }
                             // Checked again before the read, which goes to whatever gateway is current.
-                            if !isAbandoned, let now = roster.bots.first(where: { $0.id == bot.id }) {
+                            if !isAbandoned, let now {
                                 stored = try? await roster.messages(for: now)
                             }
                         }
@@ -1461,7 +1612,7 @@ final class ChatModel {
             } else if case .failed(let reason) = answer.outcome {
                 sendProblem = reason.isEmpty ? "The bot couldn't finish its answer." : reason
             }
-            settle(bot, through: roster, readStored: true)
+            settle(activeTarget, through: roster, readStored: true)
         } catch {
             if let rewinding, stage == .opening || stage == .submitting {
                 // A retry that did not go: the gateway's chat says what is left. The words are
@@ -1481,7 +1632,7 @@ final class ChatModel {
                 // message not asked again (the session authority cuts first; a refusal can
                 // come after it). The next read says. Before that, nothing was cut.
                 if stage == .submitting { wordsIfGone = (rewinding.asked, text) }
-                settle(bot, through: roster, readStored: true, stopping: open)
+                settle(activeTarget, through: roster, readStored: true, stopping: open)
                 return
             }
             switch stage {
@@ -1494,14 +1645,16 @@ final class ChatModel {
                 if error is ApprovalsWereChanging {
                     sendProblem = Self.heldForApprovals
                 } else if !stopRequested, !(error is PageOutOfSight) {
-                    // For a bot with no chat yet, what the gateway lacks is starting one.
-                    if case GatewayError.unsupported = error, bot.chat == nil {
-                        sendProblem = "This gateway can't start a new bot's chat."
+                    // For a bot or draft with no chat yet, what the gateway lacks is starting one.
+                    if case GatewayError.unsupported = error, activeTarget.storedChat == nil {
+                        sendProblem = activeTarget.isRegular
+                            ? "This gateway can't start a new chat."
+                            : "This gateway can't start a new bot's chat."
                     } else {
                         sendProblem = GatewayProblem.sendText(for: error, onThisMac: roster.isThisMac, signedIn: roster.isSignedIn)
                     }
                 }
-                settle(bot, through: roster, readStored: false)
+                settle(activeTarget, through: roster, readStored: false)
             case .submitting:
                 // Refused outright, as opposed to no answer either way.
                 let refused = switch error {
@@ -1521,7 +1674,7 @@ final class ChatModel {
                     if case GatewayError.rejected(4090, _) = error { mayHaveIt = true }
                     if case GatewayError.rejected(_, let message) = error, message.localizedCaseInsensitiveContains("nothing was sent") { mayHaveIt = false }
                     tell(mayHaveIt ? nil : false)
-                    settle(bot, through: roster, readStored: mayHaveIt)
+                    settle(activeTarget, through: roster, readStored: mayHaveIt)
                 } else {
                     // Stopped, or no answer either way. The bot has it or may have it, so
                     // stop it if that was asked, and let the stored chat say what happened.
@@ -1533,13 +1686,13 @@ final class ChatModel {
                         live = nil
                         sendProblem = "The message may not have been sent. Check the chat before sending it again."
                     }
-                    settle(bot, through: roster, readStored: true, stopping: stopRequested ? open : nil)
+                    settle(activeTarget, through: roster, readStored: true, stopping: stopRequested ? open : nil)
                 }
             default:
                 // Lost mid-answer. What arrived stays on screen until the chat is read again.
                 live = nil
                 sendProblem = "Lost the connection while the bot was answering. The rest will be here when the chat is opened again."
-                settle(bot, through: roster, readStored: false)
+                settle(activeTarget, through: roster, readStored: false)
             }
         }
     }
@@ -1553,8 +1706,8 @@ final class ChatModel {
     /// one left there would go with whatever is sent next. So the file on its way is
     /// never cut short: it is let finish even if the send is stopped meanwhile, so that
     /// every picture the gateway has is known, and can be taken back. No more are begun.
-    private func attach(_ files: [PickedFile], to text: String, in open: LiveChat, on client: GatewayClient, for bot: Bot, through roster: RosterModel) async throws -> (message: String, pictures: [StagedPicture]) {
-        let profile = bot.name
+    private func attach(_ files: [PickedFile], to text: String, in open: LiveChat, on client: GatewayClient, for target: ChatTarget, through roster: RosterModel) async throws -> (message: String, pictures: [StagedPicture]) {
+        let profile = target.profile
         let held = await client.usesSessionAuthority
         // Written down before the first picture goes, and kept by the roster rather than
         // here: if this chat is left part way, whoever sends into it next still knows.
@@ -1641,9 +1794,9 @@ final class ChatModel {
     /// Takes back pictures handed to the gateway for a message that did not go. In a task
     /// of its own, since the send it belonged to may be the very thing that was stopped;
     /// the next send into this chat waits for it, and checks what it left.
-    private func takeBack(in open: LiveChat, on client: GatewayClient, for bot: Bot, through roster: RosterModel) {
+    private func takeBack(in open: LiveChat, on client: GatewayClient, for target: ChatTarget, through roster: RosterModel) {
         guard roster.picturesWaiting(in: open) != nil else { return }
-        let profile = bot.name
+        let profile = target.profile
         roster.afterPictureWork(in: open) { _ = await Self.takeBack(in: open, on: client, profile: profile, through: roster) }
     }
 
@@ -1682,22 +1835,22 @@ final class ChatModel {
     /// is closed and opened afresh, which drops whatever waited. A chat the bot is at
     /// work in is never closed for this, nor one the gateway will not speak for: then
     /// nothing is sent.
-    private func emptied(_ open: LiveChat, of bot: Bot, on client: GatewayClient, through roster: RosterModel) async throws -> LiveChat {
+    private func emptied(_ open: LiveChat, of target: ChatTarget, on client: GatewayClient, through roster: RosterModel) async throws -> LiveChat {
         await roster.pictureWorkEnded(in: open)
         guard roster.picturesWaiting(in: open) != nil else { return open }
         guard !isAbandoned else { throw CancellationError() }
-        if await Self.takeBack(in: open, on: client, profile: bot.name, through: roster) { return open }
+        if await Self.takeBack(in: open, on: client, profile: target.profile, through: roster) { return open }
         let waiting = GatewayError.rejected(code: 0, message: "A picture from a message that didn't go may still be waiting on the gateway, and would go with this one. Try again when the bot has finished what it is doing.")
-        guard let chat = bot.chat, await client.isAnswering(in: chat, profile: bot.name) == false else { throw waiting }
+        guard let chat = target.storedChat, await client.isAnswering(in: chat, profile: target.profile) == false else { throw waiting }
         do {
-            try await client.close(open, profile: bot.name)
+            try await client.close(open, profile: target.profile)
         } catch {
             throw waiting
         }
         roster.picturesWent(in: open)
         live = nil
         guard !isAbandoned else { throw CancellationError() }
-        return try await liveChat(of: bot, on: client, through: roster)
+        return try await liveChat(of: target, on: client, through: roster)
     }
 
     /// One of our own messages, as the stored chat holds it: alone, or joined to others the
@@ -1733,13 +1886,18 @@ final class ChatModel {
     /// Ends a send. `isWorking` stays true until the stored chat has replaced what was shown
     /// live, so nothing can be sent into that gap and then wiped by the read.
     private func settle(
-        _ bot: Bot, through roster: RosterModel, readStored: Bool,
+        _ target: ChatTarget, through roster: RosterModel, readStored: Bool,
         stopping open: (chat: LiveChat, client: GatewayClient)? = nil
     ) {
         stage = .settling
         // Words gathered and not yet shown are shown: what arrived stays on screen if the
         // chat is not read again.
-        if let pending = pendingTurn { display(pending) }
+        if let pending = pendingTurn {
+            display(pending)
+            if case .regular(let chat) = target.kind, !pending.reply.isEmpty {
+                roster.updateRegularChatPreview(chat.id, text: pending.reply, bumpLastActive: true)
+            }
+        }
         guard !isAbandoned else {
             sending = nil
             return
@@ -1751,30 +1909,54 @@ final class ChatModel {
             // A message added mid-answer may still be on its way. Nothing new is sent into
             // this chat until it has landed or been given up.
             await adding?.value
-            if let open { try? await open.client.stop(open.chat, profile: bot.name) }
+            if let open { try? await open.client.stop(open.chat, profile: target.profile) }
             // Before the stored chat takes the place of what was shown live: a page in a reply
             // shown only live is read again too.
             pagesAnswered(well: readStored && sendProblem == nil && !stopRequested)
             if readStored, !isAbandoned {
-                // The roster first: an answer can move the chat on to a new id.
-                await roster.refreshBots()
-                // Checked again before the read, which goes to whatever gateway is current.
-                // A bot whose first chat the roster does not yet show has no stored chat to
-                // read: what is on screen stays, rather than being taken for an empty chat.
-                var shown: Bot?
                 let clock = reactionClock
                 let asked = window
-                if !isAbandoned, let now = roster.bots.first(where: { $0.id == bot.id }), now.chat != nil || bot.chat != nil,
-                   let messages = try? await roster.messages(for: now, limit: asked), !isAbandoned {
-                    freshen(show(messages, asked: asked, readFrom: clock), of: now, through: roster)
-                    shown = now
+                var shown: ChatTarget?
+                switch target.kind {
+                case .bot(let bot):
+                    // The roster first: an answer can move the chat on to a new id.
+                    _ = await roster.refreshBots()
+                    // Checked again before the read, which goes to whatever gateway is current.
+                    // A bot whose first chat the roster does not yet show has no stored chat to
+                    // read: what is on screen stays, rather than being taken for an empty chat.
+                    if !isAbandoned, let now = roster.bots.first(where: { $0.id == bot.id }), now.chat != nil || bot.chat != nil {
+                        let resolved = ChatTarget(now)
+                        if let messages = try? await roster.messages(for: resolved, limit: asked), !isAbandoned {
+                            freshen(show(messages, asked: asked, readFrom: clock), of: resolved, through: roster)
+                            shown = resolved
+                        }
+                    }
+                case .regular(let chat):
+                    _ = await roster.refreshRegularChats()
+                    if !isAbandoned {
+                        let resolved = ChatTarget(roster.regularChats.first(where: { $0.id == chat.id }) ?? chat)
+                        if let messages = try? await roster.messages(for: resolved, limit: asked), !isAbandoned {
+                            freshen(show(messages, asked: asked, readFrom: clock), of: resolved, through: roster)
+                            shown = resolved
+                        }
+                    }
+                case .draft:
+                    break
                 }
                 sending = nil
                 // The answer is on screen as stored, so the roster may count it read, and
                 // need not read it in again.
-                if let shown { roster.didShow(shown) }
+                if let shown {
+                    roster.didShow(shown)
+                } else if target.isRegular {
+                    // The stored chat could not be read: it is tried again, so an answer
+                    // watched as it came is still noted as read.
+                    roster.catchUpRegularShowing(force: true)
+                }
             }
             sending = nil
+            // The turn is over: the sidebar's line is the gateway's again.
+            if case .regular(let chat) = target.kind { roster.endLivePreview(chat.id) }
         }
     }
 
@@ -1812,9 +1994,13 @@ final class ChatModel {
         }
     }
 
+    func stop(_ bot: Bot) {
+        stop(ChatTarget(bot))
+    }
+
     /// Stops the message being sent or answered. On the gateway this stops whatever the bot
     /// is doing in this chat and drops anything waiting behind it.
-    func stop(_ bot: Bot) {
+    func stop(_ target: ChatTarget) {
         guard canStop else { return }
         stopRequested = true
         guard stage == .answering, let live else {
@@ -1826,7 +2012,7 @@ final class ChatModel {
         let thisSend = sendCount
         Task {
             do {
-                try await live.client.stop(live.chat, profile: bot.name)
+                try await live.client.stop(live.chat, profile: target.profile)
             } catch {
                 // Not stopped, so keep following the answer, if it is still this one.
                 if thisSend == sendCount, stage == .answering {
@@ -1842,41 +2028,74 @@ final class ChatModel {
         }
     }
 
-    /// How full the open chat is and what it has used. Nil when it is not open, or the
-    /// gateway can't say.
     func usage(for bot: Bot) async -> ChatUsage? {
-        guard let live else { return nil }
-        return try? await live.client.usage(of: live.chat, profile: bot.name)
+        await usage(for: ChatTarget(bot))
     }
 
-    /// The open chat on this connection, opened on first use. A bot that has never had a
-    /// chat gets one started.
+    /// How full the open chat is and what it has used. Nil when it is not open, or the
+    /// gateway can't say.
+    func usage(for target: ChatTarget) async -> ChatUsage? {
+        guard let live else { return nil }
+        return try? await live.client.usage(of: live.chat, profile: target.profile)
+    }
+
     func liveChat(of bot: Bot, on client: GatewayClient, through roster: RosterModel) async throws -> LiveChat {
+        try await liveChat(of: ChatTarget(bot), on: client, through: roster)
+    }
+
+    /// The open chat on this connection, opened on first use. A bot or draft that has never
+    /// had a chat gets one started.
+    func liveChat(of target: ChatTarget, on client: GatewayClient, through roster: RosterModel) async throws -> LiveChat {
         if let live, live.client === client { return live.chat }
         let open: LiveChat
         var started = false
-        if let chat = bot.chat {
-            open = try await client.openChat(chat, profile: bot.name)
-        } else {
-            do {
-                open = try await client.startChat(profile: bot.name)
-                started = true
-            } catch let refusal as GatewayError {
-                guard case .rejected = refusal else { throw refusal }
-                // Perhaps the bot has a chat after all, started somewhere else since the
-                // roster was read: the gateway would not make a second. Find that one and
-                // open it. If there is none, the refusal was about something else: say so.
-                await roster.refreshBots()
-                guard !isAbandoned else { throw CancellationError() }
-                guard let chat = roster.bots.first(where: { $0.id == bot.id })?.chat else { throw refusal }
+        switch target.kind {
+        case .bot(let bot):
+            if let chat = bot.chat {
                 open = try await client.openChat(chat, profile: bot.name)
+            } else {
+                do {
+                    open = try await client.startChat(profile: bot.name)
+                    started = true
+                } catch let refusal as GatewayError {
+                    guard case .rejected = refusal else { throw refusal }
+                    // Perhaps the bot has a chat after all, started somewhere else since the
+                    // roster was read: the gateway would not make a second. Find that one and
+                    // open it. If there is none, the refusal was about something else: say so.
+                    await roster.refreshBots()
+                    guard !isAbandoned else { throw CancellationError() }
+                    guard let chat = roster.bots.first(where: { $0.id == bot.id })?.chat else { throw refusal }
+                    open = try await client.openChat(chat, profile: bot.name)
+                }
             }
+            guard !isAbandoned else { throw CancellationError() }
+            if started { roster.started(open, for: bot) }
+        case .regular(let chat):
+            open = try await client.openChat(chat.chatRef, profile: chat.profile)
+            guard !isAbandoned else { throw CancellationError() }
+        case .draft(let profile):
+            // The same key on every try for this draft: a first try whose answer was lost
+            // is then answered with the chat it made, not a second one.
+            // With the model and level first sent, whatever has been picked since: the gateway
+            // answers a key used again only for the very same asking.
+            let creation = roster.regularState.draftCreation
+                ?? (UUID().uuidString, roster.regularState.draftModel, roster.regularState.draftReasoning)
+            roster.regularState.draftCreation = creation
+            do {
+                open = try await client.startRegularChat(
+                    profile: profile,
+                    model: creation.model,
+                    reasoning: creation.reasoning,
+                    creationKey: creation.key
+                )
+            } catch let error as GatewayError {
+                // A plain refusal of the same asking made no chat, so the next try is a new one.
+                if case .rejected = error { roster.regularState.draftCreation = nil }
+                throw error
+            }
+            started = true
+            guard !isAbandoned else { throw CancellationError() }
         }
-        // Left for another gateway meanwhile: this one's roster is not to be told.
-        guard !isAbandoned else { throw CancellationError() }
-        // Known to the roster at once, before it is read again, so a soul saved from now on
-        // asks this chat to take it up.
-        if started { roster.started(open, for: bot) }
         // Pictures may wait in an open chat handed back from a run that was quit. Not in one
         // just started, nor where the session authority handles chats: this app queues none there.
         let held = await client.usesSessionAuthority
@@ -1884,8 +2103,8 @@ final class ChatModel {
         guard !isAbandoned else { throw CancellationError() }
         if !started, !held { roster.opened(open) }
         live = (open, client)
-        // Questions the bot was already waiting on there, and any that came before this.
-        roster.chatOpened(open, of: bot, on: client)
+        // Questions the bot or chat was already waiting on there, and any that came before this.
+        roster.chatOpened(open, of: target, on: client)
         return open
     }
 
@@ -1895,20 +2114,24 @@ final class ChatModel {
         if !isWorking, live?.chat == open { live = nil }
     }
 
+    func reopened(_ open: LiveChat, of bot: Bot, on client: GatewayClient, through roster: RosterModel) async throws -> LiveChat {
+        try await reopened(open, of: ChatTarget(bot), on: client, through: roster)
+    }
+
     /// The open chat as the gateway holds it this very moment: asked again, unless a message
     /// is under way in it, which shows it open. An older Hermes (before September 2026) took
     /// an id it had let go of for no chat at all, and applied `/yolo` to every chat it runs.
     /// Taken up as any opening is: the next message uses it, and the roster is told, so the
     /// questions in its snapshot are put up and those asked in it later find this chat.
-    func reopened(_ open: LiveChat, of bot: Bot, on client: GatewayClient, through roster: RosterModel) async throws -> LiveChat {
-        guard !isWorking, let chat = bot.chat else { return open }
-        let fresh = try await client.openChat(chat, profile: bot.name)
+    func reopened(_ open: LiveChat, of target: ChatTarget, on client: GatewayClient, through roster: RosterModel) async throws -> LiveChat {
+        guard !isWorking, let chat = target.storedChat else { return open }
+        let fresh = try await client.openChat(chat, profile: target.profile)
         let held = await client.usesSessionAuthority
         guard !isAbandoned else { throw CancellationError() }
         if live == nil || (live?.chat == open && live?.client === client) { live = (fresh, client) }
         // Opened again under another live id, pictures may wait in it as in any chat handed back.
         if fresh.sessionID != open.sessionID, !held { roster.opened(fresh) }
-        roster.chatOpened(fresh, of: bot, on: client)
+        roster.chatOpened(fresh, of: target, on: client)
         return fresh
     }
 
@@ -1919,8 +2142,13 @@ final class ChatModel {
 
     /// What a bot said, with its headings, lists, quotes and code blocks laid out. Blocks
     /// that read the same as before are kept, so a reply still arriving costs only its end.
-    private static func style(reply text: String, reusing before: [StyledBlock] = []) -> [StyledBlock] {
+    /// In a group chat nothing is fetched for a bot's words, so there (`files` false) a file or
+    /// page a reply names stays as the words that name it.
+    static func style(reply text: String, reusing before: [StyledBlock] = [], files: Bool = true) -> [StyledBlock] {
         ReplyFormat.blocks(of: text).map { block in
+            if !files, block.kind == .file || block.kind == .page {
+                return StyledBlock(id: block.id, kind: .paragraph, raw: block.text, text: AttributedString(block.text))
+            }
             // Not one still grey at its end: that is styled again, in full colour.
             if block.id < before.count, before[block.id].kind == block.kind, before[block.id].raw == block.text, !before[block.id].isGreyed {
                 return before[block.id]
@@ -1992,10 +2220,179 @@ struct ReactionPickerTarget {
     var anchor: CGRect
 }
 
+private extension Bot {
+    var chatTarget: ChatTarget { ChatTarget(self) }
+}
+
+private extension RegularChat {
+    var chatTarget: ChatTarget { ChatTarget(self) }
+}
+
+/// The empty-state welcome + per-draft model/reasoning pills for a brand-new regular chat.
+private struct DraftChatEmptyState: View {
+    let roster: RosterModel
+    @State private var options: ModelOptions?
+    @State private var optionsLoaded = false
+    @State private var defaultReasoning: ReasoningLevel?
+    @State private var isPickingModel = false
+    @State private var handledModelAsks: Int
+    @State private var picksWhenLoaded = false
+    @Environment(\.colorScheme) private var scheme
+
+    init(roster: RosterModel) {
+        self.roster = roster
+        _handledModelAsks = State(initialValue: roster.modelPickAsks)
+    }
+
+    private var shownModel: ModelChoice? {
+        if let picked = roster.regularState.draftModel { return picked }
+        if let current = options?.current { return current }
+        if let main = roster.mainBot, let model = main.model, !model.isEmpty,
+           let provider = main.provider, !provider.isEmpty {
+            return ModelChoice(provider: provider, model: model)
+        }
+        return nil
+    }
+
+    private var capabilities: ModelCapabilities? {
+        guard let shown = shownModel else { return nil }
+        return options?.capabilities(of: shown)
+    }
+
+    private var shownReasoning: ReasoningLevel? {
+        roster.regularState.draftReasoning ?? defaultReasoning
+    }
+
+    private var modelLabel: String {
+        shownModel?.model ?? roster.mainBot?.model ?? "Choose Model"
+    }
+
+    var body: some View {
+        let theme = Theme(scheme)
+        VStack(spacing: 12) {
+            Text("New Chat")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(theme.text)
+            if let options, !roster.regularState.cannotPickModel {
+                HStack(spacing: 8) {
+                    WhenHovered { isHovered in
+                        Button { isPickingModel.toggle() } label: {
+                            HStack(spacing: 5) {
+                                Text(modelLabel)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.secondaryText)
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .background(isHovered || isPickingModel ? theme.controlHover : theme.control, in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.hairline))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Choose the model for this chat")
+                    .popover(isPresented: $isPickingModel, arrowEdge: .bottom) {
+                        ModelPicker(options: options, current: shownModel) { choice in
+                            roster.regularState.draftModel = choice
+                            if let caps = options.capabilities(of: choice), caps.reasoning {
+                                if let cur = roster.regularState.draftReasoning ?? defaultReasoning {
+                                    let valid = ReasoningLevel.choices(for: caps, keeping: cur)
+                                    if !valid.contains(cur), let first = valid.first {
+                                        roster.regularState.draftReasoning = first
+                                    }
+                                }
+                            } else if options.capabilities(of: choice)?.reasoning == false {
+                                roster.regularState.draftReasoning = nil
+                            }
+                            isPickingModel = false
+                        }
+                        .frame(width: ModelPicker.width)
+                    }
+
+                    if let caps = capabilities, caps.reasoning,
+                       !roster.cannotSetReasoning, !roster.regularState.cannotSetReasoning,
+                       let level = shownReasoning ?? ReasoningLevel.choices(for: caps, keeping: nil).first {
+                        WhenHovered { isHovered in
+                            Menu {
+                                ForEach(ReasoningLevel.choices(for: caps, keeping: level), id: \.self) { choice in
+                                    Toggle(choice.title, isOn: Binding(get: { choice == level }, set: {
+                                        if $0 { roster.regularState.draftReasoning = choice }
+                                    }))
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text("Reasoning: \(level.title)")
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(theme.secondaryText)
+                                .padding(.horizontal, 12)
+                                .frame(height: 28)
+                                .background(isHovered ? theme.controlHover : theme.control, in: Capsule())
+                                .overlay(Capsule().strokeBorder(theme.hairline))
+                                .contentShape(Capsule())
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help("How hard Hermes thinks in this chat")
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: 480)
+        .task(id: roster.loadCount) {
+            options = nil
+            defaultReasoning = nil
+            optionsLoaded = false
+            async let loadedOptions = roster.modelOptions(for: .draft())
+            async let loadedReasoning = roster.reasoning(of: .draft())
+            let (readOptions, readReasoning) = await (loadedOptions, loadedReasoning)
+            guard !Task.isCancelled else { return }
+            options = readOptions
+            defaultReasoning = readReasoning
+            optionsLoaded = true
+            if picksWhenLoaded {
+                picksWhenLoaded = false
+                if options != nil, !roster.regularState.cannotPickModel {
+                    isPickingModel = true
+                }
+            }
+        }
+        .onChange(of: roster.modelPickAsks) { _, asks in
+            guard asks > handledModelAsks else { return }
+            handledModelAsks = asks
+            guard !roster.regularState.cannotPickModel else { return }
+            if options != nil {
+                isPickingModel = true
+            } else if !optionsLoaded {
+                picksWhenLoaded = true
+            }
+        }
+    }
+}
+
 struct ChatView: View {
-    let bot: Bot
+    let target: ChatTarget
     let roster: RosterModel
     @Binding var reactionPicker: ReactionPickerTarget?
+
+    init(target: ChatTarget, roster: RosterModel, reactionPicker: Binding<ReactionPickerTarget?>) {
+        self.target = target
+        self.roster = roster
+        _reactionPicker = reactionPicker
+    }
+
+    init(bot: Bot, roster: RosterModel, reactionPicker: Binding<ReactionPickerTarget?>) {
+        self.init(target: ChatTarget(bot), roster: roster, reactionPicker: reactionPicker)
+    }
     /// Raised by Try Again. Part of the load's identity, so a retry is cancelled like any
     /// other load when another bot is selected.
     @State private var attempt = 0
@@ -2029,8 +2426,8 @@ struct ChatView: View {
     }
     @State private var scrollMemo = ScrollMemo()
     @State private var top = Top.far
-    /// The bot whose chat has been at its end since it was opened.
-    @State private var landedIn: Bot.ID?
+    /// The chat whose end has been reached since it opened (by `ChatModel.viewID`).
+    @State private var landedIn: UUID?
     /// How wide the bot's name floating over the chat is, so the find pill keeps clear of it.
     @Environment(\.pillWidth) private var pillWidth
     /// A panel is open over the window: cards behind it take no keys or clicks.
@@ -2047,13 +2444,14 @@ struct ChatView: View {
     }
 
     private struct LoadKey: Hashable {
-        let bot: Bot.ID
+        let viewID: UUID
         let attempt: Int
     }
 
     var body: some View {
         let theme = Theme(scheme)
-        let chat = roster.chat(for: bot)
+        let chat = roster.chat(for: target)
+        let targetLook = target.bot.map(roster.look(for:))
         GeometryReader { pane in
             // Only once the chat is loaded: a scroll view that opens empty and fills in
             // afterwards does not land exactly on its end.
@@ -2073,12 +2471,18 @@ struct ChatView: View {
                     // Not lazy: what is shown is a page or a few of the chat's latest rows
                     // (`ChatModel.window`), and a lazy stack anchored to the bottom can come up blank.
                     VStack(spacing: 14) {
+                        if target.isDraft, chat.items.isEmpty, !chat.isWorking, chat.questions.cards.isEmpty,
+                           !chat.notes.isEmpty || chat.sendProblem != nil {
+                            DraftChatEmptyState(roster: roster)
+                                .allowsHitTesting(!isCovered)
+                                .padding(.bottom, 12)
+                        }
                         let lines = chat.settledQuestions
                         ForEach(lines[nil] ?? []) { QuestionLine(asked: $0) }
                         // Made while the chat was empty: before everything said since.
                         ForEach(chat.notes.filter { $0.after == nil }) { note(chat, $0) }
                         ForEach(items) { item in
-                            MessageRow(item: item, look: look(of: item, in: chat), bot: bot, roster: roster, chat: chat, reactionPicker: $reactionPicker)
+                            MessageRow(item: item, look: look(of: item, in: chat), target: target, roster: roster, chat: chat, reactionPicker: $reactionPicker)
                                 .equatable()
                                 // Said outright, as for a part of a reply (`ReplyPart`).
                                 .alignmentGuide(HorizontalAlignment.center) { $0.width / 2 }
@@ -2091,13 +2495,13 @@ struct ChatView: View {
                         let shortcutsGoTo = open.first { if case .approval = $0.question.kind { true } else { false } }?.id
                         ForEach(open) { asked in
                             // Behind a panel the card takes no shortcut and no click.
-                            QuestionCard(asked: asked, bot: bot, look: roster.look(for: bot), gatewayName: roster.gatewayName ?? "the gateway",
+                            QuestionCard(asked: asked, target: target, look: targetLook, gatewayName: roster.gatewayName ?? "the gateway",
                                          chat: chat, takesShortcuts: !isCovered && asked.id == shortcutsGoTo)
                                 .disabled(isCovered)
                                 .id("question-\(asked.id)")
                         }
                         if chat.isWaitingForWords {
-                            WorkingMark(roster.look(for: bot), status: chat.waitingStatus)
+                            WorkingMark(targetLook, status: chat.waitingStatus)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.leading, 6)
                                 .padding(.top, 4)
@@ -2132,7 +2536,7 @@ struct ChatView: View {
                     )
                 } action: { before, place in
                     scrollMemo.last = place
-                    if place.atEnd, landedIn != bot.id { landedIn = bot.id }
+                    if place.atEnd, landedIn != chat.viewID { landedIn = chat.viewID }
                     // Rows read in above leave what was in sight where it was: as far from the
                     // end as it was the moment before they came (not when they were asked for,
                     // since the person may have scrolled meanwhile). Once, for those rows, and
@@ -2147,7 +2551,7 @@ struct ChatView: View {
                     // elsewhere, and saying now that it is near the top would read on at once.
                     if scrollMemo.pagingFrom == nil, top != place.top { top = place.top }
                 }
-                .onChange(of: chat.canLoadOlder && (top == .fits || top == .near && landedIn == bot.id), initial: true) { _, wants in
+                .onChange(of: chat.canLoadOlder && (top == .fits || top == .near && landedIn == chat.viewID), initial: true) { _, wants in
                     guard wants else { return }
                     // Away from the top until the chat says otherwise: the rows coming put it
                     // there, and what it last said is from before they came.
@@ -2156,7 +2560,7 @@ struct ChatView: View {
                     scrollMemo.reads += 1
                     let read = scrollMemo.reads
                     Task {
-                        let shown = await chat.loadOlder(bot, from: roster)
+                        let shown = await chat.loadOlder(target, from: roster)
                         // What came is in place: where the chat now is says whether to read on
                         // (a page that added nothing in sight changes nothing the chat would say
                         // by itself). One that did not come is not asked for again until the
@@ -2182,8 +2586,8 @@ struct ChatView: View {
                 .onChange(of: chat.questions.open.map(\.id)) { before, now in
                     if now.contains(where: { !before.contains($0) }) { withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) } }
                 }
-                // A fresh scroll view per bot: each chat opens at its end, wherever the last was left.
-                .id(bot.id)
+                // A fresh scroll view per chat: each opens at its end, while draft promotion keeps its viewID.
+                .id(chat.viewID)
                 // What scrolls up under the bot's name fades out before it gets there.
                 .overlay(alignment: .top) {
                     LinearGradient(
@@ -2269,7 +2673,16 @@ struct ChatView: View {
         .onChange(of: chat.findAsks) { if chat.phase == .loaded { isFinding = true } }
         .overlay {
             switch chat.phase {
-            case .loaded: EmptyView()
+            case .loaded:
+                if target.isDraft, chat.items.isEmpty, chat.notes.isEmpty,
+                   !chat.isWorking, chat.questions.cards.isEmpty, chat.sendProblem == nil {
+                    DraftChatEmptyState(roster: roster)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, chat.cannotSend ? 28 : composerHeight + 36)
+                        .allowsHitTesting(!isCovered)
+                } else {
+                    EmptyView()
+                }
             case .loading: ProgressView().controlSize(.small)
             case .unavailable(let reason):
                 notice(reason, theme)
@@ -2285,20 +2698,20 @@ struct ChatView: View {
             if chat.phase == .loaded, !chat.cannotSend {
                 VStack(spacing: -ClarifyPanel.underlap) {
                     if let asked = chat.questions.clarifying, case .clarify(let clarify) = asked.question.kind {
-                        ClarifyPanel(asked: asked, clarify: clarify, bot: bot, questions: chat.questions)
+                        ClarifyPanel(asked: asked, clarify: clarify, target: target, questions: chat.questions)
                             .frame(maxWidth: Composer.width)
                             .disabled(isCovered)
                             // A set of its own each time, so each is seen to appear.
                             .id(asked.instance)
                     }
-                    Composer(bot: bot, chat: chat, roster: roster)
+                    Composer(target: target, chat: chat, roster: roster)
                 }
                     .onGeometryChange(for: CGFloat.self, of: \.size.height) { composerHeight = $0 }
                     .padding(.horizontal, 24)
                     // A scroll bar that is always showing narrows the chat; stay in line with it.
                     .padding(.trailing, Self.scrollBarWidth)
                     .padding(.bottom, 16)
-                    .id(bot.id)
+                    .id(chat.viewID)
             }
         }
         // Files dropped anywhere on the chat go in the message box, to be sent with the
@@ -2320,10 +2733,10 @@ struct ChatView: View {
             return true
         }
         .coordinateSpace(name: Self.pane)
-        .task(id: LoadKey(bot: bot.id, attempt: attempt)) {
+        .task(id: LoadKey(viewID: chat.viewID, attempt: attempt)) {
             // Opened at its latest page, however far back it was read last time.
             chat.showLatest()
-            await chat.load(bot, from: roster)
+            await chat.load(target, from: roster)
         }
         // While clarifying questions are open the message box is their answer; what was
         // being typed is put aside until they go.
@@ -2345,7 +2758,7 @@ struct ChatView: View {
     }
 
     private func note(_ chat: ChatModel, _ note: ChatNote) -> some View {
-        NoteView(note: note, bot: bot.title) { chat.dismissNote(note.id) }
+        NoteView(note: note, bot: target.speakerTitle) { chat.dismissNote(note.id) }
             .id("note-\(note.id)")
     }
 
@@ -2354,10 +2767,10 @@ struct ChatView: View {
         isFinding = false
         findQuery = ""
         currentFind = nil
-        chat(for: bot).focus()
+        chat(for: target).focus()
     }
 
-    private func chat(for bot: Bot) -> ChatModel { roster.chat(for: bot) }
+    private func chat(for target: ChatTarget) -> ChatModel { roster.chat(for: target) }
 
     /// A part of a message, by its first block, to scroll to.
     static func partID(_ item: TranscriptItem.ID, _ stretch: Int) -> String { "\(item)#\(stretch)" }
@@ -2365,8 +2778,17 @@ struct ChatView: View {
     /// Every find in what the chat has on screen, from the top down.
     private func findsIn(_ chat: ChatModel) -> [ChatFind.Match] {
         ChatFind.matches(of: findQuery, in: chat.items.compactMap { item in
-            Self.shownBlocks(of: item, in: chat).map { (item.id, $0) }
+            Self.shownBlocks(of: item, in: chat).map { (item.id, mentioned($0, in: item)) }
         })
+    }
+
+    /// A message's blocks with each handle that names a bot drawn as that bot. Only in a
+    /// bot's chat, where bots can be reached by name; and not in a message still on its way,
+    /// shown as typed. Find looks through the same words the bubble shows.
+    private func mentioned(_ blocks: [StyledBlock], in item: TranscriptItem) -> [StyledBlock] {
+        guard case .bot = target.kind, !item.id.hasPrefix("user--"), !item.id.hasPrefix("bot--"),
+              blocks.contains(where: { $0.raw.contains("@") }) else { return blocks }
+        return Mentions.drawn(blocks, roster.mentionBook)
     }
 
     /// The blocks a message shows its words in, as its bubble lays them out. None for a
@@ -2377,6 +2799,7 @@ struct ChatView: View {
         case .bot(_, let said): text = said
         // As the bubble has it: a stored message without what was attached.
         case .user(let id, let sent): text = id < 0 ? sent : chat.parts(of: sent).words
+        case .fromBot(_, let message): text = message.words
         case .date, .activity, .notice: return nil
         }
         guard !text.isEmpty else { return nil }
@@ -2387,7 +2810,18 @@ struct ChatView: View {
     private func look(of item: TranscriptItem, in chat: ChatModel) -> RowLook {
         var look = RowLook(zoom: TextZoom.clamped(zoom))
         switch item {
-        case .date, .activity, .notice:
+        case .date, .activity:
+            return look
+        case .notice(_, let notice):
+            // A message to another bot coming back: said with that bot's name and face.
+            // By the bot the job's command names, or the handle Hermes said it by.
+            if let delivery = notice.delivery,
+               let bot = roster.bots.first(where: { $0.id == delivery.profile })
+                ?? roster.bots.first(where: { delivery.handle != nil && roster.handle(of: $0) == delivery.handle }) {
+                look.sender = roster.looks[bot.id] ?? bot.look
+                look.senderName = bot.title
+                look.senderID = bot.id
+            }
             return look
         case .bot(let id, let text):
             look.reactions = chat.reactions[id] ?? []
@@ -2404,13 +2838,24 @@ struct ChatView: View {
             if id >= 0 { look.parts = chat.parts(of: text) }
             if id == chat.sentAttachmentsRow { look.onItsWay = chat.sentAttachments }
             look.blocks = shownMarked(item, id < 0 ? text : look.parts.words, in: chat)
+        case .fromBot(let id, let message):
+            // What this bot made of it shows on it, as on the person's messages.
+            look.reactions = chat.reactions[id] ?? []
+            // Its face and name as the roster has them now; a bot no longer there keeps the
+            // name it signed with.
+            let sender = message.sender(among: roster.bots)
+            look.sender = sender.map { roster.looks[$0.id] ?? $0.look }
+            look.senderName = sender?.title ?? message.name
+            look.senderID = sender?.id
+            look.blocks = shownMarked(item, message.words, in: chat)
         }
         return look
     }
 
     /// A message's blocks as its bubble shows them, with what is found marked.
     private func shownMarked(_ item: TranscriptItem, _ text: String, in chat: ChatModel) -> [StyledBlock] {
-        let shown = chat.styled[item.id] ?? [StyledBlock(id: 0, kind: .paragraph, raw: text, text: AttributedString(text))]
+        // Handles are drawn as bots first, so a find is marked in the words as shown.
+        let shown = mentioned(chat.styled[item.id] ?? [StyledBlock(id: 0, kind: .paragraph, raw: text, text: AttributedString(text))], in: item)
         return isFinding ? ChatFind.marked(shown, in: item.id, query: findQuery, current: currentFind, theme: Theme(scheme)) : shown
     }
 
@@ -2493,9 +2938,21 @@ struct ChatView: View {
             default:
                 break
             }
+            var faceDrawnFor: MentionBook.Entry?
             for run in block.text.runs {
                 var font = NSFont.systemFont(ofSize: size, weight: weight)
                 var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor(theme.text)]
+                // A bot named by its handle: its face goes before its name, once.
+                let mention = run[MentionKey.self]
+                if let mention, mention != faceDrawnFor, let face = Mentions.face(mention.look, side: size, dark: theme.isDark) {
+                    let piece = NSMutableAttributedString(attachment: face)
+                    // A narrow space that never breaks, so the face stays with its name.
+                    piece.append(NSAttributedString(string: "\u{202F}"))
+                    piece.addAttribute(.font, value: font, range: NSRange(location: 0, length: piece.length))
+                    if let link = Mentions.link(to: mention.id) { piece.addAttribute(.link, value: link, range: NSRange(location: 0, length: piece.length)) }
+                    paragraph.append(piece)
+                }
+                faceDrawnFor = mention
                 if let intent = run.inlinePresentationIntent {
                     if intent.contains(.code) { font = NSFont.monospacedSystemFont(ofSize: size - 1, weight: weight) }
                     if intent.contains(.stronglyEmphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) }
@@ -2505,6 +2962,9 @@ struct ChatView: View {
                 if let link = run.link {
                     attributes[.link] = link
                     attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                } else if let mention, let link = Mentions.link(to: mention.id) {
+                    // A bot's name leads to its chat: the pointing hand, and nothing drawn.
+                    attributes[.link] = link
                 }
                 // The newest words, in grey for a moment: painted over, from here to the end.
                 if run.foregroundColor != nil, greyFrom == nil { greyFrom = whole.length + paragraph.length }
@@ -2550,7 +3010,30 @@ struct RowLook: Equatable {
     /// What went with the person's stored message, and what is on its way with theirs.
     var parts = SentParts(stored: "")
     var onItsWay: [PickedFile] = []
+    /// For what another bot said: its face, where it is still on the gateway, and its name.
+    var sender: AvatarLook?
+    var senderName = ""
+    /// That bot, where it is one on this gateway: a click on its name goes to its chat.
+    var senderID: Bot.ID?
     var zoom: CGFloat = 1
+}
+
+/// A bot's face and name where they stand for the bot: a click goes to its chat, under the
+/// pointing hand and with nothing else drawn. A bot that is not on this gateway is only shown.
+struct ToBot<Label: View>: View {
+    let id: Bot.ID?
+    let roster: RosterModel
+    @ViewBuilder let label: Label
+
+    var body: some View {
+        if let id {
+            Button { roster.selectedID = id } label: { HStack(spacing: 5) { label }.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .pointerStyle(.link)
+        } else {
+            HStack(spacing: 5) { label }
+        }
+    }
 }
 
 /// One row of the chat. A view of its own, compared by what it shows, so that a redraw of
@@ -2561,14 +3044,14 @@ struct RowLook: Equatable {
 struct MessageRow: View, Equatable {
     let item: TranscriptItem
     let look: RowLook
-    let bot: Bot
+    let target: ChatTarget
     let roster: RosterModel
     let chat: ChatModel
     @Binding var reactionPicker: ReactionPickerTarget?
     @Environment(\.colorScheme) private var scheme
 
     nonisolated static func == (a: MessageRow, b: MessageRow) -> Bool {
-        a.item == b.item && a.look == b.look && a.bot == b.bot && a.roster === b.roster && a.chat === b.chat
+        a.item == b.item && a.look == b.look && a.target == b.target && a.roster === b.roster && a.chat === b.chat
     }
 
     var body: some View {
@@ -2592,8 +3075,25 @@ struct MessageRow: View, Equatable {
             // Hermes telling the bot its background work moved on: a quiet line, as Hermes's
             // own app shows it, never the person's bubble. The command it ran is on hover.
             HStack(spacing: 5) {
-                Text(notice.summary)
-                    .lineLimit(1)
+                if let delivery = notice.delivery, !look.senderName.isEmpty {
+                  ToBot(id: look.senderID, roster: roster) {
+                    // Another bot's answer arriving, or not: its face and what came of it,
+                    // and never the command that carried the message.
+                    if let sender = look.sender { BotAvatar(sender, size: 14) }
+                    let name = ShownText.visible(look.senderName, oneLine: true)
+                    let words = switch delivery.outcome {
+                    case .answered: "\(name) answered"
+                    case .delivered: "Delivered to \(name)"
+                    case .unanswered: "\(name) didn't answer"
+                    case .unknown: "A message to \(name) ended"
+                    }
+                    Text(verbatim: words)
+                        .lineLimit(1)
+                  }
+                } else {
+                    Text(notice.summary)
+                        .lineLimit(1)
+                }
                 if let command = notice.command {
                     Text("·")
                     Text(verbatim: ShownText.visible(command, oneLine: true))
@@ -2606,11 +3106,45 @@ struct MessageRow: View, Equatable {
             .foregroundStyle(theme.secondaryText)
             .frame(maxWidth: 560)
             .help(notice.command.map { ShownText.visible($0, oneLine: true) } ?? "")
+        case .fromBot(_, let message):
+            // What another bot said to this one. Hermes stores it as the person's, but they
+            // did not say it: it sits on the bots' side under "From <bot>" and the sender's
+            // face, outlined and not filled, so three voices read by side and fill alone:
+            // the person's filled on the right, this bot's filled on the left, another
+            // bot's outlined on the left.
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    ToBot(id: look.senderID, roster: roster) {
+                        if let sender = look.sender { BotAvatar(sender, size: 16) }
+                        Text(verbatim: "From \(ShownText.visible(look.senderName, oneLine: true))")
+                    }
+                    if !message.wantsReply {
+                        Text("· No reply needed")
+                    }
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(theme.secondaryText)
+                .lineLimit(1)
+                .padding(.leading, 4)
+                WithActions(
+                    text: message.words, isLeading: true,
+                    turnAction: nil,
+                    hasReactions: !look.reactions.isEmpty,
+                    reactionPicker: $reactionPicker
+                ) {
+                    NoWiderThan(width: 560) {
+                        bubble(theme)
+                            .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(theme.bubbleEdge))
+                            .reactions(look.reactions, isLeading: true, canChange: false, speaker: target.isRegular ? "Hermes" : "the bot") { _ in }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .bot(let id, let text):
             WithActions(
                 text: text, isLeading: true,
                 canReact: look.canReact,
-                turnAction: look.canRetry ? .retry { chat.retry(bot, through: roster) } : nil,
+                turnAction: look.canRetry ? .retry { chat.retry(target, through: roster) } : nil,
                 hasReactions: !look.reactions.isEmpty,
                 reactionPicker: $reactionPicker,
                 reactionRow: id
@@ -2620,8 +3154,8 @@ struct MessageRow: View, Equatable {
                     bubble(theme)
                         .background(theme.bubble, in: RoundedRectangle(cornerRadius: 15))
                         .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(theme.bubbleEdge))
-                        .reactions(look.reactions, isLeading: true, canChange: look.canReact) {
-                            chat.react($0, to: id, of: bot, through: roster)
+                        .reactions(look.reactions, isLeading: true, canChange: look.canReact, speaker: target.isRegular ? "Hermes" : "the bot") {
+                            chat.react($0, to: id, of: target, through: roster)
                         }
                 }
             }
@@ -2640,21 +3174,21 @@ struct MessageRow: View, Equatable {
                         // A message that was only what went with it still takes Undo.
                         WithActions(
                             text: "", isLeading: false,
-                            turnAction: look.canUndo ? .undo { chat.undo(bot, through: roster) } : nil,
+                            turnAction: look.canUndo ? .undo { chat.undo(target, through: roster) } : nil,
                             hasReactions: !look.reactions.isEmpty,
                             reactionPicker: $reactionPicker
                         ) {
-                            SentAttachments(picked: onItsWay, images: parts.images, files: parts.files, bot: bot, roster: roster)
-                                .reactions(look.reactions, isLeading: false, canChange: false) { _ in }
+                            SentAttachments(picked: onItsWay, images: parts.images, files: parts.files, target: target, roster: roster)
+                                .reactions(look.reactions, isLeading: false, canChange: false, speaker: target.isRegular ? "Hermes" : "the bot") { _ in }
                         }
                     } else {
-                        SentAttachments(picked: onItsWay, images: parts.images, files: parts.files, bot: bot, roster: roster)
+                        SentAttachments(picked: onItsWay, images: parts.images, files: parts.files, target: target, roster: roster)
                     }
                 }
                 if !words.isEmpty {
                     WithActions(
                         text: words, isLeading: false,
-                        turnAction: look.canUndo ? .undo { chat.undo(bot, through: roster) } : nil,
+                        turnAction: look.canUndo ? .undo { chat.undo(target, through: roster) } : nil,
                         hasReactions: !look.reactions.isEmpty,
                         reactionPicker: $reactionPicker
                     ) {
@@ -2662,7 +3196,7 @@ struct MessageRow: View, Equatable {
                             bubble(theme)
                                 .background(theme.sentBubble, in: RoundedRectangle(cornerRadius: 18))
                                 // The bot's reactions to it; the person reacts to the bot's.
-                                .reactions(look.reactions, isLeading: false, canChange: false) { _ in }
+                                .reactions(look.reactions, isLeading: false, canChange: false, speaker: target.isRegular ? "Hermes" : "the bot") { _ in }
                         }
                     }
                 }
@@ -2680,7 +3214,7 @@ struct MessageRow: View, Equatable {
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(stretches.enumerated()), id: \.element.id) { index, stretch in
                 ReplyPart(blocks: stretch.blocks, flows: stretch.flows, zoom: zoom, isSettled: look.isSettled,
-                          itemID: item.id, bot: bot, roster: roster, chat: chat)
+                          itemID: item.id, target: target, roster: roster, chat: chat)
                     .equatable()
                 // As tall as its words need at this width: with more than one block, a
                 // long paragraph was otherwise cut to a line with an ellipsis.
@@ -2709,14 +3243,15 @@ struct ReplyPart: View, Equatable {
     let zoom: CGFloat
     let isSettled: Bool
     let itemID: TranscriptItem.ID
-    let bot: Bot
+    /// The chat it is in; none in a group chat, whose words name no files to show.
+    let target: ChatTarget?
     let roster: RosterModel
-    let chat: ChatModel
+    let chat: ChatModel?
     @Environment(\.colorScheme) private var scheme
 
     nonisolated static func == (a: ReplyPart, b: ReplyPart) -> Bool {
         a.flows == b.flows && a.zoom == b.zoom && a.isSettled == b.isSettled && a.itemID == b.itemID
-            && a.blocks == b.blocks && a.bot == b.bot && a.roster === b.roster && a.chat === b.chat
+            && a.blocks == b.blocks && a.target == b.target && a.roster === b.roster && a.chat === b.chat
     }
 
     var body: some View {
@@ -2812,12 +3347,20 @@ struct ReplyPart: View, Equatable {
         case .file:
             // A view of its own for each file: what one fetched is never shown for another
             // whose name took its place.
-            HandedFile(path: block.raw, bot: bot, roster: roster, isSettled: isSettled)
-                .id(block.raw)
+            if let target {
+                HandedFile(path: block.raw, target: target, roster: roster, isSettled: isSettled)
+                    .id(block.raw)
+            } else {
+                Text(verbatim: block.raw)
+            }
         case .page:
-            InlinePage(path: block.raw, bot: bot, roster: roster, chat: chat, key: ChatModel.pageKey(itemID, block.id), isSettled: isSettled)
-                .lineSpacing(4)
-                .id(block.raw)
+            if let target, let chat {
+                InlinePage(path: block.raw, target: target, roster: roster, chat: chat, key: ChatModel.pageKey(itemID, block.id), isSettled: isSettled)
+                    .lineSpacing(4)
+                    .id(block.raw)
+            } else {
+                Text(verbatim: block.raw)
+            }
         }
     }
 }
@@ -2842,7 +3385,7 @@ private struct NoWiderThan: Layout {
 /// as the reference shows its message actions. Copy takes the whole message as written
 /// (selecting with the pointer takes one block of a reply at a time). On a bot's reply, Add
 /// reaction; on the latest turn, Retry or Undo.
-private struct WithActions<Bubble: View>: View {
+struct WithActions<Bubble: View>: View {
     /// Retry on the bot's last answer, or Undo on the person's last message.
     enum TurnAction {
         case retry(() -> Void)
@@ -3047,19 +3590,30 @@ struct ReactionCapsule: View {
     static let height: CGFloat = 38
 
     let row: Int
-    let bot: Bot
+    let target: ChatTarget
     let roster: RosterModel
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
 
+    init(row: Int, target: ChatTarget, roster: RosterModel, close: @escaping () -> Void) {
+        self.row = row
+        self.target = target
+        self.roster = roster
+        self.close = close
+    }
+
+    init(row: Int, bot: Bot, roster: RosterModel, close: @escaping () -> Void) {
+        self.init(row: row, target: ChatTarget(bot), roster: roster, close: close)
+    }
+
     var body: some View {
         let theme = Theme(scheme)
-        let chat = roster.chat(for: bot)
+        let chat = roster.chat(for: target)
         HStack(spacing: 2) {
             ForEach(ChatModel.quickReactions, id: \.self) { emoji in
                 EmojiChoice(emoji: emoji, isChosen: emoji == chat.myReaction(on: row)) {
                     close()
-                    chat.react(emoji, to: row, of: bot, through: roster)
+                    chat.react(emoji, to: row, of: target, through: roster)
                 }
             }
         }
@@ -3080,13 +3634,13 @@ extension View {
     /// reply and its trailing one for the person's message. One emoji from both sides is one
     /// pill with a count. The person's own is lit, and a click on it takes it off.
     @ViewBuilder
-    func reactions(_ reactions: [Reaction], isLeading: Bool, canChange: Bool, change: @escaping (String) -> Void) -> some View {
+    func reactions(_ reactions: [Reaction], isLeading: Bool, canChange: Bool, speaker: String = "the bot", change: @escaping (String) -> Void) -> some View {
         if reactions.isEmpty {
             self
         } else {
             self
                 .overlay(alignment: isLeading ? .bottomLeading : .bottomTrailing) {
-                    ReactionPills(reactions: reactions, canChange: canChange, change: change)
+                    ReactionPills(reactions: reactions, canChange: canChange, speaker: speaker, change: change)
                         .padding(.horizontal, 10)
                         .offset(y: 20)
                 }
@@ -3098,6 +3652,7 @@ extension View {
 private struct ReactionPills: View {
     let reactions: [Reaction]
     let canChange: Bool
+    let speaker: String
     let change: (String) -> Void
     @Environment(\.colorScheme) private var scheme
 
@@ -3120,23 +3675,24 @@ private struct ReactionPills: View {
 
     var body: some View {
         let theme = Theme(scheme)
+        let capSpeaker = speaker == "Hermes" ? "Hermes" : "The bot"
         // In the order first given, one pill to each emoji.
         let emoji = reactions.map(\.emoji).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         HStack(spacing: 4) {
             ForEach(emoji, id: \.self) { one in
                 let from = reactions.filter { $0.emoji == one }
                 let isMine = from.contains(where: \.isPersons)
-                let who = isMine ? (from.count > 1 ? "You and the bot" : "You") : "The bot"
+                let who = isMine ? (from.count > 1 ? "You and \(speaker)" : "You") : capSpeaker
                 if isMine, canChange {
                     WhenHovered { isOver in
                         Button { change(one) } label: { pill(one, count: from.count, isMine: true, isOver: isOver, theme) }
                             .buttonStyle(.plain)
                     }
-                    .help(from.count > 1 ? "You and the bot. Click to remove yours." : "Your reaction. Click to remove it.")
+                    .help(from.count > 1 ? "You and \(speaker). Click to remove yours." : "Your reaction. Click to remove it.")
                     .accessibilityLabel("\(one), \(who). Remove your reaction")
                 } else {
                     pill(one, count: from.count, isMine: isMine, isOver: false, theme)
-                        .help(isMine ? (from.count > 1 ? "You and the bot" : "Your reaction") : "The bot's reaction")
+                        .help(isMine ? (from.count > 1 ? "You and \(speaker)" : "Your reaction") : "\(capSpeaker)'s reaction")
                         .accessibilityLabel("\(one), \(who)")
                 }
             }
@@ -3162,7 +3718,7 @@ private struct Composer: View {
     /// The chat column and the composer share one width.
     static let width: CGFloat = 960
 
-    let bot: Bot
+    let target: ChatTarget
     @Bindable var chat: ChatModel
     let roster: RosterModel
     @FocusState private var isFocused: Bool
@@ -3178,8 +3734,38 @@ private struct Composer: View {
     /// Where the pointer was when the menu opened. Until it moves, it lights nothing: a menu
     /// opening under a resting pointer must not choose what Return then runs.
     @State private var pointerAtOpen: CGPoint?
+    /// The lit row of the menu of bots to name, and what the box held when Escape closed it.
+    @State private var mentionChoice = 0
+    @State private var mentionClosedAt: String?
+    /// The caret stands at the end of the box with nothing selected, as far as is known: the
+    /// menu of bots is for a name being typed there, and takes no keys while the person is
+    /// editing further up.
+    @State private var caretAtEnd = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isCovered) private var isCovered
+
+    /// The other bots that answer to a handle being typed at the end of the box, in a bot's
+    /// chat: a bot can be asked to write to another by name. Empty when no name is being typed.
+    private var mentions: [Bot] {
+        guard !isCovered, caretAtEnd, menu == nil, clarifying == nil, chat.confirming == nil, chat.draft != mentionClosedAt,
+              let typed = GroupMention.typing(in: chat.draft) else { return [] }
+        // No more than fit above the box: typing narrows them.
+        return Array(roster.mentionChoices(for: typed, in: target).prefix(Self.mostMentions))
+    }
+
+    private static let mostMentions = 7
+
+    private func chooseMention(_ bot: Bot) {
+        chat.draft = GroupMention.finish(chat.draft, with: roster.handle(of: bot))
+        mentionChoice = 0
+        isFocused = true
+        // The caret goes after the name and its space, to go on typing, once the box has
+        // taken the new words: left to itself it can stay where the @ was.
+        DispatchQueue.main.async {
+            guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView else { return }
+            editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        }
+    }
 
     /// The set of clarifying questions the message box answers while it is open, and
     /// while its answer is on its way (the box then takes nothing).
@@ -3190,7 +3776,9 @@ private struct Composer: View {
 
     /// What the empty box says: what it is for while clarifying questions are open.
     private var placeholder: String {
-        guard let asked = clarifying, case .clarify(let clarify) = asked.question.kind else { return "Message \(bot.title)" }
+        guard let asked = clarifying, case .clarify(let clarify) = asked.question.kind else {
+            return target.isRegular ? "Message Hermes" : "Message \(target.displayTitle)"
+        }
         let question = clarify.questions[min(chat.questions.progress(of: asked).place, clarify.questions.count - 1)]
         if question.choices.isEmpty { return "Type your answer" }
         if question.multiSelect { return "Add your own answer, or leave this blank to use the selected options" }
@@ -3200,14 +3788,18 @@ private struct Composer: View {
     /// Answers the question showing in the panel over the box with what is typed, or with
     /// what is picked when nothing is.
     private func answerClarifying() {
-        if chat.questions.answerShowing(with: chat.draft, for: bot) { chat.draft = "" }
+        if chat.questions.answerShowing(with: chat.draft, for: target) { chat.draft = "" }
     }
 
     /// The commands the slash menu shows for what is typed, or nil when it is not open.
     private var menu: [SlashCommand]? {
         // Not while the box answers the bot's questions: what is typed there is the answer.
         guard !isCovered, chat.draft != menuClosedAt, chat.confirming == nil, clarifying == nil else { return nil }
-        return SlashCommand.matching(chat.draft, offered: roster.offeredCommands)
+        return SlashCommand.matching(
+            chat.draft,
+            offered: ChatModel.offeredCommands(for: target, roster: roster),
+            includeRegularExtras: target.isRegular
+        )
     }
 
     /// The lit command: the one named while it is still listed, otherwise the first.
@@ -3223,9 +3815,28 @@ private struct Composer: View {
             chat.draft = "/\(command.name) "
         } else {
             chat.draft = "/\(command.name)"
-            chat.submit(to: bot, through: roster)
+            chat.submit(to: target, through: roster)
         }
         isFocused = true
+    }
+
+    /// The bot lit in the menu of bots, or nil when it is not open.
+    private var litMention: Bot? {
+        let offered = mentions
+        return offered.isEmpty ? nil : offered[min(mentionChoice, offered.count - 1)]
+    }
+
+    /// A key by itself. The bots menu takes its keys only so: with Shift, Option or Command
+    /// they are the box's own.
+    private static func isPlain(_ press: KeyPress) -> Bool {
+        press.modifiers.subtracting([.numericPad, .function]).isEmpty
+    }
+
+    private func moveInMentions(_ step: Int) -> KeyPress.Result {
+        let offered = mentions
+        guard !offered.isEmpty else { return .ignored }
+        mentionChoice = (min(mentionChoice, offered.count - 1) + step + offered.count) % offered.count
+        return .handled
     }
 
     private func moveInMenu(_ step: Int, _ menu: [SlashCommand]) {
@@ -3248,7 +3859,7 @@ private struct Composer: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.prompt = "Attach"
-        panel.message = "Choose files to send to \(bot.title)"
+        panel.message = "Choose files to send to \(target.speakerTitle)"
         if panel.runModal() == .OK { chat.attach(panel.urls) }
     }
 
@@ -3344,8 +3955,11 @@ private struct Composer: View {
                             if !clarifyAnswering { answerClarifying() }
                         } else if let menu, let lit = lit(in: menu) {
                             choose(lit)
+                        } else if let bot = litMention {
+                            // With the menu of bots up, Return names the lit one.
+                            chooseMention(bot)
                         } else {
-                            chat.submit(to: bot, through: roster)
+                            chat.submit(to: target, through: roster)
                         }
                     } else {
                         return .ignored
@@ -3355,7 +3969,7 @@ private struct Composer: View {
                 // Escape puts the clarifying questions aside unanswered, as Cancel does.
                 .onKeyPress(.escape, phases: .down) { _ in
                     guard let asked = clarifying else { return .ignored }
-                    if asked.state == .open { chat.questions.answer(asked.instance, with: .skipped, for: bot) }
+                    if asked.state == .open { chat.questions.answer(asked.instance, with: .skipped, for: target) }
                     return .handled
                 }
                 // A choice of the question showing is picked by its number, while nothing is
@@ -3367,33 +3981,41 @@ private struct Composer: View {
                     return chat.questions.toggle(digit - 1, in: asked.instance) ? .handled : .ignored
                 }
                 // The slash menu's keys, only while it is open: otherwise they are the box's.
-                .onKeyPress(.downArrow) {
-                    guard let menu else { return .ignored }
+                .onKeyPress(.downArrow, phases: [.down, .repeat]) { press in
+                    guard let menu else { return Self.isPlain(press) ? moveInMentions(1) : .ignored }
                     moveInMenu(1, menu)
                     return .handled
                 }
-                .onKeyPress(.upArrow) {
-                    guard let menu else { return .ignored }
+                .onKeyPress(.upArrow, phases: [.down, .repeat]) { press in
+                    guard let menu else { return Self.isPlain(press) ? moveInMentions(-1) : .ignored }
                     moveInMenu(-1, menu)
                     return .handled
                 }
-                .onKeyPress(.tab) {
+                .onKeyPress(.tab, phases: .down) { press in
                     // Tab puts the name in the box, to type after.
-                    guard let menu, let lit = lit(in: menu) else { return .ignored }
+                    guard let menu, let lit = lit(in: menu) else {
+                        guard Self.isPlain(press), let bot = litMention else { return .ignored }
+                        chooseMention(bot)
+                        return .handled
+                    }
                     litCommand = nil
                     chat.draft = "/\(lit.name) "
                     return .handled
                 }
                 .onKeyPress(.escape) {
                     // Closes the menu and leaves what was typed.
-                    guard menu != nil else { return .ignored }
+                    guard menu != nil else {
+                        guard !mentions.isEmpty else { return .ignored }
+                        mentionClosedAt = chat.draft
+                        return .handled
+                    }
                     menuClosedAt = chat.draft
                     return .handled
                 }
             // With words typed the button sends them, even mid-answer; otherwise it stops the bot.
             if clarifyAnswering, chat.canStop {
                 // The answer is on its way: the bot can still be stopped.
-                button("stop.fill", "Stop", size: 10, theme) { chat.stop(bot) }
+                button("stop.fill", "Stop", size: 10, theme) { chat.stop(target) }
             } else if clarifying != nil {
                 button("arrow.up", "Answer", size: 14, theme) { answerClarifying() }
                     // Nothing to answer with yet: seen not to do anything, and does nothing.
@@ -3402,10 +4024,10 @@ private struct Composer: View {
             } else if canSend {
                 // With the slash menu open it does what Return does: chooses.
                 button("arrow.up", "Send message", size: 14, theme) {
-                    if let menu, let lit = lit(in: menu) { choose(lit) } else { chat.submit(to: bot, through: roster) }
+                    if let menu, let lit = lit(in: menu) { choose(lit) } else { chat.submit(to: target, through: roster) }
                 }
             } else if chat.canStop {
-                button("stop.fill", "Stop", size: 10, theme) { chat.stop(bot) }
+                button("stop.fill", "Stop", size: 10, theme) { chat.stop(target) }
             }
         }
         }
@@ -3419,25 +4041,54 @@ private struct Composer: View {
         // The slash menu floats above the box, from its leading edge.
         .overlay(alignment: .topLeading) {
             if let menu {
-                SlashMenu(commands: menu, lit: lit(in: menu), scrollAsks: menuScrollAsks, choose: choose) { command in
+                SlashMenu(commands: menu, lit: lit(in: menu), scrollAsks: menuScrollAsks, isRegular: target.isRegular, choose: choose) { command in
                     // Only once the pointer has really moved since the menu opened.
                     guard NSEvent.mouseLocation != pointerAtOpen else { return }
                     pointerAtOpen = nil
                     litCommand = command.name
                 }
                     .offset(y: -SlashMenu.height(for: menu) - 8)
+            } else if !mentions.isEmpty {
+                // The bots to name, in the same place and look, as in a group chat.
+                let offered = mentions
+                MentionMenu(
+                    handles: offered.map { roster.handle(of: $0) }, lit: min(mentionChoice, offered.count - 1),
+                    look: { handle in offered.first { roster.handle(of: $0) == handle }.map { roster.look(for: $0) } },
+                    name: { handle in offered.first { roster.handle(of: $0) == handle }?.title ?? handle },
+                    light: { mentionChoice = $0 }
+                ) { handle in
+                    if let bot = offered.first(where: { roster.handle(of: $0) == handle }) { chooseMention(bot) }
+                }
+                .frame(width: 360)
+                .offset(y: -MentionMenu.height(rows: offered.count) - 8)
             }
         }
         // Typing goes back to the first command that answers, as in search.
         .onChange(of: chat.draft) {
             litCommand = nil
+            mentionChoice = 0
+            if chat.draft != mentionClosedAt { mentionClosedAt = nil }
             // Escape kept the menu closed for that text only, not whenever it comes again.
             if chat.draft != menuClosedAt { menuClosedAt = nil }
             menuScrollAsks += 1
         }
         .onChange(of: menu != nil) { _, open in pointerAtOpen = open ? NSEvent.mouseLocation : nil }
+        // Where the caret is, from the box's own editor, which says when it moves.
+        .onReceive(NotificationCenter.default.publisher(for: NSTextView.didChangeSelectionNotification)) { note in
+            // Not asked of the box's focus as SwiftUI has it, which can come a moment after
+            // the editor says where its caret is.
+            guard let editor = note.object as? NSTextView, editor === NSApp.keyWindow?.firstResponder else { return }
+            let range = editor.selectedRange()
+            let atEnd = range.length == 0 && range.location == (editor.string as NSString).length
+            if atEnd != caretAtEnd { caretAtEnd = atEnd }
+        }
+        .onChange(of: isFocused) { if !isFocused { caretAtEnd = true } }
         .task { await roster.readCommands() }
-        .onAppear { isFocused = true }
+        .onAppear {
+            isFocused = true
+            // For screenshots in development: HERMES_BOT_DRAFT puts words in the box.
+            if let words = ProcessInfo.processInfo.environment["HERMES_BOT_DRAFT"], chat.draft.isEmpty { chat.draft = words }
+        }
         .onChange(of: chat.focusAsks) { isFocused = true }
         // The box took nothing while the questions' answer went: the caret comes back after,
         // if it was here when the answer went and has not been taken somewhere else since.

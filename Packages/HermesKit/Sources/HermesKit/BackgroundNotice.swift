@@ -13,9 +13,103 @@ public struct BackgroundNotice: Sendable, Equatable {
     /// The command the job ran, as Hermes gave it; none for several jobs at once.
     public let command: String?
 
-    public init(summary: String, command: String?) {
+    /// The job was a message to another bot being delivered, and this is how it ended. Hermes
+    /// carries one bot's message to another with a background job of the sender's
+    /// (`bots/dm_delivery.py`), so the other bot's answer comes back as that job finishing.
+    public let delivery: Delivery?
+
+    public struct Delivery: Sendable, Equatable {
+        public enum Outcome: Sendable, Equatable {
+            /// The other bot answered.
+            case answered
+            /// It took the message and said nothing back, as for one that wanted no answer.
+            case delivered
+            /// It did not answer: not reached, still at work, stopped.
+            case unanswered
+            /// The job ended and what Hermes kept of it does not say how.
+            case unknown
+        }
+
+        /// The bot the message went to, by its id on the gateway, where that can be told.
+        public let profile: String?
+        /// The handle Hermes named it by in what the job printed, where it did.
+        public let handle: String?
+        public let outcome: Outcome
+        /// It went to several bots at once, and the outcome is all of theirs together.
+        public let isSeveral: Bool
+        /// It went to a bot on another machine, named as Hermes names it ("@garden on mini").
+        public let elsewhere: String?
+
+        public init(profile: String?, handle: String? = nil, outcome: Outcome, isSeveral: Bool = false, elsewhere: String? = nil) {
+            self.profile = profile
+            self.handle = handle
+            self.outcome = outcome
+            self.isSeveral = isSeveral
+            self.elsewhere = elsewhere
+        }
+    }
+
+    public init(summary: String, command: String?, delivery: Delivery? = nil) {
         self.summary = summary
         self.command = command
+        self.delivery = delivery
+    }
+
+    /// What a job that carried a message to another bot says of itself, read from the job's
+    /// own command, the one line of the notice Hermes writes it on. Hermes carries messages
+    /// by three runners (`bots/dm_delivery.py`, `bots/dm_coordination.py`, `bots/relay.py`):
+    ///  - `--run-delivery … <hermes> -p <bot>`, to one bot on this gateway, named last on the
+    ///    line; what it prints leads with one sentence on how it ended (`outcome_line`);
+    ///  - `--fan-out <file>`, to several at once, whose sentence is every bot's joined;
+    ///  - `--wait-reply <file> <who> <seconds>`, to a bot on another machine, which prints
+    ///    "Reply from <who>:" and the answer.
+    /// A delivery by a peer gateway (`… -p <the sender> peer dm <target>`) prints the answer
+    /// alone and names only the sender, so it is left as any other job: said wrong, it would
+    /// put the sender's own name and face to it.
+    static func delivery(command: String?, in text: String) -> Delivery? {
+        guard let command else { return nil }
+        let said = text.firstMatch(of: /"outcome":\s*"((?:[^"\\]|\\.)*)"/).map { String($0.1) }
+        func outcome(_ sentence: String?) -> Delivery.Outcome {
+            guard let sentence else { return .unknown }
+            if sentence.contains(" never answered") { return .unanswered }
+            if sentence.contains(" answered.") { return .answered }
+            if sentence.contains(" without replying") { return .delivered }
+            return .unknown
+        }
+        if command.contains(" --fan-out ") {
+            // Every bot's sentence in one: answered only if none of them did not.
+            return Delivery(profile: nil, handle: nil, outcome: outcome(said), isSeveral: true)
+        }
+        if command.contains(" --wait-reply ") {
+            let who = text.firstMatch(of: /(?m)^Reply\ from\ (.+):$/).map { String($0.1) }
+            return Delivery(profile: nil, handle: nil, outcome: who == nil ? .unknown : .answered, elsewhere: who ?? "a bot on another machine")
+        }
+        guard command.contains(" --run-delivery "), !command.contains(" peer dm "),
+              let bot = command.firstMatch(of: /hermes(?:\.exe)?['"]?\ -p\ ['"]?([a-z0-9][a-z0-9_-]{0,63})['"]?\s*$/) else { return nil }
+        // The sentence names a bot other than the main one by its handle ("@garden answered.").
+        let handle = said?.firstMatch(of: /^@([a-z0-9][a-z0-9_-]{0,63})\ /).map { String($0.1) }
+        return Delivery(profile: String(bot.1), handle: handle, outcome: outcome(said))
+    }
+
+    /// The app's words for a delivery where it has no bot of its own to name.
+    static func words(for delivery: Delivery) -> String {
+        if let who = delivery.elsewhere {
+            return delivery.outcome == .answered ? "\(who) answered" : "A message to \(who) ended"
+        }
+        if delivery.isSeveral {
+            return switch delivery.outcome {
+            case .answered: "The other bots answered"
+            case .delivered: "Delivered to the other bots"
+            case .unanswered: "Not every bot answered"
+            case .unknown: "A message to other bots ended"
+            }
+        }
+        return switch delivery.outcome {
+        case .answered: "Another bot answered"
+        case .delivered: "Delivered to another bot"
+        case .unanswered: "Another bot didn't answer"
+        case .unknown: "A message to another bot ended"
+        }
     }
 
     /// The kind a gateway gives the row it writes when a background job finishes. Other
@@ -34,7 +128,17 @@ public struct BackgroundNotice: Sendable, Equatable {
             return marked ? title(text) : nil
         }
         guard summary != batch else { return BackgroundNotice(summary: summary, command: nil) }
-        return BackgroundNotice(summary: summary, command: command(in: text))
+        // Only a job that has ended: one still running, or that matched what it watches for,
+        // says so as any other job does.
+        let ended = !text.hasPrefix("[Background process ") && !text.prefix { $0 != "\n" }.contains(" matched watch pattern")
+        // The command is the one line above what the job printed: a job that only printed
+        // another's command is not that job.
+        let command = command(in: text)
+        if ended, let delivery = delivery(command: command, in: text) {
+            // Said without a bot's name here; the app puts its name and face to it where it can.
+            return BackgroundNotice(summary: words(for: delivery), command: nil, delivery: delivery)
+        }
+        return BackgroundNotice(summary: summary, command: command)
     }
 
     /// The job's command: the `Command:` line straight above the heading of what it printed, as
@@ -74,6 +178,10 @@ public struct BackgroundNotice: Sendable, Equatable {
             "A background job ended"
         } else {
             "A background job finished"
+        }
+        // A message to another bot, of which only the title came: how it ended is not known.
+        if let delivery = delivery(command: command, in: "") {
+            return BackgroundNotice(summary: words(for: delivery), command: nil, delivery: delivery)
         }
         return BackgroundNotice(summary: summary, command: command.isEmpty ? nil : command)
     }

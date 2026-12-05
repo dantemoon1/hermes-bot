@@ -9,6 +9,9 @@ struct RosterView: View {
     let search: () -> Void
     let rename: (Bot) -> Void
     let delete: (Bot) -> Void
+    var newGroup: () -> Void = {}
+    var renameGroup: (GroupChat) -> Void = { _ in }
+    var deleteGroup: (GroupChat) -> Void = { _ in }
     /// Shown as a rail of faces only (⌘B).
     var isCompact = false
     var toggleCompact: () -> Void = {}
@@ -57,12 +60,28 @@ struct RosterView: View {
         }
     }
 
+    private func looks(of group: GroupChat) -> [AvatarLook] {
+        group.members.compactMap { roster.bot(in: $0) }.map { roster.look(for: $0) }
+    }
+
+    @ViewBuilder
+    private func menu(for group: GroupChat) -> some View {
+        if roster.isUnread(group) {
+            Button("Mark as Read", systemImage: "circlebadge") { roster.mark(group, unread: false) }
+        } else {
+            Button("Mark as Unread", systemImage: "circlebadge.fill") { roster.mark(group, unread: true) }
+        }
+        Button("Rename Group", systemImage: "pencil") { renameGroup(group) }
+        Divider()
+        Button("Delete", systemImage: "trash", role: .destructive) { deleteGroup(group) }
+    }
+
     private func mainTile(_ main: Bot) -> some View {
         MainBotTile(
             bot: main, look: roster.look(for: main), preview: roster.rowPreview(for: main),
             waiting: roster.waitingText(for: main),
             isUnread: roster.showsDot(for: main), isWorking: roster.isWorking(main),
-            isSelected: roster.selectedID == main.id, isCompact: isCompact
+            isSelected: roster.selectedID == main.id && roster.showingGroup == nil, isCompact: isCompact
         ) {
             roster.selectedID = main.id
         }
@@ -85,13 +104,27 @@ struct RosterView: View {
                     ForEach(roster.otherBots) { bot in
                         RailFace(
                             bot: bot, look: roster.look(for: bot), waiting: roster.waitingText(for: bot),
-                            isUnread: roster.showsDot(for: bot), isWorking: roster.isWorking(bot), isSelected: roster.selectedID == bot.id
+                            isUnread: roster.showsDot(for: bot), isWorking: roster.isWorking(bot), isSelected: roster.selectedID == bot.id && roster.showingGroup == nil
                         ) {
                             roster.selectedID = bot.id
                         }
                         .contextMenu { menu(for: bot) }
                         .opacity(roster.deleting.contains(bot.id) ? 0.4 : 1)
                         .disabled(roster.deleting.contains(bot.id))
+                    }
+                    // The group chats, under a line as the bots are under the main one.
+                    if roster.offersGroups, !roster.groups.isEmpty {
+                        theme.hairline.frame(width: 40, height: 1)
+                            .padding(.vertical, 8)
+                        ForEach(roster.groups) { group in
+                            GroupRailFace(
+                                group: group, looks: looks(of: group), isUnread: roster.showsDot(for: group),
+                                isSelected: roster.showingGroup?.id == group.id
+                            ) {
+                                roster.show(group)
+                            }
+                            .contextMenu { menu(for: group) }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -101,6 +134,17 @@ struct RosterView: View {
             }
             VStack(spacing: 6) {
                 RailButton(symbol: "sidebar.left", label: "Expand Sidebar", action: toggleCompact)
+                RailButton(symbol: "bubble.left.and.bubble.right", label: "Chats (⌃⇥)") {
+                    roster.appMode = .chats
+                }
+                .overlay(alignment: .topTrailing) {
+                    if roster.chatsNeedAttention {
+                        Circle().fill(theme.unread).frame(width: 7, height: 7)
+                            .offset(x: -5, y: 5)
+                            .allowsHitTesting(false)
+                            .accessibilityLabel("Unread chats")
+                    }
+                }
                 RailButton(symbol: "magnifyingglass", label: "Search", action: search)
                 if !roster.cannotMakeBots {
                     RailButton(symbol: "plus", label: "New Bot", action: newBot)
@@ -144,7 +188,7 @@ struct RosterView: View {
                         BotRow(
                             bot: bot, look: roster.look(for: bot), preview: roster.rowPreview(for: bot),
                             waiting: roster.waitingText(for: bot),
-                            isUnread: roster.showsDot(for: bot), isWorking: roster.isWorking(bot), isSelected: roster.selectedID == bot.id
+                            isUnread: roster.showsDot(for: bot), isWorking: roster.isWorking(bot), isSelected: roster.selectedID == bot.id && roster.showingGroup == nil
                         ) {
                             roster.selectedID = bot.id
                         }
@@ -152,6 +196,44 @@ struct RosterView: View {
                         // Going: no longer something to pick or ask twice about.
                         .opacity(roster.deleting.contains(bot.id) ? 0.4 : 1)
                         .disabled(roster.deleting.contains(bot.id))
+                    }
+                    // Group chats: a section of their own under the bots, where the gateway
+                    // has them and there are bots enough to make one.
+                    if roster.offersGroups, !roster.groups.isEmpty || roster.seatableBots.count >= GroupSupport.fewestMembers {
+                        HStack(spacing: 0) {
+                            Text("Group Chats")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(theme.secondaryText)
+                            Spacer()
+                            WhenHovered { isHovered in
+                                Button(action: newGroup) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(isHovered ? theme.text : theme.secondaryText)
+                                        .frame(width: 24, height: 24)
+                                        .background(theme.hover.opacity(isHovered ? 1 : 0), in: Circle())
+                                        .contentShape(Circle())
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .help("New Group Chat")
+                            .accessibilityLabel("New Group Chat")
+                            .disabled(roster.phase != .loaded || roster.seatableBots.count < GroupSupport.fewestMembers)
+                        }
+                        .padding(.leading, 12)
+                        .padding(.trailing, 6)
+                        .padding(.top, 14)
+                        .padding(.bottom, 2)
+                        ForEach(roster.groups) { group in
+                            GroupRow(
+                                group: group, looks: looks(of: group), preview: roster.rowPreview(for: group),
+                                isUnread: roster.showsDot(for: group), isWorking: roster.groupState.rooms[group.id]?.status.isWorking ?? false,
+                                isSelected: roster.showingGroup?.id == group.id
+                            ) {
+                                roster.show(group)
+                            }
+                            .contextMenu { menu(for: group) }
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -178,31 +260,114 @@ struct RosterView: View {
                 .padding(16)
             }
 
-            // Where the bots live, and the way into settings.
-            WhenHovered { isHovered in
-                Button(action: openSettings) {
-                    HStack(spacing: 10) {
-                        GatewayBadge()
-                        Text(roster.gatewayName ?? "Settings")
-                            .font(.system(size: 14))
-                            .foregroundStyle(theme.text)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 0)
+            // Where the bots live, the way into settings, and the Bots/Chats mode switcher.
+            HStack(spacing: 4) {
+                WhenHovered { isHovered in
+                    Button(action: openSettings) {
+                        HStack(spacing: 10) {
+                            GatewayBadge()
+                            Text(roster.gatewayName ?? "Settings")
+                                .font(.system(size: 14))
+                                .foregroundStyle(theme.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity, minHeight: 46, maxHeight: 46)
+                        // Lit under the pointer as the rows above it are.
+                        .background(theme.surface.opacity(isHovered ? 0.55 : 0), in: RoundedRectangle(cornerRadius: 10))
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 8)
-                    .frame(height: 46)
-                    // Lit under the pointer as the rows above it are.
-                    .background(theme.surface.opacity(isHovered ? 0.55 : 0), in: RoundedRectangle(cornerRadius: 10))
-                    .padding(.horizontal, 8)
-                    .frame(height: 58)
-                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(roster.gatewayName.map { "Settings, gateway \($0)" } ?? "Settings")
+                .help("Settings")
+
+                ModeIconsToggle(roster: roster)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(roster.gatewayName.map { "Settings, gateway \($0)" } ?? "Settings")
-            .help("Settings")
+            .padding(.horizontal, 8)
+            .frame(height: 58)
         }
+    }
+}
+
+/// Custom glyph for Bots mode: an outlined circle with two mouthless vertical capsule eyes
+/// shifted slightly up-right and tilted, echoing `BotAvatar`'s resting gaze.
+struct BotsModeGlyph: View {
+    var size: CGFloat = 14
+    var lineWidth: CGFloat = 1.6
+
+    var body: some View {
+        let s = size / 16
+        ZStack {
+            Circle()
+                .strokeBorder(lineWidth: lineWidth * s)
+                .frame(width: (11 + lineWidth) * s, height: (11 + lineWidth) * s)
+            HStack(spacing: max(0.8, 2.8 - lineWidth) * s) {
+                Capsule()
+                    .frame(width: lineWidth * s, height: (2.0 + lineWidth) * s)
+                Capsule()
+                    .frame(width: lineWidth * s, height: (2.0 + lineWidth) * s)
+                    .offset(y: -0.2 * s)
+            }
+            .rotationEffect(.degrees(-10))
+            .offset(x: 0.7 * s, y: -1.4 * s)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Compact two-icon capsule switching between dedicated Bots and regular Chats.
+struct ModeIconsToggle: View {
+    let roster: RosterModel
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        HStack(spacing: 2) {
+            modeButton(.bots, needsAttention: roster.appMode != .bots && roster.botsNeedAttention, theme)
+            modeButton(.chats, needsAttention: roster.appMode != .chats && roster.chatsNeedAttention, theme)
+        }
+        .padding(2)
+        .background(theme.control, in: Capsule())
+        .overlay(Capsule().strokeBorder(theme.hairline))
+    }
+
+    private func modeButton(_ mode: AppMode, needsAttention: Bool, _ theme: Theme) -> some View {
+        let isSelected = roster.appMode == mode
+        return WhenHovered { isHovered in
+            Button {
+                roster.appMode = mode
+            } label: {
+                Group {
+                    if mode == .bots {
+                        BotsModeGlyph(size: 14, lineWidth: isSelected ? 1.75 : 1.55)
+                    } else {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                    }
+                }
+                .foregroundStyle(isSelected || isHovered ? theme.text : theme.secondaryText)
+                .frame(width: 28, height: 26)
+                .background(
+                    isSelected ? theme.surface : (isHovered ? theme.hover : .clear),
+                    in: Capsule()
+                )
+                .overlay(alignment: .topTrailing) {
+                    if needsAttention {
+                        Circle().fill(theme.unread).frame(width: 6, height: 6)
+                            .offset(x: -4, y: 4)
+                    }
+                }
+                .contentShape(Capsule())
+            }
+        }
+        .buttonStyle(.plain)
+        .help(isSelected ? mode.label : "Switch to \(mode.label) (⌃⇥)")
+        .accessibilityLabel(needsAttention ? "\(mode.label), unread" : mode.label)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

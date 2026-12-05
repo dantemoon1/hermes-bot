@@ -27,7 +27,7 @@ public struct ModelOptions: Sendable, Equatable {
 
         /// By its slug, its name or one of its aliases, exactly, as Hermes's own app matches
         /// a bot's provider (`catalogProviderMatches`).
-        func isCalled(_ given: String) -> Bool {
+        public func isCalled(_ given: String) -> Bool {
             !given.isEmpty && (given == slug || given == name || aliases.contains(given))
         }
     }

@@ -5,34 +5,43 @@ import SwiftUI
 /// is nothing yet to say about what it is doing, and comes back with a few grey words
 /// beside it once there is, a lighter band passing over them.
 public struct WorkingMark: View {
-    private let look: AvatarLook
+    private let look: AvatarLook?
     private let status: String?
     @State private var hasArrived = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
     /// `status` says what the bot is doing, such as "Thinking…". Nil while that is not known.
-    public init(_ look: AvatarLook, status: String?) {
+    /// When `look` is nil (regular Chats mode), neutral travelling dots show without a bot face.
+    public init(_ look: AvatarLook?, status: String?) {
         self.look = look
         self.status = status
     }
 
     /// The face shows at first and whenever there is something to say; the dots between.
-    private var showsDots: Bool { hasArrived && status == nil && !reduceMotion }
+    private var showsDots: Bool {
+        guard look != nil else { return true }
+        return hasArrived && status == nil && !reduceMotion
+    }
 
     public var body: some View {
         let theme = Theme(scheme)
         HStack(spacing: 8) {
-            ZStack {
-                // Whichever is hidden is also still: nothing ticks behind the other.
-                BotAvatar(look, size: 22, isWorking: !showsDots)
-                    .scaleEffect(showsDots ? 0.3 : 1)
-                    .opacity(showsDots ? 0 : 1)
-                TravellingDots(theme: theme, isMoving: showsDots)
-                    .scaleEffect(showsDots ? 1 : 0.5)
-                    .opacity(showsDots ? 1 : 0)
+            if let look {
+                ZStack {
+                    // Whichever is hidden is also still: nothing ticks behind the other.
+                    BotAvatar(look, size: 22, isWorking: !showsDots)
+                        .scaleEffect(showsDots ? 0.3 : 1)
+                        .opacity(showsDots ? 0 : 1)
+                    TravellingDots(theme: theme, isMoving: showsDots)
+                        .scaleEffect(showsDots ? 1 : 0.5)
+                        .opacity(showsDots ? 1 : 0)
+                }
+                .frame(width: 28, height: 22)
+            } else {
+                TravellingDots(theme: theme, isMoving: !reduceMotion)
+                    .frame(width: 28, height: 22)
             }
-            .frame(width: 28, height: 22)
             if let status {
                 // The words change in place, at once: eased, the old ones would fade
                 // where the mark was while the new ones fade in where it has moved to.
@@ -45,6 +54,7 @@ public struct WorkingMark: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(status ?? "Working…")
         .task {
+            guard look != nil else { return }
             // Long enough for the face to be seen before it turns into the dots.
             try? await Task.sleep(for: .milliseconds(420))
             guard !Task.isCancelled else { return }

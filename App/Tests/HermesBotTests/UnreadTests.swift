@@ -66,6 +66,26 @@ struct UnreadTests {
         #expect(roster.unread.contains("books"))
     }
 
+    /// A bot's chat is not on screen while the window shows Chats.
+    @Test func aBotSpokenToWhileChatsAreShowingIsUnreadUntilBotsAreShownAgain() async throws {
+        let pretend = try await SendingTests.Pretend()
+        let (roster, _, _) = try await open(pretend)
+        try await show("garden", in: roster)
+        #expect(!roster.unread.contains("garden"))
+        roster.appMode = .chats
+        defer { roster.appMode = .bots }
+        try await elsewhere(pretend, say: "quick nudge garden please")
+        try await soon("Garden is unread") { roster.unread.contains("garden") }
+        // Coming to the front with Chats showing reads nothing of the bot's.
+        roster.isLookedAt = false
+        roster.isLookedAt = true
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(roster.unread.contains("garden"))
+        // Back in Bots, with its chat in front, it is read in and read.
+        roster.appMode = .bots
+        try await soon("Garden is read") { !roster.unread.contains("garden") }
+    }
+
     /// The window closed and opened again loads the roster afresh on the connection it has.
     @Test func liveUpdatesGoOnAfterTheRosterIsLoadedAgain() async throws {
         let pretend = try await SendingTests.Pretend()

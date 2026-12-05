@@ -11,7 +11,7 @@ import WebKit
 /// page that cannot be shown so is a file like any other.
 struct InlinePage: View {
     let path: String
-    let bot: Bot
+    let target: ChatTarget
     let roster: RosterModel
     /// The chat it stands in, which sends what the page asks to send, and its place there
     /// (`ChatModel.pageKey`). Without a chat the page can send nothing.
@@ -20,6 +20,19 @@ struct InlinePage: View {
     /// The reply it stands in is finished. Until then the file may be half written, and
     /// is not fetched.
     var isSettled = true
+
+    init(path: String, target: ChatTarget, roster: RosterModel, chat: ChatModel? = nil, key: String = "", isSettled: Bool = true) {
+        self.path = path
+        self.target = target
+        self.roster = roster
+        self.chat = chat
+        self.key = key
+        self.isSettled = isSettled
+    }
+
+    init(path: String, bot: Bot, roster: RosterModel, chat: ChatModel? = nil, key: String = "", isSettled: Bool = true) {
+        self.init(path: path, target: ChatTarget(bot), roster: roster, chat: chat, key: key, isSettled: isSettled)
+    }
     /// On screen, or near it. A page far up a long chat is not fetched until it is.
     @State private var isInSight = false
     @State private var page: (source: String, files: PageFiles, rules: WKContentRuleList, store: WKWebsiteDataStore)?
@@ -62,7 +75,7 @@ struct InlinePage: View {
         let theme = Theme(scheme)
         VStack(alignment: .leading, spacing: 6) {
             if showsCard {
-                HandedFile(path: path, bot: bot, roster: roster, isSettled: isSettled, why: why, isGone: isGone)
+                HandedFile(path: path, target: target, roster: roster, isSettled: isSettled, why: why, isGone: isGone)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ZStack {
@@ -149,9 +162,9 @@ struct InlinePage: View {
                     // The page and the files beside it, all past what was kept and from the one
                     // gateway: the bot may have written any of them again.
                     let scope = roster.filesScope
-                    let file = try await roster.file(at: path, from: bot, limit: Self.limit, within: scope, reading: wanted)
+                    let file = try await roster.file(at: path, from: target, limit: Self.limit, within: scope, reading: wanted)
                     let source = String(data: file.data, encoding: .utf8)
-                    let files = if let source { try await PageFiles.fetch(for: source, at: path, from: bot, roster: roster, within: scope, reading: wanted) } else { PageFiles() }
+                    let files = if let source { try await PageFiles.fetch(for: source, at: path, from: target, roster: roster, within: scope, reading: wanted) } else { PageFiles() }
                     // Nothing is taken as read until all of it has come: one left half way, by
                     // scrolling away, is read again when it is next in sight.
                     guard !Task.isCancelled else { return }
@@ -180,7 +193,7 @@ struct InlinePage: View {
                 // The page and the files beside it, all from the one gateway; past what was kept
                 // when the bot may have written it again since.
                 let scope = roster.filesScope
-                let file = try await roster.file(at: path, from: bot, limit: Self.limit, within: scope, reading: wanted)
+                let file = try await roster.file(at: path, from: target, limit: Self.limit, within: scope, reading: wanted)
                 guard !Task.isCancelled else { return }
                 guard let source = String(data: file.data, encoding: .utf8) else {
                     showsCard = true
@@ -190,7 +203,7 @@ struct InlinePage: View {
                 // Scripts and stylesheets it names beside it, put in its place.
                 // Past what was kept too, for a page shown afresh after the bot may have
                 // written the files beside it again.
-                let files = try await PageFiles.fetch(for: source, at: path, from: bot, roster: roster, within: scope, reading: wanted)
+                let files = try await PageFiles.fetch(for: source, at: path, from: target, roster: roster, within: scope, reading: wanted)
                 guard !Task.isCancelled else { return }
                 page = (source, files, rules, store)
                 reading = wanted
@@ -217,8 +230,8 @@ struct InlinePage: View {
     /// page is still in sight.
     private var sends: PageFrame.Sends? {
         guard let chat else { return nil }
-        return { [bot, roster, key, path] words, seen in
-            await chat.send(fromPage: words, at: key, showing: path, to: bot, through: roster, seen: seen)
+        return { [target, roster, key, path] words, seen in
+            await chat.send(fromPage: words, at: key, showing: path, to: target, through: roster, seen: seen)
         }
     }
 }
@@ -267,7 +280,8 @@ struct SentLine: View {
 
 /// The frame a bot's page is shown in, and everything that keeps the page inside it.
 ///
-/// A page may run its own scripts, since a chart is drawn by one. It may do nothing else:
+/// A page may run its own scripts, since a chart is drawn by one. It may do nothing else
+///:
 /// - It reaches no network at all, the gateway and this Mac's own network included. Its
 ///   own first line is a policy that allows nothing from anywhere (`policy`), a rule
 ///   given to the web view turns every request away whatever the page says (`rules`),

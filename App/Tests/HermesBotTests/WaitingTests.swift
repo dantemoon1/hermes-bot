@@ -4,7 +4,7 @@ import Testing
 @testable import HermesBot
 
 /// A bot waiting on the person is visible from the sidebar, from outside the app while in the
-/// background, and even in a chat not yet opened this run (issues #53 and #49).
+/// background, and even in a chat not yet opened this run.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(2)))
 struct WaitingTests {
@@ -507,6 +507,20 @@ struct WaitingTests {
         try await Task.sleep(for: .milliseconds(300))
         #expect(!chat.questions.open.contains { $0.question.id == "srq-early" })
         #expect(!roster.isWaiting(garden))
+    }
+
+    @Test func aNotificationClickedBeforeTheRosterLoadsTurnsToBotsFromChats() async throws {
+        let pretend = try await Pretend()
+        let spy = AlertSpy()
+        let suite = "WaitingTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roster = RosterModel(gateway: (pretend.address, "demo"), alerts: spy.alerts, modeDefaults: defaults)
+        roster.appMode = .chats
+        spy.alerts.selectBot("garden")
+        await roster.load()
+        #expect(roster.appMode == .bots)
+        #expect(roster.selectedID == "garden")
     }
 
     @Test func clickingNotificationReopensWindowAndAppliesSelectionAfterLoad() async throws {

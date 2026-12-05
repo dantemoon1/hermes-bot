@@ -44,8 +44,12 @@ public struct Theme: Sendable {
     /// The soft shadow under controls that float over content.
     public let floatShadow: Color
 
+    /// The dark appearance, for what is drawn outside SwiftUI (a face set in a line of text).
+    public let isDark: Bool
+
     public init(_ scheme: ColorScheme) {
         let dark = scheme == .dark
+        isDark = dark
         sidebar = Color(hex: dark ? 0x0E0E0E : 0xF5F5F5)
         canvas = Color(hex: dark ? 0x121212 : 0xFCFCFC)
         surface = Color(hex: dark ? 0x1F1F1F : 0xE8E8E8)
