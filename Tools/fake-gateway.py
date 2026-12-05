@@ -10,6 +10,13 @@
                                                  # "long" in a message gets a long reply streamed fast
     python3 Tools/fake-gateway.py 9149 notice    # the main bot's chat ends with Hermes's notice of a  
                                                  # background job, stored as the person's message
+    python3 Tools/fake-gateway.py 9149 groups    # with group chats: two to start with ("groups-empty": none;
+                                                 # "groups-no-driver": they can be read but not spoken in;
+                                                 # "groups-pages": their log comes one entry a page;
+                                                 # "groups-unheard": nothing says when a group moves;
+                                                 # "groups-more": a third group with a lead, files and a pause)
+    python3 Tools/fake-gateway.py 9149 botmessage # the main bot's chat holds messages from other bots near its
+                                                 # end, stored as the person's (message_agent)
     (in any mode, a message saying "ask me approve", "ask me clarify secret", … gets questions: see REQUESTS)
     HERMES_URL=127.0.0.1:9119 HERMES_TOKEN=demo swift run HermesBot
 
@@ -187,13 +194,404 @@ def cut(chat_id, row_id, empty_ok, deep_ok):
     return None
 
 
+# Group chats (Hermes's hosted rooms), in the "groups" modes only: any other mode answers the
+# group calls as a gateway without them does. A message in a group is answered by each of its
+# bots in turn, or by those it names with an @; "ask me approve" has the first ask leave to run
+# a command, "fail" has the first one's turn fail, and "slow" makes each take five seconds.
+GROUPS = {}       # room id -> room
+GROUP_LOGS = {}   # room id -> its events, oldest first
+GROUP_WORK = {}   # room id -> {"working", "member_activity", "pending_actions", "run"}
+GROUP_SAID = []   # what was asked of the group calls, for tests
+GROUPS_LOCK = threading.RLock()
+GROUP_SENDS = {}  # the app's own id of a message -> how often groups.send was asked with it, for tests to read from /api/status
+GROUP_CONTEXT = {}  # room id -> its settings: purpose, notes, routing, lead_member_id
+GROUP_FILES = {}    # attachment id -> {"meta": what a message names it by, "data": its bytes, "event_id": the message it went with}
+GROUP_UPLOADS = {}  # the app's own id of an upload -> its attachment id, so one asked again is kept once
+GROUP_REPLIES = {
+    "default": "I can keep the list. Tell me when something changes.",
+    "garden": "The beds need water on Thursday, whatever else is planned.",
+    "trips": "@garden noted. I'll plan the drive for Friday morning, after the watering.",
+    "books": "I'd bring the short one. It's a three-hour drive.",
+}
+
+
+def group_member(profile, title):
+    handle = "hermes" if profile == "default" else profile
+    return {"member_id": profile, "profile": profile, "handle": handle, "display_name": title, "target": {"kind": "local", "profile": profile}}
+
+
+def group_event(room_id, kind, actor, payload, event_id=None):
+    with GROUPS_LOCK:
+        log, room = GROUP_LOGS.setdefault(room_id, []), GROUPS[room_id]
+        event = {"room_id": room_id, "seq": len(log) + 1, "event_id": event_id or uuid.uuid4().hex, "kind": kind,
+                 "actor": actor, "authority_epoch": 1, "payload": payload, "created_at": time.time()}
+        log.append(event)
+        room.update(latest_seq=event["seq"], updated_at=event["created_at"], revision=room["revision"] + 1)
+    return event
+
+
+def pretend_png(red, green, blue, side=96):
+    """A small plain picture of one colour."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    row = b"\x00" + bytes((red, green, blue)) * side
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(row * side)) + chunk(b"IEND", b"")
+
+
+def group_file(name, mime, data, event_id=None):
+    """Keeps a file for a group and gives what a message names it by."""
+    kind = "image" if mime.startswith("image/") else "pdf" if mime == "application/pdf" else "file"
+    meta = {"attachment_id": "att_" + uuid.uuid4().hex, "kind": kind, "name": name, "mime": mime, "size": len(data)}
+    GROUP_FILES[meta["attachment_id"]] = {"meta": meta, "data": data, "event_id": event_id}
+    return meta
+
+
+def group_context(room_id):
+    return GROUP_CONTEXT.get(room_id) or {"purpose": "", "notes": "", "routing": "everyone", "lead_member_id": ""}
+
+
+def tell_all_groups_changed(room_id):
+    if BUSY_MODE == "groups-unheard":
+        return
+    frame = {"jsonrpc": "2.0", "method": "event", "params": {"type": "groups.changed", "session_id": "", "payload": {"room_ids": [room_id]}}}
+    for socket in list(SOCKETS):
+        try:
+            socket.send(frame)
+        except OSError:
+            SOCKETS.discard(socket)
+
+
+def make_group(room_id, name, members):
+    now = time.time()
+    with GROUPS_LOCK:
+        GROUPS[room_id] = {"room_id": room_id, "name": name, "members": members, "authority_gateway_id": "pretend-gateway",
+                           "authority_epoch": 1, "revision": 1, "created_at": now, "updated_at": now, "latest_seq": 0}
+        GROUP_LOGS[room_id] = []
+        GROUP_WORK[room_id] = {"working": False, "member_activity": [], "pending_actions": [], "run": 0}
+    return GROUPS[room_id]
+
+
+def group_status(room_id):
+    work = GROUP_WORK.get(room_id) or {}
+    return {"running": True, "working": bool(work.get("working")), "blocked": bool(work.get("pending_actions")), "counts": {},
+            "pending_actions": list(work.get("pending_actions", [])), "member_activity": list(work.get("member_activity", [])),
+            "last_error": None, "max_rounds": 3, "max_continues": 5, "routing_modes": ["everyone", "lead", "auto"], "peer_routes": []}
+
+
+def run_group(room_id, user_event):
+    """The group's bots answer what was said, one after another."""
+    room, work, text = GROUPS[room_id], GROUP_WORK[room_id], user_event["payload"]["text"]
+    named = [m for m in room["members"] if re.search(r"(?<![\w@])@" + re.escape(m["handle"]) + r"\b", text)]
+    members = named or list(room["members"])
+    context = group_context(room_id)
+    if not named and context["routing"] != "everyone" and "thread_id" in user_event["payload"] and not user_event.get("continued"):
+        # A message that names no one in a group with a lead, or where Hermes picks: one bot
+        # is given it, and a line in the log says who.
+        lead = next((m for m in room["members"] if m["member_id"] == context["lead_member_id"]), None)
+        given = next((m for m in room["members"] if m is not lead), room["members"][0])
+        members = [given]
+        coordinates = {"discussion_event_id": user_event["event_id"], "thread_id": user_event["payload"]["thread_id"]}
+        if context["routing"] == "lead" and lead:
+            group_event(room_id, "room.assignment", {"kind": "gateway", "id": "pretend-gateway"},
+                        {**coordinates, "task_id": "route-" + str(user_event["seq"]), "lead_member_id": lead["member_id"], "member_ids": [given["member_id"]], "fallback": False})
+        else:
+            group_event(room_id, "room.routed", {"kind": "gateway", "id": "pretend-gateway"}, {**coordinates, "member_ids": [given["member_id"]], "everyone": False, "fallback": False})
+    with GROUPS_LOCK:
+        work["run"] += 1
+        run = work["run"]
+        work.update(working=True, pending_actions=[],
+                    member_activity=[{"member_id": m["member_id"], "status": "queued", "thread_id": user_event["payload"]["thread_id"], "round_index": 0} for m in members])
+    tell_all_groups_changed(room_id)
+    gateway = {"kind": "gateway", "id": "pretend-gateway"}
+
+    def stopped():
+        return work["run"] != run or room.get("disbanded_at")
+
+    def wait(seconds):
+        until = time.time() + seconds
+        while time.time() < until:
+            if stopped():
+                return False
+            time.sleep(0.05)
+        return not stopped()
+
+    for index, member in enumerate(members):
+        task = f"task-{user_event['seq']}-{member['member_id']}"
+        coordinates = {"member_id": member["member_id"], "member_index": index, "round_index": 0, "thread_id": user_event["payload"]["thread_id"],
+                       "task_id": task, "turn_id": task + "-turn", "discussion_event_id": user_event["event_id"]}
+        with GROUPS_LOCK:
+            if stopped():
+                return
+            for row in work["member_activity"]:
+                if row["member_id"] == member["member_id"]:
+                    row.update(status="running", started_at=time.time(), tool="terminal" if "ask me approve" in text else None)
+        tell_all_groups_changed(room_id)
+        if index == 0 and "ask me approve" in text:
+            request = "approval-" + uuid.uuid4().hex[:8]
+            with GROUPS_LOCK:
+                work["pending_actions"] = [{"kind": "approval", "member_id": member["member_id"], "task_id": task, "execution_generation": 1,
+                                            "request_id": request, "approval": (
+                                                # A plugin's tool asks under a label that names no command: its description is what is asked.
+                                                {"command": "<write_file> (…)", "description": "Write notes/plan.md in the garden folder", "request_id": request} if "label" in text
+                                                # Nothing to read: it can only be denied.
+                                                else {"command": "", "description": "do something", "request_id": request} if "blind" in text
+                                                else {"command": "rm -rf ~/garden/old-plans", "description": "delete the old plans", "request_id": request})}]
+                # Hermes names the choices of every request; "deny only" offers no leave.
+                work["pending_actions"][0]["approval"]["choices"] = ["deny"] if "deny only" in text else ["once", "deny"]
+            tell_all_groups_changed(room_id)
+            while work["pending_actions"]:
+                if not wait(0.1):
+                    return
+            denied = work.pop("denied", False)
+        else:
+            denied = False
+        if not wait(5 if "slow" in text else 0.5):
+            return
+        if index == 0 and ("fail" in text or denied):
+            group_event(room_id, "turn.failed", gateway, {**coordinates, "seen_through_seq": user_event["seq"],
+                        "error": "The command was not allowed." if denied else "The model did not answer."})
+        else:
+            words = {**coordinates, "text": GROUP_REPLIES.get(member["profile"], "Noted.")}
+            said_id = uuid.uuid4().hex
+            if index == 0 and "send a picture" in text:
+                # The first bot hands over a picture and a file with what it says.
+                words["attachments"] = [group_file("bed-layout.png", "image/png", pretend_png(92, 184, 122), said_id),
+                                        group_file("watering-plan.pdf", "application/pdf", b"%PDF-1.4 pretend", said_id)]
+            said = group_event(room_id, "message.member", {"kind": "member", "id": member["member_id"], "profile": member["profile"]}, words, said_id)
+            group_event(room_id, "turn.settled", gateway, {**coordinates, "seen_through_seq": user_event["seq"], "passed": False, "message_event_id": said["event_id"]})
+        with GROUPS_LOCK:
+            work["member_activity"] = [row for row in work["member_activity"] if row["member_id"] != member["member_id"]]
+        tell_all_groups_changed(room_id)
+    with GROUPS_LOCK:
+        if stopped():
+            return
+        work.update(working=False, member_activity=[])
+    if "pause" in text:
+        # The bots reached the cap on talking among themselves: it is the person's to continue.
+        group_event(room_id, "room.activity", gateway, {"status": "bounded", "reason_code": "max_messages", "thread_id": user_event["payload"]["thread_id"],
+                                                        "discussion_event_id": user_event["event_id"]})
+    tell_all_groups_changed(room_id)
+
+
+def seed_more_groups():
+    """A group with everything a group's chat can hold: a lead, a routed message, files both
+    ways and a discussion paused at its cap. For screenshots, in the "groups-more" mode."""
+    members = [group_member("default", "Hermes"), group_member("garden", "Garden"), group_member("trips", "Trips")]
+    make_group("room-yard", "Yard work", members)
+    GROUP_CONTEXT["room-yard"] = {"purpose": "Keep the yard going through summer.", "notes": "Water before nine.", "routing": "lead", "lead_member_id": "garden"}
+    user, gateway = {"kind": "user", "id": "desktop"}, {"kind": "gateway", "id": "pretend-gateway"}
+    photo = group_file("yard.png", "image/png", pretend_png(98, 142, 86), "user:y1")
+    checklist = group_file("weekend-checklist.pdf", "application/pdf", b"%PDF-1.4 pretend " * 400, "user:y1")
+    asked = group_event("room-yard", "message.user", user, {"text": "Here is the yard and the checklist. Which beds need the drip line? Ask @trips about Friday.",
+                                                            "thread_id": "y1", "attachments": [photo, checklist]}, "user:y1")
+    coordinates = {"thread_id": "y1", "discussion_event_id": asked["event_id"]}
+    group_event("room-yard", "room.assignment", gateway, {**coordinates, "task_id": "route-y1", "lead_member_id": "garden", "member_ids": ["trips"], "fallback": False})
+    plan = group_file("watering-plan.pdf", "application/pdf", b"%PDF-1.4 pretend " * 900, "yard-garden")
+    layout = group_file("bed-layout.png", "image/png", pretend_png(92, 184, 122), "yard-garden")
+    for profile, event_id, text, files in (
+            ("trips", "yard-trips", "We leave Friday at 8, so anything on a timer has to be set Thursday night.", []),
+            ("garden", "yard-garden", "@trips noted. Bed C gets the morning drip timer; the plan is in the PDF.", [layout, plan])):
+        payload = {"member_id": profile, "member_index": 0, "round_index": 0, "task_id": "seed-" + event_id, "turn_id": "seed-" + event_id, **coordinates, "text": text}
+        if files:
+            payload["attachments"] = files
+        group_event("room-yard", "message.member", {"kind": "member", "id": profile, "profile": profile}, payload, event_id)
+    group_event("room-yard", "room.activity", gateway, {"status": "bounded", "reason_code": "max_messages", **coordinates})
+
+
+def seed_groups():
+    weekend = make_group("room-weekend", "Weekend plans", [group_member("default", "Hermes"), group_member("garden", "Garden"), group_member("trips", "Trips")])
+    user = {"kind": "user", "id": "desktop"}
+    asked = group_event("room-weekend", "message.user", user, {"text": "We're away Friday to Sunday. What has to happen before we go?", "thread_id": "t1"}, "user:t1")
+    for profile in ("garden", "trips", "default"):
+        group_event("room-weekend", "message.member", {"kind": "member", "id": profile, "profile": profile},
+                    {"member_id": profile, "member_index": 0, "round_index": 0, "thread_id": "t1", "task_id": "seed-" + profile, "turn_id": "seed-" + profile,
+                     "discussion_event_id": asked["event_id"], "text": GROUP_REPLIES[profile]})
+    make_group("room-reading", "Book club", [group_member("books", "Reading List"), group_member("default", "Hermes")])
+    if BUSY_MODE == "groups-more":
+        seed_more_groups()
+    for room_id in GROUPS:
+        for offset, event in enumerate(GROUP_LOGS[room_id]):
+            event["created_at"] = time.time() - 3600 + offset * 40
+
+
+def group_call(self, frame, method, params):
+    """One of the group calls, answered as Hermes's session authority answers them."""
+    def refuse(code, message):
+        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": code, "message": message}})
+    GROUP_SAID.append({"method": method, **{key: params.get(key) for key in ("room_id", "event_id", "name", "choice") if key in params}})
+    if "profile" in params:
+        return refuse(4001, "invalid_params")
+    if method == "groups.capabilities":
+        return self.result(frame, {"protocol_version": 2, "driver": BUSY_MODE != "groups-no-driver", "persistent_process": True, "authority_gateway_id": "pretend-gateway",
+                                   "room_link": {"enabled": False, "reason": "endpoint_required"},
+                                   "features": ["room_identity", "monotonic_log", "replayable_disband"],
+                                   "methods": ["groups.capabilities", "groups.list", "groups.state", "groups.log", "groups.create", "groups.rename",
+                                               "groups.context", "groups.disband", "groups.send", "groups.stop", "groups.approve",
+                                               "groups.continue", "groups.attachment.upload", "groups.attachment.download"],
+                                   "max_log_limit": 500, "seatable_profiles": sorted(row["name"] for row in BOTS)})
+    if method == "groups.list":
+        rooms = [dict(room) for room in GROUPS.values() if not room.get("disbanded_at")]
+        return self.result(frame, {"rooms": rooms, "next_offset": None})
+    if method == "groups.create":
+        members, name = params.get("members") or [], (params.get("name") or "").strip()
+        known = {row["name"] for row in BOTS}
+        if params.get("room_id") in GROUPS:
+            return self.result(frame, {"room": {**GROUPS[params["room_id"]], "idempotent": True}})
+        if not name or not 2 <= len(members) <= 6 or any(m.get("profile") not in known for m in members) or len({m.get("profile") for m in members}) != len(members):
+            return refuse(4001, "invalid_params")
+        room = make_group(params["room_id"], name, members)
+        tell_all_groups_changed(room["room_id"])
+        return self.result(frame, {"room": dict(room)})
+    room = GROUPS.get(params.get("room_id"))
+    if room is None or room.get("disbanded_at"):
+        return refuse(4114, "room not found")
+    room_id = room["room_id"]
+    if method == "groups.state":
+        state = {"room": dict(room), "driver_status": group_status(room_id), "change_events": True, "context": group_context(room_id)}
+        if BUSY_MODE == "groups-unheard":
+            del state["change_events"]   # reached through a gateway that only passes groups on: no word when one moves
+        return self.result(frame, state)
+    if method == "groups.log":
+        since, limit = int(params.get("since_seq") or 0), int(params.get("limit") or 100)
+        if BUSY_MODE == "groups-pages":
+            limit = 1   # as the real gateway's size budget cuts a page short of what was asked
+        rest = [event for event in GROUP_LOGS[room_id] if event["seq"] > since]
+        page = rest[:limit]
+        return self.result(frame, {"events": page, "cursor": page[-1]["seq"] if page else since, "latest_seq": room["latest_seq"],
+                                   "has_more": len(rest) > len(page), "authority": {"gateway_id": "pretend-gateway", "epoch": 1}})
+    if method == "groups.send":
+        GROUP_SENDS[str(params.get("event_id"))] = GROUP_SENDS.get(str(params.get("event_id")), 0) + 1
+        if BUSY_MODE == "groups-no-driver":
+            return self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4001, "message": "runtime_coordination_required",
+                                                                              "data": {"reason": "runtime_coordination_required", "admitted": False}}})
+        if "not taken" in str((params.get("payload") or {}).get("text")):
+            # Refused outright, and the gateway says nothing of it was taken in.
+            return self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4001, "message": "invalid_params",
+                                                                              "data": {"reason": "invalid_params", "admitted": False}}})
+        event_id = "user:" + hashlib.sha256(str(params.get("event_id")).encode()).hexdigest()
+        again = next((event for event in GROUP_LOGS[room_id] if event["event_id"] == event_id), None)
+        if again:
+            return self.result(frame, {"event": {**again, "idempotent": True}, "client_event_id": params.get("event_id"), "accepted": True, "driver_started": True})
+        payload = params.get("payload") or {}
+        files = payload.get("attachments") or []
+        if (set(payload) - {"text", "thread_id", "attachments"} or not payload.get("thread_id") or not (str(payload.get("text") or "").strip() or files)
+                or len(files) > 8 or any(set(f) - {"attachment_id", "kind", "name", "size", "mime"} or f.get("attachment_id") not in GROUP_FILES for f in files)):
+            return refuse(4001, "invalid_params")
+        said = {"text": str(payload.get("text") or "").strip(), "thread_id": payload["thread_id"]}
+        if files:
+            said["attachments"] = [GROUP_FILES[f["attachment_id"]]["meta"] for f in files]
+            for f in files:
+                GROUP_FILES[f["attachment_id"]]["event_id"] = event_id
+        event = group_event(room_id, "message.user", {"kind": "user", "id": "desktop"}, said, event_id)
+        tell_all_groups_changed(room_id)
+        threading.Thread(target=run_group, args=(room_id, event), daemon=True).start()
+        if "forward lost" in payload["text"]:
+            # As a gateway passing the message on to the group's owner answers when the owner's
+            # answer is lost: an error that does not say whether it was taken in. It was.
+            return self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 5000, "message": "The Hermes gateway did not answer. Try again."}})
+        if "lost receipt" in payload["text"]:
+            # Said, and the connection goes before the answer does: the app cannot tell.
+            try:
+                self.connection.shutdown(2)
+            except OSError:
+                pass
+            return
+        return self.result(frame, {"event": event, "client_event_id": params.get("event_id"), "accepted": True, "driver_started": True})
+    if method == "groups.context":
+        # Who answers, with the purpose and notes: all of it at once, as Hermes takes it.
+        routing, lead = params.get("routing", group_context(room_id)["routing"]), params.get("lead_member_id", group_context(room_id)["lead_member_id"])
+        if (not isinstance(params.get("purpose"), str) or not isinstance(params.get("notes"), str) or routing not in ("everyone", "lead", "auto")
+                or (routing == "lead" and lead not in [m["member_id"] for m in room["members"]])):
+            return refuse(4001, "invalid_params")
+        GROUP_CONTEXT[room_id] = {"purpose": params["purpose"], "notes": params["notes"], "routing": routing, "lead_member_id": lead if routing == "lead" else ""}
+        event = group_event(room_id, "room.context_set", {"kind": "system", "id": "room-control"}, dict(GROUP_CONTEXT[room_id]), params.get("event_id"))
+        tell_all_groups_changed(room_id)
+        return self.result(frame, event)
+    if method == "groups.continue":
+        source = next((e for e in GROUP_LOGS[room_id] if e["event_id"] == params.get("discussion_event_id") and e["kind"] == "message.user"), None)
+        paused = [e for e in GROUP_LOGS[room_id] if e["kind"] in ("room.activity", "room.continued") and e["payload"].get("discussion_event_id") == params.get("discussion_event_id")]
+        if source is None or not paused or paused[-1]["kind"] != "room.activity":
+            return refuse(4001, "This discussion is not paused.")
+        event = group_event(room_id, "room.continued", {"kind": "gateway", "id": "pretend-gateway"},
+                            {"discussion_event_id": source["event_id"], "thread_id": source["payload"]["thread_id"], "grant": 1})
+        tell_all_groups_changed(room_id)
+        # The bots go on, without stopping at the cap again.
+        again = {**source, "continued": True, "payload": {**source["payload"], "text": source["payload"]["text"].replace("pause", "")}}
+        threading.Thread(target=run_group, args=(room_id, again), daemon=True).start()
+        return self.result(frame, {"continued": True, "event": event})
+    if method == "groups.attachment.upload":
+        import base64
+        try:
+            data = base64.b64decode(params.get("data_base64") or "", validate=True)
+        except ValueError:
+            return refuse(4001, "invalid_params")
+        if not data or len(data) > 15_000_000 or not params.get("upload_id") or not params.get("name") or "refuse me" in str(params.get("name")):
+            return refuse(4001, "invalid_params")
+        if params["upload_id"] not in GROUP_UPLOADS:
+            GROUP_UPLOADS[params["upload_id"]] = group_file(params["name"], params.get("mime") or "application/octet-stream", data)["attachment_id"]
+        return self.result(frame, {**GROUP_FILES[GROUP_UPLOADS[params["upload_id"]]]["meta"], "upload_id": params["upload_id"]})
+    if method == "groups.attachment.download":
+        import base64
+        kept = GROUP_FILES.get(params.get("attachment_id"))
+        if kept is None or kept["event_id"] != params.get("event_id"):
+            return refuse(4001, "permission_denied")
+        return self.result(frame, {**kept["meta"], "data_base64": base64.b64encode(kept["data"]).decode()})
+    if method == "groups.rename":
+        name = (params.get("name") or "").strip()
+        if not name or not params.get("event_id"):
+            return refuse(4001, "invalid_params")
+        room["name"] = name
+        group_event(room_id, "room.renamed", {"kind": "user", "id": "desktop"}, {"name": name}, params["event_id"])
+        tell_all_groups_changed(room_id)
+        return self.result(frame, {"room": dict(room)})
+    if method == "groups.disband":
+        with GROUPS_LOCK:
+            room["disbanded_at"] = time.time()
+            GROUP_WORK[room_id].update(working=False, member_activity=[], pending_actions=[], run=GROUP_WORK[room_id]["run"] + 1)
+        tell_all_groups_changed(room_id)
+        return self.result(frame, {"tombstone": {"room_id": room_id, "disbanded_at": room["disbanded_at"], "idempotent": False}})
+    if method == "groups.stop":
+        with GROUPS_LOCK:
+            work = GROUP_WORK[room_id]
+            cancelled = len(work["member_activity"])
+            work.update(working=False, member_activity=[], pending_actions=[], run=work["run"] + 1)
+        if cancelled:
+            group_event(room_id, "room.stop_requested", {"kind": "user", "id": "desktop"}, {"cancel_id": params.get("cancel_id") or ""})
+        tell_all_groups_changed(room_id)
+        return self.result(frame, {"cancelled": cancelled})
+    if method == "groups.approve":
+        work = GROUP_WORK[room_id]
+        waiting = next((a for a in work["pending_actions"] if a["request_id"] == params.get("request_id") and a["member_id"] == params.get("member_id")), None)
+        if waiting is None or params.get("choice") not in ("once", "deny"):
+            return refuse(4001, "room approval is no longer pending")
+        with GROUPS_LOCK:
+            work["denied"] = params["choice"] == "deny"
+            work["pending_actions"] = []
+        tell_all_groups_changed(room_id)
+        return self.result(frame, {"approved": True, "result": {}})
+    return refuse(-32601, "unknown method")
+
+
 def changed(chat_id):
     """The roster's view of a chat follows what it now holds."""
     rows = CHATS[chat_id]
+    last = rows[-1] if rows else None
     for row in BOTS:
         if (row.get("canonical_session") or {}).get("id") == chat_id:
-            last = rows[-1] if rows else None
             row["canonical_session"].update(preview=(last["content"] if last else "")[:80], last_active=time.time(), message_count=len(rows))
+    if chat_id in REGULAR_SESSIONS:
+        REGULAR_SESSIONS[chat_id].update(preview=first_user_preview(rows), last_active=time.time(), message_count=len(rows))
+
+
+def first_user_preview(rows):
+    """A listed chat's preview as real Hermes gives it: the person's first message, not the last row."""
+    for row in rows:
+        if row.get("role") == "user" and row.get("display_kind") != "hidden":
+            return (row.get("content") or "")[:80]
+    return ""
 
 
 def bot(name, title, chat_id, default=False, look=None):
@@ -214,6 +612,72 @@ BOTS = [
     bot("books", "Reading List", None, look={"shape": "tablet", "color": "violet"}),
     bot("trips", "Trips", "chat-trips", look={"shape": "wedge", "color": "orange"}),
 ]
+
+
+def _reg_rows(last_active, *messages):
+    stamp = last_active - max(0, len(messages) - 1) * 60
+    rows = []
+    for offset, (role, content) in enumerate(messages):
+        rows.append({"id": next(ROW_IDS), "role": role, "content": content, "timestamp": stamp + offset * 60})
+    return rows
+
+
+_REG_SEED = [
+    ("reg-pinned", True, False, False, False, "gui", "orbit-mini", "SQLite indexing notes", NOW - 300, [
+        ("user", "how fast is fts5 on 50k sessions?"),
+        ("assistant", "FTS5 prefix queries run in under 2 ms for 50k indexed transcripts."),
+    ]),
+    ("reg-today", False, False, True, False, "gui", "orbit-mini", "Release checklist", NOW - 120, [
+        ("user", "what is left on the release checklist?"),
+        ("assistant", "All notarization checks passed for the macOS build; only Sparkle appcast signing remains."),
+    ]),
+    ("reg-yesterday", False, False, False, False, "gui", "orbit-pro", "Docker compose debug", NOW - 86400, [
+        ("user", "why did compose healthcheck fail?"),
+        ("assistant", "The gateway container listens on 127.0.0.1 until --host 0.0.0.0 is set."),
+    ]),
+    ("reg-older", False, False, False, False, "gui", "orbit-mini", "Old migration script", NOW - 14 * 86400, [
+        ("user", "verify legacy schema upgrade"),
+        ("assistant", "Schema version 4 backfilled all session timestamps without errors."),
+    ]),
+    ("reg-cron", False, False, False, False, "cron", "orbit-mini", "Nightly report", NOW - 200, [
+        ("user", "run nightly cron summary"),
+        ("assistant", "Cron report sent."),
+    ]),
+    ("reg-telegram", False, False, False, False, "telegram", "orbit-mini", "Telegram bridge", NOW - 210, [
+        ("user", "ping from telegram"),
+        ("assistant", "Pong from bridge."),
+    ]),
+    ("reg-archived", False, True, False, False, "gui", "orbit-mini", "Archived cleanup", NOW - 220, [
+        ("user", "archive old scratchpad"),
+        ("assistant", "Archived."),
+    ]),
+    ("reg-hidden", False, False, False, True, "gui", "orbit-mini", "Bot Chat", NOW - 230, [
+        ("user", "canonical hidden chat"),
+        ("assistant", "Kept out of regular chats."),
+    ]),
+    ("reg-empty", False, False, False, False, "gui", "orbit-mini", "Empty draft leftover", NOW - 240, []),
+]
+
+REGULAR_SESSIONS = {}
+for _sid, _pinned, _archived, _unread, _hidden, _source, _model, _title, _last_active, _msgs in _REG_SEED:
+    _rows = _reg_rows(_last_active, *_msgs)
+    CHATS[_sid] = _rows
+    _preview = first_user_preview(_rows)
+    REGULAR_SESSIONS[_sid] = {
+        "id": _sid,
+        "profile": "default",
+        "title": _title,
+        "preview": _preview,
+        "started_at": _last_active - 180,
+        "last_active": _last_active,
+        "message_count": len(_rows),
+        "model": _model,
+        "source": _source,
+        "pinned": _pinned,
+        "archived": _archived,
+        "unread": _unread,
+        "hidden": _hidden,
+    }
 
 
 ROUTINES = {
@@ -253,6 +717,9 @@ PROVIDERS = [
 COSTLY = ("northwind", "orbit-max")
 REASONING = {}  # bot name -> its saved reasoning level, "medium" when never set
 MANAGED = {"books"}  # an administrator has fixed these bots' reasoning
+SESSION_MODELS = {}     # regular chat id -> (provider, model)
+SESSION_REASONING = {}  # regular chat id -> reasoning level
+CREATED_BY_KEY = {}     # session.create's idempotency key -> the regular chat it made
 
 # What each bot is for, and its soul, as Hermes keeps them beside the bot.
 PERSONALITY = {
@@ -487,6 +954,12 @@ class Handler(socketserver.StreamRequestHandler):
             return
         url = urlparse(request[1])
         query = parse_qs(url.query)
+        body = {}
+        if request[0] in ("POST", "PATCH", "PUT", "DELETE") and int(headers.get("content-length", "0") or 0):
+            try:
+                body = json.loads(self.rfile.read(int(headers["content-length"])))
+            except ValueError:
+                body = {}
         # Ways of not being a gateway to send a token to, for the address check.
         if BUSY_MODE == "redirects" and url.path.startswith("/api/"):
             # Sends every asker on to another address, as a proxy or a hostile host might.
@@ -505,12 +978,6 @@ class Handler(socketserver.StreamRequestHandler):
                 return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ways, "auth_flows": ["cookie", "native_pkce"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER})
             if url.path == "/api/auth/providers":
                 return self.reply(200, {"providers": [{"name": "basic", "display_name": "Username & Password", "supports_password": True}]})
-            body = {}
-            if request[0] == "POST" and int(headers.get("content-length", "0") or 0):
-                try:
-                    body = json.loads(self.rfile.read(int(headers["content-length"])))
-                except ValueError:
-                    body = {}
             if url.path == "/auth/native/authorize":
                 if query.get("provider") != ["basic"]:
                     return self.reply(404, {"detail": "Unknown provider"})
@@ -561,7 +1028,7 @@ class Handler(socketserver.StreamRequestHandler):
             if url.path.startswith("/api/") and url.path != "/api/ws" and "authorization" in headers:
                 if not signed_in:
                     return self.reply(401, {"detail": "Unauthorized"})
-                return self.read(url)
+                return self.read(url, method=request[0], body=body)
             if BUSY_MODE == "password-only":
                 return self.reply(403 if url.path == "/api/ws" else 401, {"detail": "Unauthorized"})
         if url.path == "/api/drop":
@@ -609,10 +1076,18 @@ class Handler(socketserver.StreamRequestHandler):
             replace = query.get("replace", ["0"])[0] == "1"
             # `fresh=1`: the bot's chat is brand new under an id no app has read yet.
             fresh = query.get("fresh", ["0"])[0] == "1"
+            # `chat=<id>`: asked in that regular chat on the main bot's profile, not a bot's own.
+            regular = query.get("chat", [""])[0]
+            if regular:
+                if regular not in REGULAR_SESSIONS:
+                    return self.reply(404, {"detail": "Session not found"})
+                bot_name = REGULAR_SESSIONS[regular].get("profile") or "default"
             row = next((r for r in BOTS if r["name"] == bot_name), None)
             if row is None:
                 return self.reply(404, {"detail": "Bot not found"})
-            if replace:
+            if regular:
+                chat_id = regular
+            elif replace:
                 # Simulates chat compaction / canonical session replacement under a fresh id.
                 old = (row.get("canonical_session") or {}).get("id") or "chat-" + bot_name
                 chat_id = f"chat-{bot_name}-{next(ROW_IDS)}"
@@ -631,7 +1106,7 @@ class Handler(socketserver.StreamRequestHandler):
             self.start_routine_ask(chat_id, row, text, push=push)
             return self.reply(200, {"started": True, "bot": bot_name, "chat_id": chat_id})
         if url.path == "/api/status":
-            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES})
+            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES, "group_sends": GROUP_SENDS})
         if url.path == "/api/auth/providers":
             # Like a real gateway that takes only a token: no ways of signing in are listed.
             return self.reply(200, {"providers": []})
@@ -652,11 +1127,113 @@ class Handler(socketserver.StreamRequestHandler):
                 return self.reply(401, {"detail": "Unauthorized"})
         elif headers.get("x-hermes-session-token") != TOKEN:
             return self.reply(401, {"detail": "Unauthorized"})
-        self.read(url)
+        self.read(url, method=request[0], body=body)
 
-    def read(self, url):
-        """What an authorised HTTP read gets."""
+    def read(self, url, method="GET", body=None):
+        """What an authorised HTTP read or session mutation gets."""
         parts = [unquote(part) for part in url.path.strip("/").split("/")]
+        if BUSY_MODE == "no-sessions" and parts[:2] == ["api", "sessions"] and not (len(parts) == 4 and parts[3] == "messages"):
+            return self.reply(404, {"detail": "Not found"})
+        if parts == ["api", "sessions"] and method == "GET":
+            asked = parse_qs(url.query)
+            profile = asked.get("profile", ["default"])[0]
+            min_messages = int(asked.get("min_messages", ["0"])[0])
+            archived_mode = asked.get("archived", ["exclude"])[0]
+            excluded_sources = set(s for s in asked.get("exclude_sources", [""])[0].split(",") if s)
+            offset = max(0, int(asked.get("offset", ["0"])[0]))
+            limit = max(1, int(asked.get("limit", ["80"])[0]))
+            sessions = []
+            for row in REGULAR_SESSIONS.values():
+                if row.get("profile", "default") != profile:
+                    continue
+                if row.get("hidden") or (row.get("title") or "").strip() == "Bot Chat":
+                    continue
+                if archived_mode == "exclude" and row.get("archived"):
+                    continue
+                if row.get("source") in excluded_sources:
+                    continue
+                if int(row.get("message_count", 0)) < min_messages:
+                    continue
+                sessions.append(dict(row))
+            sessions.sort(key=lambda r: r.get("last_active") or 0, reverse=True)
+            return self.reply(200, {"sessions": sessions[offset:offset + limit]})
+        if parts == ["api", "sessions", "search"] and method == "GET":
+            asked = parse_qs(url.query)
+            q = asked.get("q", [""])[0].strip()
+            profile = asked.get("profile", ["default"])[0]
+            excluded_sources = set(s for s in asked.get("exclude_sources", [""])[0].split(",") if s)
+            limit = max(1, int(asked.get("limit", ["20"])[0]))
+            results = []
+            if q:
+                needle = q.lower()
+                for row in sorted(REGULAR_SESSIONS.values(), key=lambda r: r.get("last_active") or 0, reverse=True):
+                    # Real Hermes searches archived chats too, and says which they are.
+                    if row.get("profile", "default") != profile or row.get("hidden"):
+                        continue
+                    if (row.get("title") or "").strip() == "Bot Chat" or row.get("source") in excluded_sources:
+                        continue
+                    title = row.get("title") or ""
+                    snippet = ""
+                    matched = False
+                    if needle in title.lower():
+                        matched = True
+                        idx = title.lower().find(needle)
+                        snippet = title[:idx] + ">>>" + title[idx:idx + len(q)] + "<<<" + title[idx + len(q):]
+                    for msg in CHATS.get(row["id"], []):
+                        content = msg.get("content") or ""
+                        idx = content.lower().find(needle)
+                        if idx >= 0:
+                            matched = True
+                            snippet = content[:idx] + ">>>" + content[idx:idx + len(q)] + "<<<" + content[idx + len(q):]
+                            break
+                    if matched:
+                        results.append({
+                            "session_id": row["id"],
+                            "title": title,
+                            "snippet": snippet,
+                            "last_active": row.get("last_active"),
+                            "source": row.get("source") or "gui",
+                            "model": row.get("model"),
+                            "archived": bool(row.get("archived")),
+                        })
+                        if len(results) >= limit:
+                            break
+            return self.reply(200, {"results": results})
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "mutation-snapshot" and method == "GET":
+            sid = parts[2]
+            if sid in REGULAR_SESSIONS or sid in CHATS:
+                return self.reply(200, {"exists": True, "runtime_revision": REVISION.get(sid, 0), "runtime_generation": GENERATION})
+            return self.reply(200, {"exists": False})
+        if len(parts) == 3 and parts[:2] == ["api", "sessions"] and method == "PATCH":
+            sid = parts[2]
+            row = REGULAR_SESSIONS.get(sid)
+            if row is None:
+                return self.reply(404, {"detail": "Session not found"})
+            payload = body or {}
+            if "expected_revision" in payload and int(payload["expected_revision"]) != REVISION.get(sid, 0):
+                return self.reply(409, {"detail": "revision_conflict"})
+            if "expected_generation" in payload and int(payload["expected_generation"]) != GENERATION:
+                return self.reply(409, {"detail": "generation_conflict"})
+            for field in ("title", "pinned", "archived", "unread"):
+                if field in payload:
+                    row[field] = payload[field]
+            REVISION[sid] = REVISION.get(sid, 0) + 1
+            tell_all_sessions_changed()
+            return self.reply(200, {"ok": True, "session": dict(row)})
+        if len(parts) == 3 and parts[:2] == ["api", "sessions"] and method == "DELETE":
+            sid = parts[2]
+            if sid not in REGULAR_SESSIONS:
+                return self.reply(404, {"detail": "Session not found"})
+            asked = parse_qs(url.query)
+            if "expected_revision" in asked and int(asked["expected_revision"][0]) != REVISION.get(sid, 0):
+                return self.reply(409, {"detail": "revision_conflict"})
+            if "expected_generation" in asked and int(asked["expected_generation"][0]) != GENERATION:
+                return self.reply(409, {"detail": "generation_conflict"})
+            REGULAR_SESSIONS.pop(sid, None)
+            CHATS.pop(sid, None)
+            REVISION[sid] = REVISION.get(sid, 0) + 1
+            tell_all_sessions_changed()
+            return self.reply(200, {"deleted": True})
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "messages" and parts[2] in CHATS:
             # Paged as Hermes pages it: "latest" counts back from the newest, offset first,
             # and gives the page oldest first.
@@ -797,12 +1374,17 @@ class Handler(socketserver.StreamRequestHandler):
                     if not lock.locked():
                         continue
                     # The session authority lists one bot's chats: the one named, else the main bot's.
-                    owner = next((row["name"] for row in BOTS if chat_id in ((row.get("canonical_session") or {}).get("id"), (row.get("canonical_session") or {}).get("resolved_id"))), "default")
+                    if chat_id in REGULAR_SESSIONS:
+                        owner = REGULAR_SESSIONS[chat_id].get("profile") or "default"
+                        title = REGULAR_SESSIONS[chat_id].get("title") or ""
+                    else:
+                        owner = next((row["name"] for row in BOTS if chat_id in ((row.get("canonical_session") or {}).get("id"), (row.get("canonical_session") or {}).get("resolved_id"))), "default")
+                        title = "Bot Chat"
                     if BUSY_MODE == "authority" and owner != (params.get("profile") or "default"):
                         continue
                     asking = any(e["chat"] == chat_id and not e["event"].is_set() for e in REQUESTS.values()) \
                         or any(c["chat"] == chat_id and not c["op"].get("settled") for c in CONNECTIONS.values())
-                    rows.append({"id": "live-" + chat_id, "session_key": chat_id, "status": "waiting" if asking else "working", "title": "Bot Chat"})
+                    rows.append({"id": "live-" + chat_id, "session_key": chat_id, "status": "waiting" if asking else "working", "title": title})
                 if BUSY_MODE == "active-slow":
                     # "active-slow": the list is as it was when asked, and comes 4 s later, so
                     # more can happen meanwhile; the connection is not held up for it.
@@ -898,6 +1480,11 @@ class Handler(socketserver.StreamRequestHandler):
                         ORDER.append("refresh")
                         self.result(frame, {"blocked": False, "code": 0, "output": json.dumps({"epoch": len(REFRESHES), "session_id": argv[5], "sessions": 1})})
                     threading.Thread(target=refreshed, daemon=True).start()
+            elif method.startswith("groups."):
+                if BUSY_MODE.startswith("groups"):
+                    group_call(self, frame, method, params)
+                else:
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
             elif method == "cron.manage":
                 jobs = ROUTINES.get(params.get("profile"), [])
                 self.result(frame, {"success": True, "jobs": jobs, "count": len(jobs), "scoped": params.get("profile")})
@@ -946,7 +1533,8 @@ class Handler(socketserver.StreamRequestHandler):
             elif method == "config.get" and params.get("key") == "reasoning":
                 # "unscoped": as Hermes before 0.21.6, which takes no notice of the bot named.
                 name = "default" if BUSY_MODE == "unscoped" else params.get("profile") or "default"
-                self.result(frame, {"value": REASONING.get(name, "medium"), "display": "show"})
+                value = SESSION_REASONING[chat_id] if (chat_id and chat_id in SESSION_REASONING) else REASONING.get(name, "medium")
+                self.result(frame, {"value": value, "display": "show"})
             elif method == "config.set" and params.get("key") == "reasoning":
                 name, value = params.get("profile") or "default", str(params.get("value", "")).lower()
                 if BUSY_MODE == "unscoped":
@@ -955,9 +1543,35 @@ class Handler(socketserver.StreamRequestHandler):
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4030, "message": "Cannot set 'agent.reasoning_effort': it is managed by your administrator (/etc/hermes/managed.yaml) and cannot be changed. Contact your administrator to modify it."}})
                 elif value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": f"unknown reasoning value: {value}"}})
+                elif params.get("scope") == "session" and chat_id in CHATS:
+                    SESSION_REASONING[chat_id] = value
+                    REVISION[chat_id] = REVISION.get(chat_id, 0) + 1
+                    self.result(frame, {"key": "reasoning", "value": value, "scope": "session"})
                 else:
                     REASONING[name] = value
                     self.result(frame, {"key": "reasoning", "value": value})
+            elif method == "config.set" and params.get("key") == "model" and chat_id in CHATS:
+                raw_val = str(params.get("value", ""))
+                tokens = raw_val.split()
+                model_name = tokens[0] if tokens else ""
+                provider_name = ""
+                if "--provider" in tokens:
+                    p_idx = tokens.index("--provider")
+                    if p_idx + 1 < len(tokens):
+                        provider_name = tokens[p_idx + 1]
+                known = any(p["slug"] == provider_name and p.get("authenticated") and model_name in p["models"] for p in PROVIDERS)
+                if not known:
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": f"Unknown model: {model_name}"}})
+                elif (provider_name, model_name) == COSTLY and not params.get("confirm_expensive_model"):
+                    self.result(frame, {"ok": True, "confirm_required": True,
+                                        "confirm_message": "Orbit Max costs about five times as much per reply as Orbit Mini."})
+                else:
+                    SESSION_MODELS[chat_id] = (provider_name, model_name)
+                    if chat_id in REGULAR_SESSIONS:
+                        REGULAR_SESSIONS[chat_id]["model"] = model_name
+                        REGULAR_SESSIONS[chat_id]["billing_provider"] = provider_name
+                    REVISION[chat_id] = REVISION.get(chat_id, 0) + 1
+                    self.result(frame, {"key": "model", "value": model_name, "provider": provider_name, "scope": "session"})
             elif method in ("config.get", "config.set") and params.get("key") == "approvals.mode" and BUSY_MODE == "no-config":
                 self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": "unknown config key: approvals.mode"}})
             elif method == "config.get" and params.get("key") == "approvals.mode" and BUSY_MODE == "approvals-readback-fails" and APPROVAL_MODES:
@@ -1043,6 +1657,46 @@ class Handler(socketserver.StreamRequestHandler):
                 row = next((row for row in BOTS if row["name"] == params.get("profile")), None)
                 if row is None:
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4004, "message": "profile not found"}})
+                elif params.get("hidden") is False:
+                    if BUSY_MODE == "no-sessions":
+                        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
+                        continue
+                    # The same key again answers with the chat it made, as real Hermes does.
+                    made_key = params.get("idempotency_key") or params.get("request_id")
+                    if made_key and made_key in CREATED_BY_KEY:
+                        made = CREATED_BY_KEY[made_key]
+                        OPEN.setdefault(made, set()).add(self)
+                        self.result(frame, {"session_id": "live-" + made, "stored_session_id": made, "message_count": len(CHATS.get(made, [])), "messages": []})
+                        continue
+                    new_id = f"reg-{next(ROW_IDS)}"
+                    if made_key:
+                        CREATED_BY_KEY[made_key] = new_id
+                    CHATS[new_id] = []
+                    now = time.time()
+                    model_name = params.get("model") or row["model"]
+                    provider_name = params.get("provider") or row["provider"]
+                    if model_name and provider_name:
+                        SESSION_MODELS[new_id] = (provider_name, model_name)
+                    reasoning = params.get("reasoning") or params.get("reasoning_effort")
+                    if reasoning:
+                        SESSION_REASONING[new_id] = str(reasoning).lower()
+                    REGULAR_SESSIONS[new_id] = {
+                        "id": new_id,
+                        "profile": row["name"],
+                        "title": (params.get("title") or "").strip(),
+                        "preview": "",
+                        "started_at": now,
+                        "last_active": now,
+                        "message_count": 0,
+                        "model": model_name,
+                        "source": params.get("source") or "gui",
+                        "pinned": False,
+                        "archived": False,
+                        "unread": False,
+                        "hidden": False,
+                    }
+                    OPEN.setdefault(new_id, set()).add(self)
+                    self.result(frame, {"session_id": "live-" + new_id, "stored_session_id": new_id, "message_count": 0, "messages": []})
                 elif row.get("canonical_session"):
                     # One chat per bot under the one title; a second is refused when it is titled.
                     self.pending_title_refusal = True
@@ -1053,6 +1707,16 @@ class Handler(socketserver.StreamRequestHandler):
                     row["canonical_session"] = {"id": new_id, "title": params.get("title") or "", "preview": "", "last_active": time.time(), "message_count": 0}
                     OPEN.setdefault(new_id, set()).add(self)
                     self.result(frame, {"session_id": "live-" + new_id, "stored_session_id": new_id, "message_count": 0, "messages": []})
+            elif method == "session.branch_stored":
+                if BUSY_MODE == "no-sessions":
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
+                else:
+                    parent_id = str(params.get("parent_session_id", "")).removeprefix("live-")
+                    new_id = self.branch_session(parent_id, params.get("profile") or "default")
+                    if new_id is None:
+                        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4004, "message": "session not found"}})
+                    else:
+                        self.result(frame, {"session_id": "live-" + new_id, "stored_session_id": new_id, "message_count": len(CHATS[new_id])})
             elif method == "session.title":
                 if getattr(self, "pending_title_refusal", False):
                     self.pending_title_refusal = False
@@ -1236,6 +1900,11 @@ class Handler(socketserver.StreamRequestHandler):
                 # As the real gateway does: the message is stored when it is taken, not when it runs.
                 REVISION[chat_id] = REVISION.get(chat_id, 0) + 1
                 CHATS[chat_id].append(user_row(CHATS[chat_id], text, hidden))
+                if chat_id in REGULAR_SESSIONS:
+                    if not hidden and not REGULAR_SESSIONS[chat_id].get("title"):
+                        first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+                        REGULAR_SESSIONS[chat_id]["title"] = first_line[:48]
+                    changed(chat_id)
                 # The session authority answers every message it takes as queued, idle or not.
                 status = "queued" if TAKEN.get(chat_id, 0) or BUSY_MODE == "authority" else "streaming"
                 TAKEN[chat_id] = TAKEN.get(chat_id, 0) + 1
@@ -1255,19 +1924,57 @@ class Handler(socketserver.StreamRequestHandler):
                 self.result(frame, {"removed": removed})
             elif method == "session.mutate" and chat_id in CHATS and BUSY_MODE == "authority":
                 payload = params.get("payload") or {}
-                if params.get("operation") != "rewind" or set(payload) != {"target_message_id"} or not params.get("request_id"):
+                op = params.get("operation")
+                if not params.get("request_id"):
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": "invalid_params"}})
-                elif params.get("expected_revision") != REVISION.get(chat_id, 0) or params.get("expected_generation") != 7:
+                elif params.get("expected_revision") != REVISION.get(chat_id, 0) or params.get("expected_generation") != GENERATION:
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4090, "message": "revision_conflict"}})
-                elif TAKEN.get(chat_id, 0):
+                elif TAKEN.get(chat_id, 0) and op == "rewind":
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4009, "message": "session_busy"}})
-                else:
-                    refused = cut(chat_id, payload["target_message_id"], True, True)
-                    if refused:
-                        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": refused})
+                elif op == "rewind":
+                    if set(payload) != {"target_message_id"}:
+                        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": "invalid_params"}})
                     else:
-                        tell_all_sessions_changed()
-                        self.result(frame, {"session_id": params["session_id"], "operation": "rewind", "revision": REVISION[chat_id]})
+                        refused = cut(chat_id, payload["target_message_id"], True, True)
+                        if refused:
+                            self.send({"jsonrpc": "2.0", "id": frame["id"], "error": refused})
+                        else:
+                            tell_all_sessions_changed()
+                            self.result(frame, {"session_id": params["session_id"], "operation": "rewind", "revision": REVISION[chat_id]})
+                elif op == "branch":
+                    new_id = self.branch_session(chat_id, params.get("profile") or "default")
+                    REVISION[chat_id] = REVISION.get(chat_id, 0) + 1
+                    self.result(frame, {"session_id": "live-" + new_id, "branched_session_id": new_id, "stored_session_id": new_id, "operation": "branch", "revision": REVISION[chat_id]})
+                elif op == "model":
+                    model_name = payload.get("model") or ""
+                    provider_name = payload.get("provider") or ""
+                    known = any(p["slug"] == provider_name and p.get("authenticated") and model_name in p["models"] for p in PROVIDERS)
+                    if not known:
+                        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": "invalid_params"}})
+                    elif (provider_name, model_name) == COSTLY and payload.get("confirm") != "confirm-costly":
+                        self.result(frame, {"status": "confirmation_required", "confirm_required": True,
+                                            "confirm_message": "Orbit Max costs about five times as much per reply as Orbit Mini.",
+                                            "confirm": "confirm-costly"})
+                    else:
+                        SESSION_MODELS[chat_id] = (provider_name, model_name)
+                        if chat_id in REGULAR_SESSIONS:
+                            REGULAR_SESSIONS[chat_id]["model"] = model_name
+                            REGULAR_SESSIONS[chat_id]["billing_provider"] = provider_name
+                        REVISION[chat_id] = REVISION.get(chat_id, 0) + 1
+                        self.result(frame, {"session_id": params["session_id"], "operation": "model", "revision": REVISION[chat_id]})
+                elif op == "reasoning":
+                    effort = str(payload.get("effort", "")).lower()
+                    name = params.get("profile") or "default"
+                    if name in MANAGED:
+                        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4030, "message": "Cannot set 'agent.reasoning_effort': it is managed by your administrator (/etc/hermes/managed.yaml) and cannot be changed."}})
+                    elif effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+                        self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": "invalid_params"}})
+                    else:
+                        SESSION_REASONING[chat_id] = effort
+                        REVISION[chat_id] = REVISION.get(chat_id, 0) + 1
+                        self.result(frame, {"session_id": params["session_id"], "operation": "reasoning", "revision": REVISION[chat_id]})
+                else:
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": "invalid_params"}})
             elif method == "message.react" and chat_id in CHATS and BUSY_MODE != "no-rewind":
                 # One reaction to each author; the same one again takes it off, and none clears it.
                 row = next((row for row in CHATS[chat_id] if row["id"] == params.get("row_id")), None)
@@ -1435,6 +2142,8 @@ class Handler(socketserver.StreamRequestHandler):
         for row in BOTS:
             if (row.get("canonical_session") or {}).get("id") == chat_id:
                 row["canonical_session"].update(preview=(said.strip() or text)[:80], last_active=time.time(), message_count=len(rows))
+        if chat_id in REGULAR_SESSIONS:
+            REGULAR_SESSIONS[chat_id].update(preview=(said.strip() or text)[:80], last_active=time.time(), message_count=len(rows))
         counted = USAGE.setdefault(chat_id, [0, 0])
         counted[0] += 2
         counted[1] += 61000 + 1200 * len(said.split())
@@ -1880,6 +2589,48 @@ class Handler(socketserver.StreamRequestHandler):
             return said("Saved 2 lessons to memory.")
         refuse(4018, f"not a quick/plugin/bundle/skill command: {name}")
 
+    def branch_session(self, parent_id, profile):
+        parent_rows = CHATS.get(parent_id)
+        if parent_rows is None:
+            return None
+        new_id = f"reg-{next(ROW_IDS)}"
+        cloned = []
+        for r in parent_rows:
+            copy = dict(r)
+            copy["id"] = next(ROW_IDS)
+            cloned.append(copy)
+        CHATS[new_id] = cloned
+        parent_meta = REGULAR_SESSIONS.get(parent_id)
+        parent_title = (parent_meta or {}).get("title") or ""
+        branch_title = f"{parent_title} (Branch)" if parent_title else ""
+        model_name = (parent_meta or {}).get("model") or "orbit-mini"
+        last_msg = cloned[-1] if cloned else None
+        preview = last_msg["content"][:80] if last_msg else ((parent_meta or {}).get("preview") or "")
+        now = time.time()
+        REGULAR_SESSIONS[new_id] = {
+            "id": new_id,
+            "profile": profile,
+            "title": branch_title,
+            "preview": preview,
+            "started_at": now,
+            "last_active": now,
+            "message_count": len(cloned),
+            "model": model_name,
+            "source": "gui",
+            "pinned": False,
+            "archived": False,
+            "unread": False,
+            "hidden": False,
+            "_lineage_root_id": (parent_meta or {}).get("_lineage_root_id") or parent_id,
+        }
+        if parent_id in SESSION_MODELS:
+            SESSION_MODELS[new_id] = SESSION_MODELS[parent_id]
+        if parent_id in SESSION_REASONING:
+            SESSION_REASONING[new_id] = SESSION_REASONING[parent_id]
+        OPEN.setdefault(new_id, set()).add(self)
+        tell_all_sessions_changed()
+        return new_id
+
     def result(self, frame, value):
         self.send({"jsonrpc": "2.0", "id": frame["id"], "result": value})
 
@@ -1923,6 +2674,32 @@ if __name__ == "__main__":
                 row["tool_calls"] = [{"function": {"name": name, "arguments": "{}"}} for name in tools]
             rows.append(row)
         changed("chat-main")
+    if BUSY_MODE == "botmessage":
+        # Other bots wrote to the main bot, and Hermes stored what they said as the person's message
+        # under their signature (tools/message_agent_tool.py), once with no reply wanted.
+        rows, last = CHATS["chat-main"], CHATS["chat-main"][-1]
+        stamp = last["timestamp"]
+        for offset, (role, gap, content) in enumerate((
+            # The person has this bot write to another, by its handle; the answer comes back as the
+            # job that carried the message finishing (bots/dm_delivery.py), stored as the person's.
+            ("user", 600, "can you ask @trips what time we leave on the 14th? cc @nobody-here"),
+            ("assistant", 4, "Sent to @trips. I'll tell you when the answer lands."),
+            ("user", 20, "[IMPORTANT: Background process proc_dm1 completed normally (exit code 0).\n"
+                         "Command: /opt/hermes/.venv/bin/python /opt/hermes/bots/dm_delivery.py --run-delivery query-file /tmp/dm-1.json --profile-home /opt/data/profiles/trips /opt/hermes/.venv/bin/hermes -p trips\n"
+                         "Output:\n{\"outcome\": \"@trips answered.\", \"reply\": \"The 9:40 train.\", \"status\": \"settled\", \"delivery_id\": \"d1\"}]"),
+            ("assistant", 3, "@trips says the 9:40 train."),
+            ("user", 600, "Message from 🤖 Trips (@trips): We're away from the 14th to the 21st. "
+                          "Can the beds go a week without anyone watering them?\n\nReply needed: yes or no, and what to set up"),
+            ("assistant", 6, "Not bed C: it dries out in three days. I'll ask Garden to put it on the drip timer for **10 minutes each morning** while you're away."),
+            ("user", 90, "Message from 🤖 Garden (@garden): [no reply needed] I've put bed C on the drip timer for that week."),
+            ("user", 300, "thanks both. anything else to do before we go?"),
+            ("assistant", 5, "Pick the ripe tomatoes on Thursday, or the birds will."),
+        )):
+            stamp += gap
+            rows.append({"id": last["id"] + offset + 1, "role": role, "content": content, "timestamp": stamp})
+        changed("chat-main")
+    if BUSY_MODE in ("groups", "groups-more", "groups-no-driver", "groups-pages", "groups-unheard"):
+        seed_groups()
     REDIRECT_TO = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     if BUSY_MODE.endswith("+late-ready"):
         BUSY_MODE, LATE_READY = BUSY_MODE[:-len("+late-ready")], 0.3

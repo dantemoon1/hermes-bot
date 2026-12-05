@@ -22,6 +22,8 @@ final class RosterModel {
     private(set) var previews: [Bot.ID: String] = [:]
     var selectedID: Bot.ID? {
         didSet {
+            // Turning to a bot puts a group chat away, also when it is the bot behind it.
+            if selectedID != nil { leaveGroup() }
             guard selectedID != oldValue else { return }
             // A bot left because it went (deleted here or elsewhere) is not a way back. One
             // still being deleted is kept: going back passes over it while it is going, and
@@ -33,7 +35,7 @@ final class RosterModel {
             refreshUnread()
             readSelected()
             lookedAgain()
-            if isLookedAt, let selectedID { alerts.clearBot(selectedID) }
+            if botIsLookedAt, let selectedID { alerts.clearBot(selectedID) }
         }
     }
     /// Bots that have said something since their chat was last looked at.
@@ -52,15 +54,27 @@ final class RosterModel {
     /// Questions already seen on this gateway (bounded), so reconnects or switching away do not re-alert.
     private var seenQuestions: [String] = []
     private var seenQuestionSet: Set<String> = []
+    /// The selected bot's chat is the one in front of the person: the window is in front and
+    /// it shows Bots. While it shows Chats the bot's chat is not on screen, so nothing said
+    /// in it is read in or counted as read.
+    var botIsLookedAt: Bool { isLookedAt && appMode == .bots && groupState.selectedID == nil }
     /// The window is in front, so the chat showing is being looked at.
     var isLookedAt = true {
         didSet {
             guard isLookedAt != oldValue else { return }
             refreshUnread()
             if isLookedAt {
+                // Brought back to the front: a chat marked unread while showing is looked at.
+                regularState.keptUnread = []
                 catchUpShowing()
                 lookedAgain()
-                alerts.appCameForward(selectedBotID: selectedID)
+                // No bot's chat is on screen while Chats are showing: its notices stay.
+                alerts.appCameForward(selectedBotID: showingGroup.map { Self.groupKey($0.id) } ?? (botIsLookedAt ? selectedID : nil))
+                // A group marked unread while showing has been looked at again.
+                if let group = showingGroup {
+                    groupState.keep(group.id, unread: false)
+                    looked(at: group)
+                }
             }
         }
     }
@@ -263,6 +277,7 @@ final class RosterModel {
         setupNotice = nil
         phase = .loaded
         watch(trial, in: loadCount)
+        await onGatewayConnected(client: trial, load: loadCount)
         // Renewed while it was being saved and adopted: that renewal had nowhere to go.
         let now = await session.latest
         if now.refreshToken != held.refreshToken { await keep(now, for: mark) }
@@ -321,6 +336,10 @@ final class RosterModel {
     var setupOffers: [SetupOffer] {
         (thisMacIsRunning ? [SetupOffer(kind: .thisMac)] : []) + savedConnections.map { SetupOffer(kind: .saved($0)) }
     }
+    /// State for the separate regular Chats mode.
+    let regularState: RegularChatsState
+    /// Group chats, shown in Bots.
+    let groupState = GroupsState()
     /// Where every change to the saved gateway is made, one at a time.
     private let keeper: SavedGatewayKeeper
     /// The gateway was given outright, so it can't be changed from inside the app.
@@ -328,7 +347,8 @@ final class RosterModel {
 
     init(
         gateway: (address: String, token: String)? = nil, store: GatewayStore? = nil, readsEnvironment: Bool = true,
-        hermesConnections: URL? = nil, hermesCommand: URL? = nil, alerts: WaitingAlerts = .silent()
+        hermesConnections: URL? = nil, hermesCommand: URL? = nil, alerts: WaitingAlerts = .silent(),
+        modeDefaults: UserDefaults? = nil
     ) {
         self.alerts = alerts
         // HERMES_BOT_HERMES names another command to ask, for trying "This Mac" during
@@ -352,11 +372,18 @@ final class RosterModel {
         } else {
             given = nil
         }
+        let trialStoreName = value("HERMES_BOT_STORE")
+        let resolvedModeDefaults: UserDefaults? = modeDefaults ?? (
+            readsEnvironment && gateway == nil
+                ? (trialStoreName.flatMap { UserDefaults(suiteName: "HermesBot.trial.\($0)") } ?? .standard)
+                : nil
+        )
+        self.regularState = RegularChatsState(modeDefaults: resolvedModeDefaults)
         // HERMES_BOT_STORE names a separate place to save a gateway, so trying setup during
         // development leaves the real saved gateway alone.
         // Its preferences and Keychain items go under names that can never be the real store's.
         self.store = store
-            ?? value("HERMES_BOT_STORE").map {
+            ?? trialStoreName.map {
                 GatewayStore(suite: "HermesBot.trial.\($0)", service: "HermesBot trial store \($0)")
             }
             ?? GatewayStore()
@@ -373,13 +400,38 @@ final class RosterModel {
     }
 
     private func openFromNotification(_ id: String) {
+        if let groupID = Self.groupID(fromKey: id) {
+            if let group = groups.first(where: { $0.id == groupID }) {
+                show(group)
+                notificationOpens += 1
+            }
+            return
+        }
+        if let chatID = ChatTarget.regularSessionID(fromKey: id) {
+            if regularState.chats.contains(where: { $0.id == chatID && !regularState.deletingIDs.contains($0.id) }) {
+                pendingNotificationBotID = nil
+                appMode = .chats
+                chatSelection = .chat(chatID)
+                notificationOpens += 1
+            } else if regularState.chats.isEmpty {
+                pendingNotificationBotID = id
+            }
+            return
+        }
         if bots.contains(where: { $0.id == id && !deleting.contains($0.id) }) {
             pendingNotificationBotID = nil
+            appMode = .bots
             selectedID = id
             notificationOpens += 1
         } else if bots.isEmpty {
             pendingNotificationBotID = id
         }
+    }
+
+    func retryPendingRegularNotification() {
+        guard let pending = pendingNotificationBotID,
+              ChatTarget.regularSessionID(fromKey: pending) != nil else { return }
+        openFromNotification(pending)
     }
 
     /// Reads what Hermes's own app on this Mac connects to, for setup to offer.
@@ -407,7 +459,7 @@ final class RosterModel {
         await lookingAtThisMac?.value
     }
     /// Counts loads, so one that was overtaken by a newer one leaves the newer one's work alone.
-    private var loadCount = 0
+    var loadCount = 0
 
     var selected: Bot? { bots.first { $0.id == selectedID } }
     var mainBot: Bot? { bots.first(where: \.isDefault) }
@@ -481,20 +533,31 @@ final class RosterModel {
         looks[bot.id] ?? .main
     }
 
-    /// One chat per bot, kept while the app runs, so a bot goes on answering when another
-    /// is selected.
-    private var chats: [Bot.ID: ChatModel] = [:]
+    /// One chat per target (bot id or `"chat:<sessionID>"`), kept while the app runs, so a
+    /// bot or regular chat goes on answering when another is selected.
+    var chats: [String: ChatModel] = [:]
 
-    func chat(for bot: Bot) -> ChatModel { chats[bot.id] ?? newChat(for: bot) }
+    func chat(for bot: Bot) -> ChatModel { chat(for: ChatTarget(bot)) }
 
-    /// A chat for a bot, sharing the gateway's memory of connection cards.
-    private func newChat(for bot: Bot) -> ChatModel {
+    func chat(for target: ChatTarget) -> ChatModel {
+        if let existing = chats[target.key] { return existing }
+        let created = newChat(for: target)
+        chats[target.key] = created
+        return created
+    }
+
+    /// A chat for a bot or regular session, sharing the gateway's memory of connection cards.
+    func newChat(for target: ChatTarget) -> ChatModel {
         let chat = ChatModel()
         chat.questions.memory = connectionMemory
-        chat.questions.owner = bot.name
+        chat.questions.owner = target.key
         chat.approvalsHold = approvalsHold
         chat.questions.onChange = { [weak self] in self?.waitingChanged() }
         return chat
+    }
+
+    private func newChat(for bot: Bot) -> ChatModel {
+        newChat(for: ChatTarget(bot))
     }
 
     /// Whose a connection card heard of in a chat is: the bot whose chat it is, once claimed,
@@ -516,12 +579,15 @@ final class RosterModel {
         looks = Dictionary(bots.map { ($0.id, $0.look) }, uniquingKeysWith: { first, _ in first })
         previews = Dictionary(bots.compactMap { bot in
             // Hermes's notice of background work is the newest row while the bot answers it.
-            bot.chat.map { (bot.id, BackgroundNotice.preview($0.preview) ?? ReplyFormat.preview(of: $0.preview)) }
+            // What another bot said to it reads as that bot's, without Hermes's signature.
+            bot.chat.map { (bot.id, BackgroundNotice.preview($0.preview) ?? ReplyFormat.preview(of: BotMessage.preview($0.preview) ?? $0.preview)) }
         }, uniquingKeysWith: { first, _ in first })
         for bot in bots where chats[bot.id] == nil { chats[bot.id] = newChat(for: bot) }
-        if let pending = pendingNotificationBotID, !bots.isEmpty {
+        if let pending = pendingNotificationBotID, !bots.isEmpty, ChatTarget.regularSessionID(fromKey: pending) == nil {
             pendingNotificationBotID = nil
             if bots.contains(where: { $0.id == pending && !deleting.contains($0.id) }) {
+                // As when it is clicked with the roster loaded: Bots, and that bot.
+                appMode = .bots
                 selectedID = pending
                 notificationOpens += 1
             }
@@ -554,6 +620,7 @@ final class RosterModel {
     /// on screen (by a routine, or from another device), and counts as read what is.
     private func catchUpShowing() {
         // One whose history has been read in once: the first reading is the view's own.
+        guard appMode == .bots else { return }
         if let bot = selected, let chat = chats[bot.id], let shown = shownThrough[bot.id], !chat.isWorking,
            (bot.chat?.lastActive ?? .distantPast) != shown {
             Task { await chat.load(bot, from: self) }
@@ -573,9 +640,9 @@ final class RosterModel {
         return client
     }
 
-    /// Which bot each open chat belongs to, by its live session, with the connection it was
-    /// opened on.
-    private var liveSessions: [String: (bot: Bot.ID, client: GatewayClient)] = [:]
+    /// Which bot or regular chat each open session belongs to, by its target key, with the
+    /// connection it was opened on.
+    var liveSessions: [String: (bot: String, client: GatewayClient)] = [:]
     /// Questions for an open chat that the roster had not yet been told of, until it is.
     private var unclaimed: [String: [(question: BotQuestion, client: GatewayClient)]] = [:]
     /// Questions the gateway has said are over, lately, on the connection in use: one that
@@ -594,7 +661,7 @@ final class RosterModel {
     /// its turn until it settles, so one in an opening's snapshot taken before that end may be
     /// over, and is checked with the gateway; a card asked after it comes as its own request.
     private var turnsEndedUnclaimed: [String: Date] = [:]
-    /// Questions held back from a chat's opening until it is looked at again (#46), by live
+    /// Questions held back from a chat's opening until it is looked at again, by live
     /// session id. The one record of them: every turn end reaches it (`turnEnded`), so a
     /// request it makes obsolete is never put up by the look or its fallback.
     private var heldForRecheck: [String: [(question: BotQuestion, client: GatewayClient)]] = [:]
@@ -615,22 +682,33 @@ final class RosterModel {
     /// A bot's chat has been opened on a connection: questions in it go to that bot's chat,
     /// starting with those it was already waiting on.
     func chatOpened(_ open: LiveChat, of bot: Bot, on client: GatewayClient) {
-        guard client === self.client, let chat = chats[bot.id] else { return }
-        // A bot has one open chat on a connection: one it had before, under another live id,
+        guard let chat = chats[bot.id] else { return }
+        claim(open, for: bot.id, profile: bot.name, in: chat, on: client) { [weak self] in
+            self?.bots.first(where: { $0.id == bot.id })?.chat ?? bot.chat
+        }
+    }
+
+    /// A chat has been opened on a connection, a bot's or a regular one, known here by `key`:
+    /// questions in it go to that chat, starting with those it was already waiting on.
+    /// `stored` gives the stored chat to look at again, as it is now.
+    func claim(_ open: LiveChat, for key: String, profile: String, in chat: ChatModel, on client: GatewayClient,
+               stored: @escaping @MainActor () -> BotChat?) {
+        guard client === self.client else { return }
+        // One open chat per target on a connection: one it had before, under another live id,
         // has been let go of, and must not keep the look for waiting chats from this one.
-        liveSessions = liveSessions.filter { $0.key == open.sessionID || $0.value.bot != bot.id || $0.value.client !== client }
-        liveSessions[open.sessionID] = (bot.id, client)
-        // What was kept for cards heard in this chat before it was claimed is its bot's now.
+        liveSessions = liveSessions.filter { $0.key == open.sessionID || $0.value.bot != key || $0.value.client !== client }
+        liveSessions[open.sessionID] = (key, client)
+        // What was kept for cards heard in this chat before it was claimed is its owner's now.
         connectionMemory.adopt(session: open.sessionID,
-                               ops: Set(open.waiting.map(\.id) + (unclaimed[open.sessionID] ?? []).map(\.question.id)), bot: bot.name)
+                               ops: Set(open.waiting.map(\.id) + (unclaimed[open.sessionID] ?? []).map(\.question.id)), bot: key)
         // Kept for its 30 s, not used up by the first opening: every opening of this chat
-        // in that time may carry a snapshot from before the end (#46).
+        // in that time may carry a snapshot from before the end.
         let turnEnded = turnsEndedUnclaimed[open.sessionID].map { Date.now.timeIntervalSince($0) < 30 } ?? false
         if !turnEnded { turnsEndedUnclaimed[open.sessionID] = nil }
         // A turn ended while this chat was opening, so the snapshot may be from before it and
         // hold a question another app has since answered. Such questions are put up only if a
-        // fresh look at the chat, taken after that end was heard, still holds them (#46).
-        let recheck = turnEnded ? bots.first(where: { $0.id == bot.id })?.chat ?? bot.chat : nil
+        // fresh look at the chat, taken after that end was heard, still holds them.
+        let recheck = turnEnded ? stored() : nil
         var toRecheck: [BotQuestion] = []
         for question in open.waiting where !endedLately.contains(where: { $0.names(question) }) {
             if recheck != nil, !{ if case .connection = question.kind { true } else { false } }() {
@@ -643,9 +721,9 @@ final class RosterModel {
             if turnEnded, case .connection = question.kind {
                 let opID = question.id
                 Task { [weak self] in
-                    guard let open = try? await client.connectionIsOpen(opID, inSession: question.sessionID, profile: bot.name), !open,
+                    guard let open = try? await client.connectionIsOpen(opID, inSession: question.sessionID, profile: profile), !open,
                           let self, client === self.client else { return }
-                    self.chats[bot.id]?.questions.connectionGone(opID, on: client)
+                    self.chats[key]?.questions.connectionGone(opID, on: client)
                 }
             }
         }
@@ -661,7 +739,9 @@ final class RosterModel {
             heldForRecheck[open.sessionID] = held
             let ids = Set(toRecheck.map(\.id))
             let thisLoad = loadCount
-            Task { [weak self] in await self?.recheck(ids, from: open, chat: recheck, of: bot, on: client, in: thisLoad) }
+            Task { [weak self] in
+                await self?.recheck(ids, from: open, chat: recheck, for: key, profile: profile, on: client, in: thisLoad, stored: stored)
+            }
         }
     }
 
@@ -669,13 +749,13 @@ final class RosterModel {
     /// asked, puts those up, and ends any of the others shown meanwhile by another way. Tried
     /// twice; if the gateway cannot be asked at all they are put up, since a question lost is
     /// worse than one already answered elsewhere (whose answer the gateway drops).
-    private func recheck(_ ids: Set<String>, from open: LiveChat, chat stored: BotChat, of bot: Bot,
-                         on client: GatewayClient, in thisLoad: Int) async {
+    private func recheck(_ ids: Set<String>, from open: LiveChat, chat stored: BotChat, for key: String, profile: String,
+                         on client: GatewayClient, in thisLoad: Int, stored again: @escaping @MainActor () -> BotChat?) async {
         var fresh: LiveChat?
         for attempt in 0..<2 {
             if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
             guard thisLoad == loadCount, client === self.client else { return }
-            if let opened = try? await client.openChat(stored, profile: bot.name) {
+            if let opened = try? await client.openChat(stored, profile: profile) {
                 fresh = opened
                 break
             }
@@ -688,13 +768,15 @@ final class RosterModel {
         let held = left.filter { ids.contains($0.question.id) && $0.client === client }.map(\.question)
         let rest = left.filter { !(ids.contains($0.question.id) && $0.client === client) }
         heldForRecheck[session] = rest.isEmpty ? nil : rest
-        guard let chat = chats[bot.id], liveSessions[session]?.bot == bot.id else { return }
+        guard let chat = chats[key], liveSessions[session]?.bot == key else { return }
         guard let fresh else {
             for question in held where !endedLately.contains(where: { $0.names(question) }) { put(question, in: chat, on: client) }
             return
         }
         // Opened again under another live id: taken up as any opening is.
-        guard fresh.sessionID == open.sessionID else { return chatOpened(fresh, of: bot, on: client) }
+        guard fresh.sessionID == open.sessionID else {
+            return claim(fresh, for: key, profile: profile, in: chat, on: client, stored: again)
+        }
         let still = Set(fresh.waiting.map(\.id))
         for question in fresh.waiting where held.contains(where: { $0.id == question.id }) && !endedLately.contains(where: { $0.names(question) }) {
             put(question, in: chat, on: client)
@@ -724,7 +806,7 @@ final class RosterModel {
         // The cards known for this chat were the ended turn's: over, by their own ids. So are
         // requests heard before the chat was claimed, as `ChatQuestions.turnEnded` takes them
         // for a chat that is shown: the older route drops one another app answered without a
-        // word, so one kept here could come back answered (#46). A session authority's prompt
+        // word, so one kept here could come back answered. A session authority's prompt
         // is settled by its own event and is kept.
         var over = Set(connectionUpdates.filter { $0.value.client === client && $0.value.session == session }.map(\.key))
         if let waiting = unclaimed[session] {
@@ -819,6 +901,8 @@ final class RosterModel {
             Task { [weak self] in await self?.openInBackground(bot, on: client, in: thisLoad) }
             return
         }
+        // Not a bot's chat as far as the roster knows: perhaps a regular chat's.
+        lookForRegularQuestions()
         if bots.contains(where: { $0.chat != nil }) {
             lookForQuestions(of: bots, everyBot: true)
         } else if !bots.isEmpty {
@@ -840,6 +924,10 @@ final class RosterModel {
             }
             if let opening = openingInBackground.values.first(where: { $0.load == thisLoad }) {
                 await opening.task.value
+                continue
+            }
+            if let regularLooking, regularLooking.load == thisLoad {
+                await regularLooking.task.value
                 continue
             }
             break
@@ -1008,16 +1096,76 @@ final class RosterModel {
     /// This gateway answered `session.active_list` as unknown.
     private var cannotListChatsAtWork = false
 
+    /// A look for regular chats that may be waiting on the person, and the load it is for.
+    private var regularLooking: (load: Int, task: Task<Void, Never>)?
+    private var regularLookAgain = false
+
+    /// As `lookForQuestions`, for regular chats: opens on the connection in use those the
+    /// gateway lists as at work (or that a question has come for) and that are not open here,
+    /// so a question asked in one before it was opened in this app is shown, not declined.
+    /// Only chats this app lists are opened, and never an idle one.
+    func lookForRegularQuestions() {
+        guard let client, !cannotListChatsAtWork, !regularState.chats.isEmpty else { return }
+        let thisLoad = loadCount
+        if let regularLooking, regularLooking.load == thisLoad {
+            regularLookAgain = true
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let authority = await client.sessionAuthorityOnceGreeted()
+            let atWork: [ChatAtWork]
+            do {
+                atWork = try await client.chatsAtWork(profile: authority ? "default" : nil)
+            } catch GatewayError.unsupported {
+                if client === self.client { self.cannotListChatsAtWork = true }
+                return
+            } catch {
+                return
+            }
+            for row in atWork where row.mayBeAsking || self.unclaimed[row.id] != nil || self.unclaimed[row.storedID] != nil {
+                guard thisLoad == self.loadCount, client === self.client else { return }
+                guard let chat = self.regularState.chats.first(where: { $0.id == row.storedID || $0.id == row.id }),
+                      !self.regularState.deletingIDs.contains(chat.id) else { continue }
+                let key = ChatTarget.regularKey(chat.id)
+                let attached = self.liveSessions[row.id]?.bot == key && self.liveSessions[row.id]?.client === client
+                let missedWaiting = row.status == "waiting" && !self.isWaiting(for: chat)
+                guard !attached || missedWaiting else { continue }
+                guard let open = try? await client.openChat(chat.chatRef, profile: chat.profile),
+                      thisLoad == self.loadCount, client === self.client, self.isListedRegular(chat.id) else { continue }
+                self.chatOpened(open, of: ChatTarget(chat), on: client)
+            }
+        }
+        regularLooking = (thisLoad, task)
+        Task { [weak self] in
+            await task.value
+            guard let self, self.regularLooking?.task == task else { return }
+            self.regularLooking = nil
+            if self.regularLookAgain {
+                self.regularLookAgain = false
+                self.lookForRegularQuestions()
+            }
+        }
+    }
+
     /// Opens again, on a new connection, the chats whose questions went with the last one.
     private func askAgain(on client: GatewayClient, in thisLoad: Int) {
         let waiting = bots.filter { bot in chats[bot.id]?.questions.lost.isEmpty == false && bot.chat != nil }
-        guard !waiting.isEmpty else { return }
+        let regular = regularState.chats.filter { chats[ChatTarget.regularKey($0.id)]?.questions.lost.isEmpty == false }
+        guard !waiting.isEmpty || !regular.isEmpty else { return }
         Task {
             await client.answerQuestions()
             for bot in waiting {
                 guard thisLoad == loadCount, client === self.client, let chat = bot.chat else { return }
                 if let open = try? await client.openChat(chat, profile: bot.name), thisLoad == loadCount {
                     chatOpened(open, of: bot, on: client)
+                }
+            }
+            for chat in regular {
+                guard thisLoad == loadCount, client === self.client else { return }
+                if let open = try? await client.openChat(chat.chatRef, profile: chat.profile), thisLoad == loadCount,
+                   client === self.client, isListedRegular(chat.id) {
+                    chatOpened(open, of: ChatTarget(chat), on: client)
                 }
             }
         }
@@ -1046,12 +1194,12 @@ final class RosterModel {
     /// Whether a bot's row, tile, rail face or search result carries the blue dot: unread, or
     /// waiting on an answer in a chat not currently in front of the person.
     func showsDot(for bot: Bot) -> Bool {
-        unread.contains(bot.id) || (isWaiting(bot) && !(bot.id == selectedID && isLookedAt))
+        unread.contains(bot.id) || (isWaiting(bot) && !(bot.id == selectedID && botIsLookedAt))
     }
 
     /// Every bot carrying a blue dot, for View Unread to step through.
     var needsAttention: Set<Bot.ID> {
-        unread.union(bots.filter { isWaiting($0) && !($0.id == selectedID && isLookedAt) }.map(\.id))
+        unread.union(bots.filter { isWaiting($0) && !($0.id == selectedID && botIsLookedAt) }.map(\.id))
     }
 
     /// When bots stop to ask leave, as Settings shows it.
@@ -1223,7 +1371,7 @@ final class RosterModel {
     }
 
     /// A bot list heard on a connection: kept for a check about to confirm, and a shown claim
-    /// proved there before it, for other bots, no longer holds (Sol, rounds 4 and 5).
+    /// proved there before it, for other bots, no longer holds.
     private func approvalsHeard(_ number: Int, _ names: Set<String>, on heardOn: GatewayClient) {
         let id = ObjectIdentifier(heardOn)
         approvalsListings.append((id, number, names))
@@ -1585,8 +1733,8 @@ final class RosterModel {
         waitingText(for: bot) ?? previews[bot.id] ?? ""
     }
 
-    /// Keeps outside-the-app cues in step with every bot's open questions.
-    private func waitingChanged() {
+    /// Keeps outside-the-app cues in step with every bot's and regular chat's open questions.
+    func waitingChanged() {
         var openKeys: Set<String> = []
         for bot in bots where !deleting.contains(bot.id) {
             guard let open = chats[bot.id]?.questions.open, !open.isEmpty else { continue }
@@ -1607,6 +1755,29 @@ final class RosterModel {
                 }
             }
         }
+        for chat in regularState.chats where !regularState.deletingIDs.contains(chat.id) {
+            let targetKey = ChatTarget.regularKey(chat.id)
+            guard let open = chats[targetKey]?.questions.open, !open.isEmpty else { continue }
+            for asked in open {
+                let key = "\(targetKey)\n\(asked.question.id)"
+                openKeys.insert(key)
+                if seenQuestionSet.insert(key).inserted {
+                    seenQuestions.append(key)
+                    if seenQuestions.count > 200 {
+                        seenQuestionSet.remove(seenQuestions.removeFirst())
+                    }
+                    if !isLookedAt {
+                        alerts.notify(WaitingAlerts.Notice(
+                            id: key, botID: targetKey, botTitle: chat.displayTitle,
+                            body: Self.waitingText(for: asked.question.kind)
+                        ))
+                    }
+                }
+            }
+        }
+        let fromGroups = groupNotices()
+        openKeys.formUnion(fromGroups.open)
+        for notice in fromGroups.new { alerts.notify(notice) }
         alerts.reconcile(openIDs: openKeys)
     }
 
@@ -1616,7 +1787,7 @@ final class RosterModel {
     /// The connection to the gateway a piece of work began on, or a failure if the app has
     /// moved to another since. What changes a gateway asks for this, so nothing meant for
     /// one gateway is ever sent to the next.
-    private func client(in thisLoad: Int) async throws -> GatewayClient {
+    func client(in thisLoad: Int) async throws -> GatewayClient {
         guard thisLoad == loadCount else { throw CancellationError() }
         guard client != nil else { throw GatewayError.notConnected }
         let client = try await connectedClient(for: thisLoad)
@@ -1781,21 +1952,30 @@ final class RosterModel {
     /// The names what is kept goes by, for each bot, so that one bot's can be let go.
     private var keptFiles: [String: Set<String>] = [:]
 
+    /// Drops kept files cached under an owner key.
+    func answered(forKey keyOwner: String) {
+        for key in keptFiles[keyOwner] ?? [] { files.removeObject(forKey: key as NSString) }
+        keptFiles[keyOwner] = nil
+    }
+
     /// A bot has answered. It may have written again to a file it handed over before, so
     /// what was kept of its files is let go: the next look at one fetches it afresh.
     func answered(_ bot: Bot) {
-        for key in keptFiles[bot.name] ?? [] { files.removeObject(forKey: key as NSString) }
-        keptFiles[bot.name] = nil
+        answered(forKey: bot.name)
     }
 
     /// Lets go of what was kept of these files of a bot's, so the next look at one fetches it afresh.
     func forget(_ paths: Set<String>, of bot: Bot) {
-        for path in paths { letGo("\(bot.name)\n\(path)", of: bot) }
+        forget(paths, of: ChatTarget(bot))
     }
 
-    private func letGo(_ key: String, of bot: Bot) {
+    func forget(_ paths: Set<String>, of target: ChatTarget) {
+        for path in paths { letGo("\(target.key)\n\(path)", of: target) }
+    }
+
+    private func letGo(_ key: String, of target: ChatTarget) {
         files.removeObject(forKey: key as NSString)
-        keptFiles[bot.name]?.remove(key)
+        keptFiles[target.key]?.remove(key)
         keptSince[key, default: 0] += 1
     }
 
@@ -1817,9 +1997,13 @@ final class RosterModel {
     /// for a file the bot may have written again): what was kept from an earlier one is let
     /// go and the file fetched afresh, once, for every asker of that reading.
     func file(at path: String, from bot: Bot, limit: Int = 30_000_000, within scope: Int? = nil, reading: Int = 0) async throws -> GatewayClient.File {
+        try await file(at: path, from: ChatTarget(bot), limit: limit, within: scope, reading: reading)
+    }
+
+    func file(at path: String, from target: ChatTarget, limit: Int = 30_000_000, within scope: Int? = nil, reading: Int = 0) async throws -> GatewayClient.File {
         guard scope == nil || scope == filesEpoch else { throw GatewayError.notConnected }
-        let key = "\(bot.name)\n\(path)" as NSString
-        if let kept = files.object(forKey: key), kept.reading < reading { letGo(key as String, of: bot) }
+        let key = "\(target.key)\n\(path)" as NSString
+        if let kept = files.object(forKey: key), kept.reading < reading { letGo(key as String, of: target) }
         if let kept = files.object(forKey: key) {
             guard kept.file.data.count <= limit else { throw GatewayError.rejected(code: 413, message: "This file is too large to show here.") }
             return kept.file
@@ -1834,14 +2018,14 @@ final class RosterModel {
         guard self.client === client, epoch == filesEpoch else { throw GatewayError.notConnected }
         // Fetched meanwhile by another asker, for this reading or a later one.
         if let kept = files.object(forKey: key), kept.reading >= reading, kept.file.data.count <= limit { return kept.file }
-        let file = try await client.file(at: path, forBot: bot.name, inChat: bot.chat?.id, limit: limit)
-        // Still the same gateway and the same bot: what one gave is neither kept nor
+        let file = try await client.file(at: path, forBot: target.profile, inChat: target.storedChat?.id, limit: limit)
+        // Still the same gateway and the same target: what one gave is neither kept nor
         // handed on for another.
         guard self.client === client, epoch == filesEpoch else { throw GatewayError.notConnected }
         // Kept only if nothing let go of the file since this fetch began: it may be the old one.
         if keptSince[key as String] ?? 0 == since {
             files.setObject(KeptFile(file, reading: reading), forKey: key, cost: file.data.count)
-            keptFiles[bot.name, default: []].insert(key as String)
+            keptFiles[target.key, default: []].insert(key as String)
         }
         return file
     }
@@ -1905,7 +2089,9 @@ final class RosterModel {
             let bots = try await client.listBots()
             guard thisLoad == loadCount else { return }
             take(bots)
+            groupState.keepsShowing = true
             if selected == nil { selectedID = bots.first?.id }
+            groupState.keepsShowing = false
             phase = .loaded
             watchWait = 3
             // The gateway took the token this time, whatever it said to a try before.
@@ -1913,6 +2099,7 @@ final class RosterModel {
             // Watched for this load, also when the connection was already there: the watch
             // of the load before it has stood down.
             watch(client, in: thisLoad)
+            await onGatewayConnected(client: client, load: thisLoad)
         } catch is CancellationError {
             // The window went away mid-load. Nothing is wrong with the gateway.
         } catch is GatewayProblem.NotSetUp {
@@ -2039,7 +2226,9 @@ final class RosterModel {
         task = Task {
             repeat {
                 if refreshWantedIn == thisLoad { refreshWantedIn = nil }
-                await refreshBots()
+                async let botsDone: Bool = refreshBots()
+                async let chatsDone: Bool = refreshRegularChats()
+                _ = await (botsDone, chatsDone)
             } while refreshWantedIn == thisLoad && loadCount == thisLoad
             if let task, refreshing?.task == task { refreshing = nil }
         }
@@ -2083,11 +2272,26 @@ final class RosterModel {
             await client.answerQuestions()
             self?.askAgain(on: client, in: thisLoad)
             // And any bot already waiting on the person, as when the app has just started.
-            if let self { self.lookForQuestions(of: self.bots) }
+            if let self {
+                self.lookForQuestions(of: self.bots)
+                // And the regular chats, once listed for this load: one asked in while the
+                // connection was away sent its question to nobody, and a chat that waits says
+                // nothing more, so no later change would bring the list to be read again.
+                if self.regularState.activeLoadCount == thisLoad, self.regularState.phase == .loaded {
+                    Task { _ = await self.refreshRegularChats() }
+                }
+                // And the group chats: what was said while the connection was away.
+                // One whose first asking about groups never settled is asked again.
+                if self.groupState.phase == .unknown { self.loadGroups(on: client) } else { self.refreshGroups(everything: true) }
+            }
             for await event in events {
                 guard let self, !Task.isCancelled, thisLoad == self.loadCount else { return }
                 if event.type == "sessions.changed" {
                     self.refreshSoon()
+                } else if event.type == "groups.changed" {
+                    var ids: [String] = []
+                    if case .array(let rooms)? = event.payload["room_ids"] { ids = rooms.compactMap(\.stringValue) }
+                    self.groupsChanged(ids)
                 } else if let question = BotQuestion(event) {
                     self.asked(question, on: client)
                 } else if event.type == "connection.update", let update = ConnectionRequest(payload: event.payload) {
@@ -2223,6 +2427,7 @@ final class RosterModel {
         setupNotice = nil
         phase = .loaded
         watch(trial, in: loadCount)
+        await onGatewayConnected(client: trial, load: loadCount)
         await old?.disconnect()
         return nil
     }
@@ -2267,6 +2472,7 @@ final class RosterModel {
         setupNotice = nil
         phase = .loaded
         watch(trial, in: loadCount)
+        await onGatewayConnected(client: trial, load: loadCount)
         await old?.disconnect()
         return nil
     }
@@ -2478,7 +2684,7 @@ final class RosterModel {
             // The chat on screen in front of the person carries no dot, even for the moment
             // it takes to read in what was just said there. (How far it is read is still
             // only noted once that is on screen; see `readSelected`.)
-            if bot.id == selectedID, isLookedAt, shownThrough[bot.id] != nil { continue }
+            if bot.id == selectedID, botIsLookedAt, shownThrough[bot.id] != nil { continue }
             // Both are the gateway's own times for the chat, so later is later. Read as far
             // as Mark as Read went, while the gateway is being told.
             let shown = max(known, readAsked[bot.id]?.value ?? known)
@@ -2504,7 +2710,7 @@ final class RosterModel {
     /// The chat showing has been looked at, if the window is in front: it is read as far as
     /// it goes, here at once and on the gateway shortly, so another device knows too.
     private func readSelected() {
-        guard isLookedAt, let bot = selected, let latest = bot.chat?.lastActive, !deleting.contains(bot.id) else { return }
+        guard botIsLookedAt, let bot = selected, let latest = bot.chat?.lastActive, !deleting.contains(bot.id) else { return }
         // Only as far as is on screen: a turn of ours in progress is, as it happens; anything
         // else once its history has been read in.
         let onScreen = chats[bot.id]?.isWorking == true ? latest : shownThrough[bot.id]
@@ -2551,8 +2757,24 @@ final class RosterModel {
     /// roster, so a bot marked while it is showing keeps its dot until it is looked at again;
     /// and a mark made on another device and heard of later is taken off if this one has
     /// looked since.
+    func lookedAgainFromModeSwitch() {
+        // The bot's chat comes into sight, or goes out of it: its dot follows, and what was
+        // said in it meanwhile is read in.
+        refreshUnread()
+        regularState.keptUnread = []
+        if isLookedAt { catchUpShowing() }
+        lookedAgain()
+    }
+
     private func lookedAgain() {
-        guard isLookedAt, let bot = selected else { return }
+        guard isLookedAt else { return }
+        if appMode == .chats {
+            // What was said in the chat showing while the app was behind is read in first.
+            catchUpRegularShowing()
+            return
+        }
+        // A group chat showing in its place, the bot's chat has not been turned to.
+        guard let bot = selected, botIsLookedAt else { return }
         turnedTo[bot.id] = .now
         refreshUnread()
     }
@@ -3165,7 +3387,9 @@ final class RosterModel {
         forget(bot)
         await refreshBots()
         guard thisLoad == loadCount else { return nil }
+        groupState.keepsShowing = true
         if selected == nil { selectedID = mainBot?.id ?? bots.first?.id }
+        groupState.keepsShowing = false
         return nil
     }
 
@@ -3212,13 +3436,16 @@ final class RosterModel {
         approvalsStateChanged(because: "The bots on the gateway changed since this was read.")
         looks[bot.id] = nil
         waitingChanged()
+        groupState.keepsShowing = true
         if selectedID == bot.id || selected == nil { selectedID = mainBot?.id ?? bots.first?.id }
+        groupState.keepsShowing = false
     }
 
     /// Forgets the saved gateway and goes back to setting one up. The app stops using the
     /// gateway even if the Keychain will not give the token up, and then says so.
     func signOut() async {
         let old = forgetConnection()
+        resetRegularChatsForSignOut()
         phase = .needsSetup
         findSavedConnections()
         let clearing = Task { () -> Bool in
@@ -3260,6 +3487,8 @@ final class RosterModel {
             chat.questions.forget()
         }
         chats = [:]
+        regularState.reset()
+        groupState.reset()
         liveSessions = [:]
         unclaimed = [:]
         openingInBackground = [:]

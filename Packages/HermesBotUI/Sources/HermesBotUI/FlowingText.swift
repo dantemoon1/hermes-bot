@@ -9,6 +9,10 @@ public struct FlowingText: NSViewRepresentable {
     private let text: NSAttributedString
     private let grey: NSRange?
 
+    /// What a click on a link of the app's own does (one that leads within the app, such as
+    /// to a bot named in the text): true when it was taken. Any other link opens as usual.
+    @MainActor public static var opens: ((URL) -> Bool)?
+
     /// `grey` is drawn in grey for a moment: the words that have only just arrived. It is
     /// drawn over the text as it stands, so turning it to full colour lays nothing out again.
     public init(_ text: NSAttributedString, grey: NSRange? = nil) {
@@ -187,6 +191,11 @@ public struct FlowingText: NSViewRepresentable {
     private final class Unscrolled: NSTextView {
         override func scrollWheel(with event: NSEvent) {
             nextResponder?.scrollWheel(with: event)
+        }
+
+        override func clicked(onLink link: Any, at charIndex: Int) {
+            if let url = link as? URL, FlowingText.opens?(url) == true { return }
+            super.clicked(onLink: link, at: charIndex)
         }
     }
 }

@@ -240,6 +240,9 @@ public actor GatewayClient {
         let code: Int
         let reason: String?
         let message: String
+        /// `error.data.admitted` where the gateway gave it: false says nothing of the
+        /// request was taken in.
+        var admitted: Bool? = nil
     }
 
     /// Calls a gateway method and returns its result. Cancelling the calling task abandons the
@@ -381,7 +384,8 @@ public actor GatewayClient {
                 continuation.resume(throwing: code == -32601 ? GatewayError.unsupported(method: method) : Rejection(
                     code: code,
                     reason: reason,
-                    message: message
+                    message: message,
+                    admitted: error["data"]?["admitted"].flatMap { if case .bool(let value) = $0 { value } else { nil } }
                 ))
             } else {
                 continuation.resume(returning: frame["result"] ?? .null)
@@ -710,18 +714,34 @@ public actor GatewayClient {
     /// Reads from the gateway's HTTP API with the token. Returns nil when the gateway has
     /// nothing at that address. `method` names the read in errors.
     func get(_ path: String, query: [String: String], as method: String) async throws -> JSONValue? {
-        try await get(path, query: query, as: method, afterRenewing: false)
+        try await sendHTTP("GET", path, query: query, as: method)
     }
 
-    private func get(_ path: String, query: [String: String], as method: String, afterRenewing: Bool) async throws -> JSONValue? {
-        /// The access token this request was sent with, when signed in.
+    /// Sends an HTTP request to the gateway's REST API, signing it with the configured
+    /// credential and renewing signed-in access tokens once on refusal.
+    func sendHTTP(
+        _ httpMethod: String,
+        _ path: String,
+        query: [String: String] = [:],
+        body: JSONValue? = nil,
+        profile: String? = nil,
+        as method: String,
+        afterRenewing: Bool = false
+    ) async throws -> JSONValue? {
         let sentWith: String?
         var components = URLComponents(url: endpoint.url(path: path), resolvingAgainstBaseURL: false)!
-        components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
-        // URLComponents leaves "+" unescaped, which a server reads as a space.
-        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        if !query.isEmpty {
+            components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+            // URLComponents leaves "+" unescaped, which a server reads as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         var request = URLRequest(url: components.url!)
-        sentWith = try await sign(&request, forBot: query["profile"])
+        request.httpMethod = httpMethod
+        if let body {
+            request.httpBody = try JSONEncoder().encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        sentWith = try await sign(&request, forBot: profile ?? query["profile"])
         request.timeoutInterval = 30
         // Never answered from a cache, even if the caller passed a session that has one.
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -739,8 +759,19 @@ public actor GatewayClient {
             let error = error as NSError
             throw GatewayError.connectionLost("\(error.domain) \(error.code)")
         }
-        switch (response as? HTTPURLResponse)?.statusCode {
-        case 200:
+
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        func errorDetail() -> String? {
+            guard !data.isEmpty, let decoded = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
+            if let message = decoded["detail"]?.stringValue, !message.isEmpty { return message }
+            if let message = decoded["detail"]?["message"]?.stringValue, !message.isEmpty { return message }
+            if let message = decoded["error"]?.stringValue, !message.isEmpty { return message }
+            return nil
+        }
+
+        switch statusCode {
+        case 200, 201, 204:
+            if statusCode == 204 || data.isEmpty { return .object([:]) }
             guard let value = try? JSONDecoder().decode(JSONValue.self, from: data) else {
                 throw GatewayError.unexpectedReply(method: method)
             }
@@ -748,9 +779,9 @@ public actor GatewayClient {
         case 404:
             return nil
         case 401, 403:
-            // Signed in, and the token was not taken: this Mac's clock may be behind the
-            // gateway's, or the token ran out on the way. It is renewed once and the read
-            // made again; only a renewal that is refused means the sign-in has ended.
+            if statusCode == 403 && httpMethod != "GET" {
+                throw GatewayError.rejected(code: 403, message: errorDetail() ?? "The gateway turned the request away.")
+            }
             if case .signedIn(let signedIn) = credential, let sentWith, !afterRenewing {
                 do {
                     try await signedIn.renew(replacing: sentWith)
@@ -763,16 +794,18 @@ public actor GatewayClient {
                 } catch {
                     throw GatewayError.connectionLost("No session")
                 }
-                return try await get(path, query: query, as: method, afterRenewing: true)
+                return try await sendHTTP(httpMethod, path, query: query, body: body, profile: profile, as: method, afterRenewing: true)
             }
-            // Renewed, and turned away again: the sign-in is good, and it is this request
-            // the gateway will not have. Not said to be the end of the sign-in.
-            if case .signedIn = credential { throw GatewayError.rejected(code: 403, message: "The gateway turned the request away.") }
+            if case .signedIn = credential {
+                throw GatewayError.rejected(code: 403, message: errorDetail() ?? "The gateway turned the request away.")
+            }
             let usesSignIn = await gatewayUsesSignIn()
             try Task.checkCancellation()
             throw GatewayError.unauthorized(gatewayUsesSignIn: usesSignIn)
-        case let status:
-            throw GatewayError.connectionLost("HTTP \(status ?? 0)")
+        case 400, 409, 422, 503:
+            throw GatewayError.rejected(code: statusCode, message: errorDetail() ?? "HTTP \(statusCode)")
+        default:
+            throw GatewayError.connectionLost("HTTP \(statusCode)")
         }
     }
 

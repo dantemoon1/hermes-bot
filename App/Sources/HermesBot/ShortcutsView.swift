@@ -25,10 +25,11 @@ enum ShortcutList {
     static let left = [
         Group(title: "Essentials", shortcuts: [
             Shortcut(title: "Search", keys: [["⌘", "K"], ["⇧", "⌘", "F"]], joiner: "or"),
-            Shortcut(title: "New Bot", keys: [["⌘", "N"]]),
+            Shortcut(title: "Switch Bots / Chats", keys: [["⌃", "⇥"]]),
+            Shortcut(title: "New Bot / Chat", hint: "⇧⌘N for the other", keys: [["⌘", "N"]]),
             Shortcut(title: "Send", hint: "⇧↵ for new line", keys: [["↵"]]),
-            Shortcut(title: "Go to Bot", keys: [["⌘", "1–9"]]),
-            Shortcut(title: "Compact sidebar", keys: [["⌘", "B"]]),
+            Shortcut(title: "Go to Bot / Chat", keys: [["⌘", "1–9"]]),
+            Shortcut(title: "Compact / hide sidebar", keys: [["⌘", "B"]]),
             Shortcut(title: "Settings", keys: [["⌘", ","]]),
             Shortcut(title: "Keyboard shortcuts", keys: [["⌘", "/"]]),
         ]),
@@ -42,7 +43,7 @@ enum ShortcutList {
 
     static let right = [
         Group(title: "Navigation", shortcuts: [
-            Shortcut(title: "Previous / next Bot", keys: [["⌥", "↑"], ["⌥", "↓"]]),
+            Shortcut(title: "Previous / next Bot / Chat", keys: [["⌥", "↑"], ["⌥", "↓"]]),
             Shortcut(title: "Back / forward", keys: [["⌘", "["], ["⌘", "]"]]),
         ]),
         Group(title: "Panels", shortcuts: [

@@ -11,7 +11,7 @@ import SwiftUI
 /// having come from elsewhere so that macOS asks before it is first opened.
 struct HandedFile: View {
     let path: String
-    let bot: Bot
+    let target: ChatTarget
     let roster: RosterModel
     /// The reply it stands in is finished. Until then the name may be only partly
     /// arrived, and nothing is fetched or saved by it.
@@ -23,6 +23,20 @@ struct HandedFile: View {
     /// The gateway said the file is not there (deleted since, as Hermes does to its scratch
     /// folder): there is nothing to save, so no Save is offered.
     var isGone = false
+
+    init(path: String, target: ChatTarget, roster: RosterModel, isSettled: Bool = true, isOwn: Bool = false, why: String? = nil, isGone: Bool = false) {
+        self.path = path
+        self.target = target
+        self.roster = roster
+        self.isSettled = isSettled
+        self.isOwn = isOwn
+        self.why = why
+        self.isGone = isGone
+    }
+
+    init(path: String, bot: Bot, roster: RosterModel, isSettled: Bool = true, isOwn: Bool = false, why: String? = nil, isGone: Bool = false) {
+        self.init(path: path, target: ChatTarget(bot), roster: roster, isSettled: isSettled, isOwn: isOwn, why: why, isGone: isGone)
+    }
     /// On screen, or near it. A picture far up a long chat is not fetched until it is.
     @State private var isInSight = false
     @State private var picture: NSImage?
@@ -75,7 +89,7 @@ struct HandedFile: View {
         .task(id: isSettled && isInSight) {
             guard isSettled, isInSight, Self.isPicture(path), picture == nil, !showsCard else { return }
             do {
-                let file = try await roster.file(at: path, from: bot, limit: Self.pictureLimit)
+                let file = try await roster.file(at: path, from: target, limit: Self.pictureLimit)
                 guard !Task.isCancelled else { return }
                 // Read off the main thread: decoding is the costly part.
                 let image = await PictureMaker.shared.picture(from: file.data)
@@ -96,7 +110,7 @@ struct HandedFile: View {
     }
 
     /// The most a picture may weigh to be fetched for showing. Anything larger is a file.
-    static let pictureLimit = 15_000_000
+    nonisolated static let pictureLimit = 15_000_000
 
     /// A picture made from what the gateway sent, drawn no larger than a chat needs.
     /// What it is is read from the bytes, not the name, and it is turned away before any
@@ -133,7 +147,7 @@ struct HandedFile: View {
                     .foregroundStyle(theme.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(problem ?? (saved ? "Saved to Downloads" : why ?? (isOwn ? "You sent this" : "File from \(bot.title)")))
+                Text(problem ?? (saved ? "Saved to Downloads" : why ?? (isOwn ? "You sent this" : "File from \(target.speakerTitle)")))
                     .font(.system(size: 11.5))
                     .foregroundStyle(theme.secondaryText)
                     .lineLimit(2)
@@ -177,7 +191,7 @@ struct HandedFile: View {
         Task {
             defer { isSaving = false }
             do {
-                let file = try await roster.file(at: path, from: bot)
+                let file = try await roster.file(at: path, from: target)
                 let name = name
                 // Written off the main thread: it may be tens of megabytes.
                 let place = try await Task.detached { try Self.write(file.data, named: name) }.value

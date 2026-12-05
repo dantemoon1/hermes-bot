@@ -162,9 +162,21 @@ struct SentAttachments: View {
     let picked: [PickedFile]
     let images: [String]
     let files: [String]
-    let bot: Bot
+    let target: ChatTarget
     let roster: RosterModel
     @Environment(\.colorScheme) private var scheme
+
+    init(picked: [PickedFile], images: [String], files: [String], target: ChatTarget, roster: RosterModel) {
+        self.picked = picked
+        self.images = images
+        self.files = files
+        self.target = target
+        self.roster = roster
+    }
+
+    init(picked: [PickedFile], images: [String], files: [String], bot: Bot, roster: RosterModel) {
+        self.init(picked: picked, images: images, files: files, target: ChatTarget(bot), roster: roster)
+    }
 
     var body: some View {
         let theme = Theme(scheme)
@@ -173,7 +185,7 @@ struct SentAttachments: View {
                 PickedPicture(file: file)
             }
             ForEach(images, id: \.self) { path in
-                HandedFile(path: path, bot: bot, roster: roster, isOwn: true)
+                HandedFile(path: path, target: target, roster: roster, isOwn: true)
                     .id(path)
             }
             ForEach(Array((picked.filter { !$0.isPicture }.map(\.name) + files).enumerated()), id: \.offset) { _, name in

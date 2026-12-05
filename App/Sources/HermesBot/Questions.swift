@@ -237,6 +237,11 @@ final class ChatQuestions {
     /// with, or in the moment the panel arrives.
     @discardableResult
     func answerShowing(with words: String, for bot: Bot) -> Bool {
+        answerShowing(with: words, for: ChatTarget(bot))
+    }
+
+    @discardableResult
+    func answerShowing(with words: String, for target: ChatTarget) -> Bool {
         guard let asked = clarifying, asked.state == .open, isSettledIn(asked),
               case .clarify(let clarify) = asked.question.kind else { return false }
         var now = progress(of: asked)
@@ -262,10 +267,10 @@ final class ChatQuestions {
             let client = asked.client, before = locks[asked.instance]
             locks[asked.instance] = Task {
                 await before?.value
-                _ = try? await client.lock(answer, for: question.id, of: asked.question, profile: bot.name)
+                _ = try? await client.lock(answer, for: question.id, of: asked.question, profile: target.profile)
             }
         } else {
-            send(asked.instance, .clarify(now.answers), for: bot)
+            send(asked.instance, .clarify(now.answers), for: target)
         }
         return true
     }
@@ -354,6 +359,11 @@ final class ChatQuestions {
     /// the moves went (not in the moment the card arrived, nor while another is on its way).
     @discardableResult
     func respond(_ instance: UUID, with answer: ConnectionAnswer, for bot: Bot) -> Bool {
+        respond(instance, with: answer, for: ChatTarget(bot))
+    }
+
+    @discardableResult
+    func respond(_ instance: UUID, with answer: ConnectionAnswer, for target: ChatTarget) -> Bool {
         guard let index = all.firstIndex(where: { $0.instance == instance }), all[index].state == .open, !all[index].isMoving,
               isSettledIn(all[index]), case .connection(let connection) = all[index].question.kind else { return false }
         let asked = all[index]
@@ -361,7 +371,7 @@ final class ChatQuestions {
         all[index].problem = nil
         Task {
             do {
-                let settled = try await asked.client.respond(to: connection, inSession: asked.question.sessionID, with: answer, profile: bot.name)
+                let settled = try await asked.client.respond(to: connection, inSession: asked.question.sessionID, with: answer, profile: target.profile)
                 guard let now = all.firstIndex(where: { $0.instance == instance }) else { return }
                 all[now].isMoving = false
                 // Over, and the gateway's own word on how has not come: said from what is
@@ -388,6 +398,11 @@ final class ChatQuestions {
     /// opened only when the person clicks it. Returns whether it went.
     @discardableResult
     func retry(_ instance: UUID, row name: String, for bot: Bot) -> Bool {
+        retry(instance, row: name, for: ChatTarget(bot))
+    }
+
+    @discardableResult
+    func retry(_ instance: UUID, row name: String, for target: ChatTarget) -> Bool {
         guard let index = all.firstIndex(where: { $0.instance == instance }), all[index].state == .open, !all[index].isMoving,
               isSettledIn(all[index]), case .connection(let connection) = all[index].question.kind else { return false }
         let asked = all[index]
@@ -396,7 +411,7 @@ final class ChatQuestions {
         all[index].opened.remove(name)
         Task {
             do {
-                let now = try await asked.client.retry(name, of: connection, inSession: asked.question.sessionID, profile: bot.name)
+                let now = try await asked.client.retry(name, of: connection, inSession: asked.question.sessionID, profile: target.profile)
                 guard let at = all.firstIndex(where: { $0.instance == instance }) else { return }
                 all[at].isMoving = false
                 if let now { connectionChanged(now, inSession: asked.question.sessionID, on: asked.client) }
@@ -525,12 +540,17 @@ final class ChatQuestions {
     /// question is shown as answered once the gateway has it. Returns whether it was taken.
     @discardableResult
     func answer(_ instance: UUID, with answer: QuestionAnswer, for bot: Bot) -> Bool {
+        self.answer(instance, with: answer, for: ChatTarget(bot))
+    }
+
+    @discardableResult
+    func answer(_ instance: UUID, with answer: QuestionAnswer, for target: ChatTarget) -> Bool {
         guard let asked = all.first(where: { $0.instance == instance }), asked.state == .open, isSettledIn(asked) else { return false }
-        send(instance, answer, for: bot)
+        send(instance, answer, for: target)
         return true
     }
 
-    private func send(_ instance: UUID, _ answer: QuestionAnswer, for bot: Bot) {
+    private func send(_ instance: UUID, _ answer: QuestionAnswer, for target: ChatTarget) {
         guard let index = all.firstIndex(where: { $0.instance == instance }) else { return }
         let asked = all[index]
         all[index].state = .answering
@@ -549,7 +569,7 @@ final class ChatQuestions {
                 return
             }
             do {
-                let counted = try await asked.client.answer(asked.question, with: answer, profile: bot.name)
+                let counted = try await asked.client.answer(asked.question, with: answer, profile: target.profile)
                 guard let now = all.firstIndex(where: { $0.instance == instance }), all[now].state == .answering else { return }
                 all[now].answeredAt = .now
                 if case .some(let reason)? = all[now].endedMeanwhile, reason != "resolved" {

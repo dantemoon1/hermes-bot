@@ -108,6 +108,11 @@ struct PageFiles: Equatable, Sendable {
     /// `reading` asks for each as it was at that reading or later (`RosterModel.file`).
     static func fetch(for source: String, at path: String, from bot: Bot, roster: RosterModel, within scope: Int, reading: Int = 0,
                       limit: Int = limit, patience: Duration = patience) async throws -> PageFiles {
+        try await fetch(for: source, at: path, from: ChatTarget(bot), roster: roster, within: scope, reading: reading, limit: limit, patience: patience)
+    }
+
+    static func fetch(for source: String, at path: String, from target: ChatTarget, roster: RosterModel, within scope: Int, reading: Int = 0,
+                      limit: Int = limit, patience: Duration = patience) async throws -> PageFiles {
         var files = PageFiles()
         var left = limit
         let deadline = ContinuousClock.now + patience
@@ -118,7 +123,7 @@ struct PageFiles: Equatable, Sendable {
             let file: GatewayClient.File
             let room = left
             do {
-                guard let got = try await by(deadline, { try await roster.file(at: place, from: bot, limit: room, within: scope, reading: reading) }) else { break }
+                guard let got = try await by(deadline, { try await roster.file(at: place, from: target, limit: room, within: scope, reading: reading) }) else { break }
                 file = got
             } catch is CancellationError {
                 throw CancellationError()

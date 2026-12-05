@@ -321,6 +321,43 @@ struct MessageActionTests {
         #expect(ChatModel.latestTurn(in: marked, shown: Transcript.items(from: marked))?.asked == 1)
     }
 
+    /// What another bot said is stored as the person's turn, so the gateway's undo would take
+    /// it: neither Undo nor Retry is offered past one, until the person speaks again.
+    @Test func noUndoOrRetryPastAnotherBotsMessage() {
+        let messages = [
+            ChatMessage(id: 1, role: "user", text: "how are the beds?"),
+            ChatMessage(id: 2, role: "assistant", text: "Dry."),
+            ChatMessage(id: 3, role: "user", text: "Message from 🤖 Trips (@trips): can they go a week?"),
+            ChatMessage(id: 4, role: "assistant", text: "No."),
+        ]
+        #expect(ChatModel.latestTurn(in: messages, shown: Transcript.items(from: messages)) == nil)
+        let after = messages + [ChatMessage(id: 5, role: "user", text: "thanks"), ChatMessage(id: 6, role: "assistant", text: "Anytime.")]
+        #expect(ChatModel.latestTurn(in: after, shown: Transcript.items(from: after))?.asked == 5)
+    }
+
+    /// The slash commands go by the same count as the gateway: `/undo` and `/retry` are held
+    /// back where they would take a turn that is another bot's.
+    @Test func slashUndoLooksForAnotherBotsMessageAmongTheTurnsItWouldTake() async throws {
+        let pretend = try await SendingTests.Pretend(whenBusy: "botmessage")
+        let (_, _, chat) = try await open(pretend)
+        // The chat ends with the person's own turn; the one before it is Garden's.
+        #expect(!chat.undoWouldTakeAnothers())
+        #expect(chat.undoWouldTakeAnothers(2))
+        #expect(chat.turnsNotThePersons.suffix(3) == [true, true, false])
+        // The whole of this short chat was read, so a count past its turns takes only those.
+        #expect(chat.turnsAreAll)
+    }
+
+    /// A long chat is read only as far back as its window: a count reaching past that could
+    /// take a turn never looked at, so it is held back.
+    @Test func slashUndoIsHeldBackWhereItsCountReachesPastWhatWasRead() async throws {
+        let pretend = try await SendingTests.Pretend(whenBusy: "long")
+        let (_, _, chat) = try await open(pretend)
+        #expect(!chat.turnsAreAll)
+        #expect(!chat.undoWouldTakeAnothers())
+        #expect(chat.undoWouldTakeAnothers(chat.turnsNotThePersons.count + 1))
+    }
+
     /// Reactions that do not go leave the row as the gateway last said it was, not as an
     /// earlier pick that never went either.
     @Test func failedReactionsFallBackToWhatTheGatewayHas() async throws {

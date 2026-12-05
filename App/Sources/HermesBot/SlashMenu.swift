@@ -9,6 +9,7 @@ struct SlashMenu: View {
     /// Counts asks to bring the lit row into sight: from the keys, not the pointer, under
     /// which a row half in sight would jump.
     let scrollAsks: Int
+    var isRegular = false
     let choose: (SlashCommand) -> Void
     let light: (SlashCommand) -> Void
     @Environment(\.colorScheme) private var scheme
@@ -58,7 +59,8 @@ struct SlashMenu: View {
     }
 
     private func row(_ command: SlashCommand, isLit: Bool, _ theme: Theme) -> some View {
-        Button { choose(command) } label: {
+        let summary = command.about(isRegular: isRegular)
+        return Button { choose(command) } label: {
             HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -73,7 +75,7 @@ struct SlashMenu: View {
                             .truncationMode(.tail)
                     }
                 }
-                Text(command.about)
+                Text(summary)
                     .font(.system(size: 12))
                     .foregroundStyle(theme.secondaryText)
                     .lineLimit(1)
@@ -97,7 +99,7 @@ struct SlashMenu: View {
         // The pointer lights a row as the arrow keys do, so only one is ever lit.
         .onHover { if $0 { light(command) } }
         .id(command.id)
-        .accessibilityLabel("/\(command.name), \(command.about)")
+        .accessibilityLabel("/\(command.name), \(summary)")
         .accessibilityAddTraits(isLit ? .isSelected : [])
     }
 }

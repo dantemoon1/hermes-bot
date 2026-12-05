@@ -83,6 +83,14 @@ public struct BotChat: Sendable, Equatable, Decodable {
     /// The id to open the chat with, to carry it on.
     public var liveID: String { resolvedID ?? id }
 
+    public init(id: String, preview: String = "", lastActive: Date? = nil, messageCount: Int = 0, resolvedID: String? = nil) {
+        self.id = id
+        self.preview = preview
+        self.lastActive = lastActive
+        self.messageCount = messageCount
+        self.resolvedID = resolvedID
+    }
+
     enum CodingKeys: String, CodingKey {
         case id, preview
         case resolvedID = "resolved_id"
