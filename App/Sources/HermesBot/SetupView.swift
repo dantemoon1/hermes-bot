@@ -36,6 +36,8 @@ struct SetupView: View {
         /// Servers found on this Mac, to pick from.
         case saved
         case address
+        /// Hermes can be put on this Mac.
+        case install
         /// The server was found and takes a username and password.
         case password(GatewayProbe.Found)
         /// The server was found and takes a token.
@@ -75,7 +77,7 @@ struct SetupView: View {
     var body: some View {
         let theme = Theme(scheme)
         VStack(spacing: 0) {
-            BotAvatar(.main, size: 64, isWorking: isBusy)
+            BotAvatar(.main, size: 64, isWorking: isBusy || isInstalling)
                 .avatarsFollowPointer()
             Text(title)
                 .font(.system(size: 20, weight: .semibold))
@@ -88,12 +90,19 @@ struct SetupView: View {
                 .padding(.top, 6)
 
             Group {
-                switch step {
-                case .saved: savedList(theme)
-                case .address: addressCard(theme)
-                case .password: passwordCard(theme)
-                case .token(let found): tokenCard(found, theme)
-                case .unsupported(let found): unsupportedCard(found, theme)
+                if case .running(let stage, let index, let count, let detail) = roster.installState {
+                    installingCard(stage, index: index, count: count, detail: detail, theme)
+                } else if case .failed(let stage, _, _) = roster.installState {
+                    installFailedCard(stage, theme)
+                } else {
+                    switch step {
+                    case .saved: savedList(theme)
+                    case .address: addressCard(theme)
+                    case .install: installCard(theme)
+                    case .password: passwordCard(theme)
+                    case .token(let found): tokenCard(found, theme)
+                    case .unsupported(let found): unsupportedCard(found, theme)
+                    }
                 }
             }
             .padding(.top, 24)
@@ -116,7 +125,24 @@ struct SetupView: View {
             // Always there, so nothing jumps when something goes wrong. Grey like the rest:
             // colour is the bots' alone.
             VStack(alignment: .leading, spacing: 4) {
-                if let notice {
+                if case .failed(_, let reason, let lastLine) = roster.installState {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.circle")
+                            .foregroundStyle(.red)
+                        Text(reason)
+                    }
+                    if !lastLine.isEmpty, lastLine != reason {
+                        Text(lastLine)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(theme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .background(theme.codeBlock, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.bubbleEdge))
+                            .padding(.top, 4)
+                    }
+                } else if let notice {
                     Label(notice.text, systemImage: "exclamationmark.circle")
                         .labelStyle(.titleAndIcon)
                     ForEach(notice.checks, id: \.self) { check in
@@ -157,8 +183,15 @@ struct SetupView: View {
         // Escape goes back a step.
         .onExitCommand {
             guard !isBusy else { return }
+            if case .running = roster.installState { return }
+            if case .failed = roster.installState {
+                roster.leaveInstall()
+                leave(to: .address)
+                return
+            }
             switch step {
             case .password, .token, .unsupported: go(to: .address)
+            case .install: leave(to: .address)
             case .address: if !roster.setupOffers.isEmpty { leave(to: .saved) }
             case .saved: break
             }
@@ -174,44 +207,73 @@ struct SetupView: View {
     // MARK: What each step says
 
     private var title: String {
+        if case .running = roster.installState { return "Installing Hermes" }
+        if case .failed = roster.installState { return "Couldn't install Hermes" }
         switch step {
-        case .saved, .address: "Connect to Hermes"
-        case .password, .token, .unsupported: "Sign in to Hermes"
+        case .saved, .address: return "Connect to Hermes"
+        case .install: return "Set up Hermes"
+        case .password, .token, .unsupported: return "Sign in to Hermes"
         }
     }
 
     @ViewBuilder
     private func subtitle(_ theme: Theme) -> some View {
-        switch step {
-        case .saved: Text("Choose a Hermes found on this Mac.")
-        case .address: Text("Enter the address of your Hermes server.")
-        case .password(let found), .token(let found), .unsupported(let found):
-            HStack(spacing: 6) {
-                // In full, with how it is reached and any path: this is where the token goes.
-                Text(found.endpoint.baseURL.absoluteString)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Button("Change") { go(to: .address) }
-                    .buttonStyle(.plain)
-                    .underline()
-                    .disabled(isBusy)
+        if case .running = roster.installState {
+            Text("This takes a few minutes.")
+        } else if case .failed(let stage, _, _) = roster.installState {
+            Text("Stopped at \(stage).")
+        } else {
+            switch step {
+            case .saved: Text("Choose a Hermes found on this Mac.")
+            case .address: Text("Enter the address of your Hermes server.")
+            case .install: Text("No Hermes was found on this Mac.")
+            case .password(let found), .token(let found), .unsupported(let found):
+                HStack(spacing: 6) {
+                    // In full, with how it is reached and any path: this is where the token goes.
+                    Text(found.endpoint.baseURL.absoluteString)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("Change") { go(to: .address) }
+                        .buttonStyle(.plain)
+                        .underline()
+                        .disabled(isBusy)
+                }
             }
         }
     }
 
     private var buttonTitle: String {
+        if case .running = roster.installState { return "Installing…" }
+        if case .failed = roster.installState { return "Try Again" }
         switch step {
-        case .saved, .token: isBusy ? "Connecting…" : "Connect"
-        case .password: isBusy ? "Signing In…" : "Sign In"
-        case .address: isBusy ? "Checking…" : "Continue"
-        case .unsupported: "Use Another Address"
+        case .saved:
+            if isBusy, chosenIsStoppedThisMac { return "Starting…" }
+            return isBusy ? "Connecting…" : "Connect"
+        case .token: return isBusy ? "Connecting…" : "Connect"
+        case .password: return isBusy ? "Signing In…" : "Sign In"
+        case .address: return isBusy ? "Checking…" : "Continue"
+        case .install: return "Install Hermes"
+        case .unsupported: return "Use Another Address"
         }
     }
 
+    private var chosenIsStoppedThisMac: Bool {
+        guard let offer = roster.setupOffers.first(where: { $0.id == chosen }), case .thisMac = offer.kind else { return false }
+        return !roster.thisMacIsRunning
+    }
+
+    private var isInstalling: Bool {
+        if case .running = roster.installState { return true }
+        return false
+    }
+
     private var canAct: Bool {
+        if case .running = roster.installState { return false }
+        if case .failed = roster.installState { return true }
         guard !isBusy else { return false }
         switch step {
         case .saved: return roster.setupOffers.contains { $0.id == chosen }
+        case .install: return roster.canInstallHermes
         case .address: return !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .token: return !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .password: return !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
@@ -221,13 +283,29 @@ struct SetupView: View {
 
     /// The quiet way to the other step: typing an address when servers were found, and back.
     private var otherWay: (title: String, go: () -> Void)? {
+        if case .running = roster.installState {
+            return ("Cancel", {
+                roster.cancelInstall()
+                go(to: .install)
+            })
+        }
+        if case .failed = roster.installState {
+            return ("Connect to a server instead", {
+                roster.leaveInstall()
+                leave(to: .address)
+            })
+        }
         switch step {
-        case .saved: ("Connect to another server…", { leave(to: .address) })
-        case .address: roster.setupOffers.isEmpty ? nil : ("Back to the list", { leave(to: .saved) })
+        case .saved: return ("Connect to another server…", { leave(to: .address) })
+        case .install: return ("Connect to a server instead", { leave(to: .address) })
+        case .address:
+            if !roster.setupOffers.isEmpty { return ("Back to the list", { leave(to: .saved) }) }
+            if roster.canInstallHermes { return ("Install Hermes on this Mac", { leave(to: .install) }) }
+            return nil
         // A server that takes either: the other is one click away.
-        case .password(let found): found.takesToken == true ? ("Use an access token instead", { go(to: .token(found)) }) : nil
-        case .token(let found): found.passwordProvider != nil ? ("Use a username and password instead", { go(to: .password(found)) }) : nil
-        case .unsupported: nil
+        case .password(let found): return found.takesToken == true ? ("Use an access token instead", { go(to: .token(found)) }) : nil
+        case .token(let found): return found.passwordProvider != nil ? ("Use a username and password instead", { go(to: .password(found)) }) : nil
+        case .unsupported: return nil
         }
     }
 
@@ -284,8 +362,8 @@ struct SetupView: View {
 
     private func addressCard(_ theme: Theme) -> some View {
         VStack(spacing: 0) {
-            card(theme) {
-                field("Address", theme) {
+            SetupCard(theme) {
+                SetupField("Address", theme) {
                     TextField("nas.local or 192.168.1.20", text: $address)
                         .focused($focus, equals: .address)
                         .onSubmit(act)
@@ -303,11 +381,83 @@ struct SetupView: View {
         }
     }
 
+    private func installCard(_ theme: Theme) -> some View {
+        SetupCard(theme) {
+            Text("Hermes Agent, by Nous Research, will be downloaded and installed in your home folder. This takes a few minutes.")
+                .font(.system(size: 13))
+                .foregroundStyle(theme.text)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(16)
+        }
+    }
+
+    private func installingCard(_ stage: String, index: Int, count: Int, detail: String?, _ theme: Theme) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                WaitingSpinner()
+                Text(stage)
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.text)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if count > 0 {
+                    Text("\(index) of \(count)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                }
+            }
+            if let detail {
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(detail)
+            }
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(theme.hairline)
+                    Capsule()
+                        .fill(.blue)
+                        .frame(width: geometry.size.width * max(0.04, min(1, count > 0 ? Double(index - 1) / Double(count) : 0)))
+                }
+            }
+            .frame(height: 3)
+        }
+        .padding(14)
+        .background(theme.bubble, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.bubbleEdge))
+    }
+
+    private func installFailedCard(_ stage: String, _ theme: Theme) -> some View {
+        SetupCard(theme) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.red)
+                Text(stage)
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.text)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if FileManager.default.fileExists(atPath: HermesInstaller.log.path) {
+                    SetupPillButton("Show Log", theme) {
+                        NSWorkspace.shared.open(HermesInstaller.log)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 42)
+        }
+    }
+
     private func passwordCard(_ theme: Theme) -> some View {
         VStack(spacing: 10) {
-            card(theme) {
+            SetupCard(theme) {
                 VStack(spacing: 0) {
-                    field("Username", theme) {
+                    SetupField("Username", theme) {
                         TextField("Username", text: $username)
                             .textContentType(.username)
                             .focused($focus, equals: .username)
@@ -315,7 +465,7 @@ struct SetupView: View {
                             .disabled(isBusy)
                     }
                     Rectangle().fill(theme.hairline).frame(height: 1)
-                    field("Password", theme) {
+                    SetupField("Password", theme) {
                         SecureField("Password", text: $password)
                             .textContentType(.password)
                             .focused($focus, equals: .password)
@@ -334,8 +484,8 @@ struct SetupView: View {
 
     private func tokenCard(_ found: GatewayProbe.Found, _ theme: Theme) -> some View {
         VStack(spacing: 10) {
-            card(theme) {
-                field("Token", theme) {
+            SetupCard(theme) {
+                SetupField("Token", theme) {
                     SecureField("Paste access token", text: $token)
                         .focused($focus, equals: .token)
                         .onSubmit(act)
@@ -367,17 +517,11 @@ struct SetupView: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button(showsCopied ? "Copied" : "Copy") {
+                    SetupPillButton(showsCopied ? "Copied" : "Copy", theme) {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(tokenHelp.command, forType: .string)
                         copied += 1
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(theme.text)
-                    .padding(.horizontal, 8)
-                    .frame(height: 22)
-                    .background(theme.raised, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(theme.hairline))
                 }
                 .padding(9)
                 .background(theme.codeBlock, in: RoundedRectangle(cornerRadius: 8))
@@ -404,26 +548,6 @@ struct SetupView: View {
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.bubbleEdge))
     }
 
-    private func card(_ theme: Theme, @ViewBuilder content: () -> some View) -> some View {
-        content()
-            .background(theme.bubble, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.bubbleEdge))
-    }
-
-    private func field(_ label: String, _ theme: Theme, @ViewBuilder content: () -> some View) -> some View {
-        HStack(spacing: 12) {
-            Text(label)
-                .foregroundStyle(theme.text)
-                .frame(width: 72, alignment: .leading)
-            content()
-                .textFieldStyle(.plain)
-                .foregroundStyle(theme.text)
-        }
-        .font(.system(size: 14))
-        .padding(.horizontal, 14)
-        .frame(height: 42)
-    }
-
     // MARK: What it does
 
     /// Keeps the screen in step with what was found on this Mac: it opens on the saved
@@ -434,8 +558,13 @@ struct SetupView: View {
         let saved = roster.setupOffers
         if !hasChosenRow || !saved.contains(where: { $0.id == chosen }) { chosen = saved.first?.id }
         switch step {
-        case .saved: if saved.isEmpty { go(to: .address) }
-        case .address: if !saved.isEmpty, !hasChosenStep, address.isEmpty { go(to: .saved) } else if focus == nil { focus = .address }
+        case .saved: if saved.isEmpty { go(to: roster.canInstallHermes ? .install : .address) }
+        case .address:
+            if !saved.isEmpty, !hasChosenStep, address.isEmpty { go(to: .saved) }
+            else if saved.isEmpty, roster.canInstallHermes, !hasChosenStep { go(to: .install) }
+            else if focus == nil { focus = .address }
+        case .install:
+            if !roster.canInstallHermes { go(to: saved.isEmpty ? .address : .saved) }
         case .password, .token, .unsupported: break
         }
     }
@@ -457,6 +586,7 @@ struct SetupView: View {
         switch next {
         case .saved: focus = .list
         case .address: focus = .address
+        case .install: focus = nil
         case .token: focus = .token
         case .password: focus = username.isEmpty ? .username : .password
         case .unsupported: focus = nil
@@ -472,7 +602,7 @@ struct SetupView: View {
         func server(_ step: Step) -> GatewayEndpoint? {
             switch step {
             case .password(let found), .token(let found), .unsupported(let found): found.endpoint
-            case .saved, .address: nil
+            case .saved, .address, .install: nil
             }
         }
         return server(one) != nil && server(one) == server(other)
@@ -502,6 +632,16 @@ struct SetupView: View {
 
     private func act() {
         guard canAct else { return }
+        if case .failed = roster.installState {
+            notice = nil
+            Task { await roster.installHermes() }
+            return
+        }
+        if step == .install {
+            notice = nil
+            Task { await roster.installHermes() }
+            return
+        }
         if case .unsupported = step {
             go(to: .address)
             return
@@ -526,6 +666,10 @@ struct SetupView: View {
             switch step {
             case .saved:
                 guard let offer = roster.setupOffers.first(where: { $0.id == chosen }) else { return }
+                if case .install = offer.kind {
+                    go(to: .install)
+                    return
+                }
                 guard case .saved(let saved) = offer.kind else {
                     if let failure = await roster.connectToThisMac() { notice = Notice(text: failure.text) }
                     return
@@ -572,7 +716,7 @@ struct SetupView: View {
                 if let failure = await roster.connect(address: found.endpoint.baseURL.absoluteString, token: token, plainHTTPChosen: found.plainHTTPChosen) {
                     notice = Notice(text: failure.tokenRefused ? "That token wasn't accepted. Check it and try again." : failure.text)
                 }
-            case .unsupported:
+            case .install, .unsupported:
                 break
             }
         }
@@ -617,6 +761,74 @@ struct SetupView: View {
                 go(to: found.takesToken == false ? .unsupported(found) : .token(found))
             }
         }
+    }
+}
+
+/// The card a setup step puts its fields or rows in.
+struct SetupCard<Content: View>: View {
+    let theme: Theme
+    @ViewBuilder let content: Content
+
+    init(_ theme: Theme, @ViewBuilder content: () -> Content) {
+        self.theme = theme
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .background(theme.bubble, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.bubbleEdge))
+    }
+}
+
+/// A 42pt setup field row with its label in the narrow column the first-run steps share.
+struct SetupField<Content: View>: View {
+    let label: String
+    let theme: Theme
+    @ViewBuilder let content: Content
+
+    init(_ label: String, _ theme: Theme, @ViewBuilder content: () -> Content) {
+        self.label = label
+        self.theme = theme
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .foregroundStyle(theme.text)
+                .frame(width: 72, alignment: .leading)
+            content
+                .textFieldStyle(.plain)
+                .foregroundStyle(theme.text)
+        }
+        .font(.system(size: 14))
+        .padding(.horizontal, 14)
+        .frame(height: 42)
+    }
+}
+
+/// The small raised pill button setup uses for Copy.
+struct SetupPillButton: View {
+    let title: String
+    let theme: Theme
+    let action: () -> Void
+
+    init(_ title: String, _ theme: Theme, action: @escaping () -> Void) {
+        self.title = title
+        self.theme = theme
+        self.action = action
+    }
+
+    var body: some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(theme.text)
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(theme.raised, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(theme.hairline))
     }
 }
 

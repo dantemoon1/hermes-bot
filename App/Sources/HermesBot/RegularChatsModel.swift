@@ -506,7 +506,9 @@ extension RosterModel {
     func onGatewayConnected(client: GatewayClient, load: Int) async {
         bindRegularChats(to: client, in: load)
         loadGroups(on: client)
+        async let asked: Void = noteProviderStatus(client: client, load: load)
         _ = await refreshRegularChats()
+        await asked
     }
 
     /// A new load starts afresh. A new connection within one load (the gateway was out of

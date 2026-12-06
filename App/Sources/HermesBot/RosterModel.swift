@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import HermesBotUI
 import HermesKit
@@ -91,6 +92,29 @@ final class RosterModel {
     private var isWatchedClientAlive = false
     /// Kept for as long as the roster lives: the connection also carries the bots' events.
     private var client: GatewayClient?
+    /// Whether this gateway still has no model provider, so setup asks for one before the chats.
+    private(set) var needsProvider = false
+    /// The provider question has been neither answered nor given up on, so the window covers
+    /// the roster rather than flashing it before the provider step.
+    private(set) var providerUnsettled = false
+    /// Caps how long a silent gateway can hold that look.
+    private var providerUnsettledTask: Task<Void, Never>?
+    /// This gateway was already asked, so a reconnect or reload in this run does not ask again.
+    private var providerAskedThisRun = false
+    /// The person chose to skip this gateway's missing provider in this run.
+    private var providerSkippedThisRun = false
+    /// The gateway answered whether it has a provider, so Settings can offer another.
+    private(set) var canAddProvider = false
+    /// What the gateway last answered to the provider question; nil while unknown.
+    private var providerWasConfigured: Bool?
+    private var providerStatusRefresh: Task<Void, Never>?
+    /// The client a browser sign-in began on, so its poll, submit and cancel stay there.
+    private var providerSignInClients: [String: (load: Int, client: GatewayClient, givesModel: Bool)] = [:]
+    private var providerApprovals: [String: Task<Void, Never>] = [:]
+    /// This provider step was opened from Settings rather than a first connection.
+    private(set) var providerAddedFromSettings = false
+    /// First-run setup or the provider question covers the whole window.
+    var setupCoversWindow: Bool { phase == .needsSetup || needsProvider || providerUnsettled }
     /// A gateway given outright, which is used and never saved: tests pass one, and
     /// `HERMES_URL` with `HERMES_TOKEN` in the environment is one for development.
     private let given: SavedGateway?
@@ -117,8 +141,17 @@ final class RosterModel {
     private(set) var savedConnections: [SavedHermesConnection] = []
     /// Where those are read from. Nil reads none, as in tests.
     private let hermesConnections: URL?
-    /// Hermes's own command on this Mac, when it is installed. Nil looks for none.
-    private let hermesCommand: URL?
+    /// Hermes's own command on this Mac, found again after an install.
+    private var hermesCommand: URL?
+    /// How the command is found. Tests inject this so the real one is never in play.
+    private let findHermes: () -> URL?
+    /// The installer script to fetch or use. Tests inject a pretend one.
+    private let installerScript: URL
+    /// A test gave the installer outright, so setup may offer install even with the
+    /// environment otherwise shut off.
+    private let installerWasInjected: Bool
+    /// Whether this model reads the process environment at all.
+    private let environmentIsRead: Bool
     /// Hermes is running on this Mac and can be connected to with nothing to type.
     private(set) var thisMacIsRunning = false
     /// The helper that hands out passes for the connection to Hermes on this Mac.
@@ -272,6 +305,7 @@ final class RosterModel {
         signIn = SignInInUse(session: session, mark: mark, username: username, address: address, generation: generation)
         client = trial
         gatewayAddress = endpoint.label
+        beginProviderQuestion(load: loadCount)
         take(bots)
         selectedID = bots.first?.id
         setupNotice = nil
@@ -299,6 +333,8 @@ final class RosterModel {
 
     /// Runs once a connection to this Mac is proven and before it is saved. For tests.
     var beforeSavingThisMac: (() async -> Void)?
+    /// Runs each time a read of the bots is published. For tests.
+    var botsPublishedForTests: (@MainActor () -> Void)?
 
     private func noLongerPending(_ helper: LocalHermes) {
         pendingLocals.removeAll { $0 === helper }
@@ -310,31 +346,36 @@ final class RosterModel {
         enum Kind: Equatable {
             case thisMac
             case saved(SavedHermesConnection)
+            case install
         }
         let kind: Kind
+        let detail: String
         var id: String {
             switch kind {
             // No server Hermes's app saves can have this id: theirs are never empty.
             case .thisMac: ""
             case .saved(let saved): "saved-\(saved.id)"
+            case .install: "install"
             }
         }
         var label: String {
             switch kind {
             case .thisMac: "This Mac"
             case .saved(let saved): saved.label
-            }
-        }
-        var detail: String {
-            switch kind {
-            case .thisMac: "Hermes is running here"
-            case .saved(let saved): "\(saved.endpoint?.label ?? saved.address) · Saved in Hermes"
+            case .install: "Install Hermes"
             }
         }
     }
 
     var setupOffers: [SetupOffer] {
-        (thisMacIsRunning ? [SetupOffer(kind: .thisMac)] : []) + savedConnections.map { SetupOffer(kind: .saved($0)) }
+        let local = hermesCommand.map { _ in
+            SetupOffer(kind: .thisMac, detail: thisMacIsRunning ? "Hermes is running here" : "Hermes is installed here")
+        }
+        let saved = savedConnections.map {
+            SetupOffer(kind: .saved($0), detail: "\($0.endpoint?.label ?? $0.address) · Saved in Hermes")
+        }
+        let install = canInstallHermes && !savedConnections.isEmpty ? [SetupOffer(kind: .install, detail: "On this Mac")] : []
+        return local.map { [$0] + saved + install } ?? (saved + install)
     }
     /// State for the separate regular Chats mode.
     let regularState: RegularChatsState
@@ -347,14 +388,30 @@ final class RosterModel {
 
     init(
         gateway: (address: String, token: String)? = nil, store: GatewayStore? = nil, readsEnvironment: Bool = true,
-        hermesConnections: URL? = nil, hermesCommand: URL? = nil, alerts: WaitingAlerts = .silent(),
+        hermesConnections: URL? = nil, hermesCommand: URL? = nil, findHermes: (() -> URL?)? = nil,
+        installerScript: URL? = nil, alerts: WaitingAlerts = .silent(),
         modeDefaults: UserDefaults? = nil
     ) {
         self.alerts = alerts
         // HERMES_BOT_HERMES names another command to ask, for trying "This Mac" during
         // development with a pretend one.
         let namedCommand = readsEnvironment ? ProcessInfo.processInfo.environment["HERMES_BOT_HERMES"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) } : nil
-        self.hermesCommand = hermesCommand ?? namedCommand ?? (readsEnvironment && gateway == nil ? LocalHermes.findCommand() : nil)
+        self.environmentIsRead = readsEnvironment
+        let found = findHermes ?? {
+            // A command named for development is authoritative even while absent: never
+            // fall back to the real one behind it. This is how install is tried safely.
+            if let namedCommand {
+                return FileManager.default.isExecutableFile(atPath: namedCommand.path) ? namedCommand : nil
+            }
+            return readsEnvironment && gateway == nil ? LocalHermes.findCommand() : nil
+        }
+        self.findHermes = found
+        self.hermesCommand = hermesCommand ?? found()
+        self.installerWasInjected = installerScript != nil
+        let namedInstaller = readsEnvironment ? ProcessInfo.processInfo.environment["HERMES_BOT_INSTALLER"].flatMap { text in
+            text.isEmpty ? nil : (text.contains("://") ? URL(string: text) : URL(fileURLWithPath: text))
+        } : nil
+        self.installerScript = installerScript ?? namedInstaller ?? HermesInstaller.officialScript
         // Only the app proper looks at Hermes's own app's file; a test names one, or none.
         // HERMES_BOT_CONNECTIONS names another file to read them from, for trying setup
         // during development without showing the real ones.
@@ -457,6 +514,134 @@ final class RosterModel {
     /// Waits for the look at this Mac that is under way, if one is. For tests.
     func settleThisMac() async {
         await lookingAtThisMac?.value
+    }
+
+    /// Whether setup can offer to put Hermes on this Mac: none is here, no gateway was
+    /// fixed from outside, and the environment (or a test's pretend installer) may be used.
+    var canInstallHermes: Bool {
+        hermesCommand == nil && given == nil && (environmentIsRead || installerWasInjected)
+    }
+
+    enum InstallState: Equatable {
+        case idle
+        case running(title: String, index: Int, count: Int, detail: String?)
+        case failed(stage: String, reason: String, lastLine: String)
+    }
+    private(set) var installState: InstallState = .idle
+    private var activeInstaller: HermesInstaller?
+    private var gatewayEnsuring: Task<Bool, Never>?
+    private var installAttempt = 0
+    private var installSettled = true
+    /// The install under way is ended when the app ends.
+    private var terminationObserved = false
+
+    final class InstallProgress: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: HermesInstaller.Progress?
+        private var sequence = 0
+        private var applied = 0
+        var value: HermesInstaller.Progress? { lock.withLock { stored } }
+        func take(_ progress: HermesInstaller.Progress) -> Int {
+            lock.withLock {
+                stored = progress
+                sequence += 1
+                return sequence
+            }
+        }
+        func apply(_ number: Int) -> Bool {
+            lock.withLock {
+                guard number > applied else { return false }
+                applied = number
+                return true
+            }
+        }
+        func close() {
+            lock.withLock { applied = Int.max }
+        }
+    }
+
+    /// Installs Hermes with its own installer, starts its gateway and connects to it.
+    func installHermes() async {
+        if case .running = installState { return }
+        observeTermination()
+        installAttempt += 1
+        let attempt = installAttempt
+        installSettled = false
+        installState = .running(title: "Getting the installer", index: 0, count: 0, detail: nil)
+        let installer = HermesInstaller(script: installerScript)
+        activeInstaller = installer
+        let latest = InstallProgress()
+        func settle(_ state: InstallState) -> Bool {
+            guard installAttempt == attempt, !installSettled else { return false }
+            installSettled = true
+            installState = state
+            activeInstaller = nil
+            return true
+        }
+        do {
+            try await installer.install(extraSteps: 1) { [weak self] progress in
+                let number = latest.take(progress)
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.installAttempt == attempt,
+                          !self.installSettled,
+                          latest.apply(number)
+                    else { return }
+                    self.installState = .running(title: progress.title, index: progress.index, count: progress.count, detail: progress.detail)
+                }
+            }
+            latest.close()
+            let count = latest.value?.count ?? 1
+            guard installAttempt == attempt, !installSettled else { return }
+            installState = .running(title: "Starting Hermes", index: count, count: count, detail: nil)
+            hermesCommand = findHermes()
+            guard hermesCommand != nil else {
+                _ = settle(.failed(stage: "Starting Hermes", reason: "Hermes was installed but did not start.", lastLine: ""))
+                return
+            }
+            guard installAttempt == attempt, !installSettled else { return }
+            if let failure = await connectToThisMac(cancelled: { self.installSettled || self.installAttempt != attempt }) {
+                guard installAttempt == attempt, !installSettled else { return }
+                _ = settle(.failed(stage: "Starting Hermes", reason: failure.text, lastLine: ""))
+            } else {
+                _ = settle(.idle)
+            }
+        } catch HermesInstaller.Failure.cancelled {
+            _ = settle(.idle)
+        } catch HermesInstaller.Failure.download(let message) {
+            _ = settle(.failed(stage: "Getting the installer", reason: message, lastLine: ""))
+        } catch HermesInstaller.Failure.manifest {
+            _ = settle(.failed(stage: "Getting the installer", reason: "The installer could not be understood.", lastLine: ""))
+        } catch HermesInstaller.Failure.stage(let title, let reason, let lastLine) {
+            _ = settle(.failed(stage: title, reason: reason, lastLine: lastLine))
+        } catch {
+            _ = settle(.failed(stage: "Install Hermes", reason: error.localizedDescription, lastLine: ""))
+        }
+    }
+
+    /// Cancels the install attempt now running, including the gateway-starting step.
+    func cancelInstall() {
+        guard case .running = installState, !installSettled else { return }
+        installSettled = true
+        installState = .idle
+        let installer = activeInstaller
+        activeInstaller = nil
+        gatewayEnsuring?.cancel()
+        Task { await installer?.cancel() }
+    }
+
+    /// Lets the connect-to-a-server link leave a failure behind.
+    func leaveInstall() {
+        installState = .idle
+    }
+
+    private func observeTermination() {
+        guard !terminationObserved else { return }
+        terminationObserved = true
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+            HermesInstaller.terminateAllForQuit()
+            LocalHermes.terminateEnsuresForQuit()
+        }
     }
     /// Counts loads, so one that was overtaken by a newer one leaves the newer one's work alone.
     var loadCount = 0
@@ -571,6 +756,7 @@ final class RosterModel {
         let previousNames = Set(self.bots.map(\.name))
         let newNames = Set(bots.map(\.name))
         self.bots = bots
+        botsPublishedForTests?()
         if newNames != previousNames {
             approvalsStateChanged(because: "The bots on the gateway changed since this was read.")
         } else {
@@ -2112,6 +2298,7 @@ final class RosterModel {
                 if used !== client { await used?.disconnect() }
                 return
             }
+            settleProviderQuestion()
             if client === used {
                 client = nil
                 // Its helper goes with it; the next try makes another.
@@ -2141,16 +2328,25 @@ final class RosterModel {
         // Asked of the connection in use as it is once the answer is in: another may have
         // taken its place while this one was being asked whether it had dropped.
         while let current = client {
-            if await current.isConnected { return current }
+            if await current.isConnected {
+                beginProviderQuestion(load: thisLoad)
+                return current
+            }
             if client === current { break }
         }
-        if let connecting, connecting.load == thisLoad { return try await connecting.task.value }
+        if let connecting, connecting.load == thisLoad {
+            let shared = try await connecting.task.value
+            beginProviderQuestion(load: thisLoad)
+            return shared
+        }
         // A task of its own: whoever asked first may be cancelled, and the connection made
         // is still everyone's.
         let task = Task { try await makeClient(for: thisLoad) }
         connecting = (thisLoad, task)
         defer { if connecting?.task == task { connecting = nil } }
-        return try await task.value
+        let made = try await task.value
+        beginProviderQuestion(load: thisLoad)
+        return made
     }
 
     private func makeClient(for thisLoad: Int) async throws -> GatewayClient {
@@ -2372,15 +2568,29 @@ final class RosterModel {
     }
 
     /// Connects to Hermes running on this Mac, with nothing to type and no token.
-    func connectToThisMac() async -> SetUpFailure? {
+    func connectToThisMac(cancelled: (() -> Bool)? = nil) async -> SetUpFailure? {
         guard let hermesCommand else { return SetUpFailure(text: GatewayProblem.text(for: GatewayProblem.ThisMacNotRunning())) }
+        var ensureFailed = false
+        if !thisMacIsRunning {
+            observeTermination()
+            let ensuring = Task { await LocalHermes.ensureGateway(command: hermesCommand) }
+            gatewayEnsuring = ensuring
+            let ensured = await ensuring.value
+            if gatewayEnsuring == ensuring { gatewayEnsuring = nil }
+            if ensured {
+                thisMacIsRunning = true
+            } else {
+                ensureFailed = true
+            }
+        }
+        if cancelled?() == true { return SetUpFailure(text: "Disconnected.") }
         let helper = LocalHermes(command: hermesCommand)
         pendingLocals.append(helper)
         defer { noLongerPending(helper) }
         guard let endpoint = try? await helper.endpoint() else {
             await helper.stop()
             thisMacIsRunning = false
-            return SetUpFailure(text: GatewayProblem.text(for: GatewayProblem.ThisMacNotRunning()))
+            return SetUpFailure(text: ensureFailed ? "Hermes on this Mac did not start." : GatewayProblem.text(for: GatewayProblem.ThisMacNotRunning()))
         }
         let trial = GatewayClient(endpoint: endpoint, credential: .tickets(helper))
         await trial.connect()
@@ -2403,7 +2613,12 @@ final class RosterModel {
             await trial.disconnect()
             return SetUpFailure(text: "Disconnected.")
         }
-        guard (try? await keeper.saveThisMac()) != nil else {
+        if cancelled?() == true {
+            await trial.disconnect()
+            await helper.stop()
+            return SetUpFailure(text: "Disconnected.")
+        }
+        guard let saved = try? await keeper.saveThisMac() else {
             await trial.disconnect()
             await helper.stop()
             return SetUpFailure(text: "Couldn't remove the last server's token from the Keychain, so nothing was changed.")
@@ -2412,8 +2627,14 @@ final class RosterModel {
         // disconnect's own clearing is done, so that neither undoes the other.
         guard !wasCalledOff() else {
             await clearing?.value
-            await keeper.forgetThisMac()
+            await keeper.undoThisMac(saved)
             await trial.disconnect()
+            return SetUpFailure(text: "Disconnected.")
+        }
+        if cancelled?() == true {
+            await keeper.undoThisMac(saved)
+            await trial.disconnect()
+            await helper.stop()
             return SetUpFailure(text: "Disconnected.")
         }
         // Proven, and about to be the one in use: no longer one to end with the old gateway.
@@ -2422,6 +2643,7 @@ final class RosterModel {
         local = helper
         client = trial
         gatewayAddress = "This Mac"
+        beginProviderQuestion(load: loadCount)
         take(bots)
         selectedID = bots.first?.id
         setupNotice = nil
@@ -2467,6 +2689,7 @@ final class RosterModel {
         let old = forgetConnection()
         client = trial
         gatewayAddress = endpoint.label
+        beginProviderQuestion(load: loadCount)
         take(bots)
         selectedID = bots.first?.id
         setupNotice = nil
@@ -3189,6 +3412,281 @@ final class RosterModel {
     /// so a quick second choice is never overtaken by the first.
     private var settingsSaving: [Bot.ID: Task<Void, Never>] = [:]
 
+    /// Starts the provider question's short hold on the window for a connection just made.
+    /// Reloads and reconnects in the run after the question was asked do not start it again.
+    private func beginProviderQuestion(load: Int) {
+        guard load == loadCount, !providerAskedThisRun, !providerSkippedThisRun, !providerUnsettled else { return }
+        providerUnsettled = true
+        providerUnsettledTask?.cancel()
+        providerUnsettledTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            self.providerUnsettledTask = nil
+            self.providerUnsettled = false
+        }
+    }
+
+    /// The question was answered, skipped or left behind, so the window no longer waits for it.
+    private func settleProviderQuestion() {
+        providerUnsettledTask?.cancel()
+        providerUnsettledTask = nil
+        providerUnsettled = false
+    }
+
+    /// Asks once whether this gateway has a provider. Any error, including a gateway too old
+    /// to know the method, leaves things exactly as they were: no step is shown.
+    func noteProviderStatus(client: GatewayClient, load: Int) async {
+        guard load == loadCount, !providerAskedThisRun, !providerSkippedThisRun, self.client === client else { return }
+        providerAskedThisRun = true
+        do {
+            let configured = try await client.providerIsConfigured()
+            guard self.client === client else { return }
+            providerWasConfigured = configured
+            canAddProvider = true
+            needsProvider = !configured
+            settleProviderQuestion()
+        } catch {
+            if self.client === client {
+                needsProvider = false
+                settleProviderQuestion()
+            }
+        }
+    }
+
+    /// The "Skip for now" link: nothing is connected, and this gateway is not asked again in this run.
+    func skipProvider() {
+        providerSkippedThisRun = true
+        providerAddedFromSettings = false
+        needsProvider = false
+        settleProviderQuestion()
+    }
+
+    /// Opens the same provider step from Settings, without treating it as the first-run question.
+    func addProvider() {
+        guard canAddProvider, phase == .loaded else { return }
+        providerAddedFromSettings = true
+        needsProvider = true
+        let thisLoad = loadCount
+        providerStatusRefresh?.cancel()
+        providerStatusRefresh = Task { @MainActor [weak self] in
+            guard let self,
+                  let gatewayClient = try? await self.client(in: thisLoad),
+                  let configured = try? await gatewayClient.providerIsConfigured(),
+                  thisLoad == self.loadCount
+            else { return }
+            self.providerWasConfigured = configured
+        }
+    }
+
+    /// Leaves a provider step opened from Settings. The gateway may be opened into it again.
+    func cancelAddingProvider() {
+        needsProvider = false
+        providerAddedFromSettings = false
+        settleProviderQuestion()
+    }
+
+    /// The Connected step's Start or Done: a provider is in place and the step is over.
+    func providerConnected() {
+        providerAddedFromSettings = false
+        needsProvider = false
+        settleProviderQuestion()
+    }
+
+    func setupProviders() async throws -> [SetupProvider] {
+        try await client(in: loadCount).setupProviders()
+    }
+
+    func startProviderSignIn(_ provider: String) async throws -> SignInStart {
+        let thisLoad = loadCount
+        let gatewayClient = try await client(in: thisLoad)
+        await providerStatusRefresh?.value
+        guard thisLoad == loadCount else { throw CancellationError() }
+        let givesModel = providerWasConfigured != true
+        let start = try await gatewayClient.startSignIn(provider)
+        guard thisLoad == loadCount else {
+            await gatewayClient.cancelSignIn(session: start.session)
+            throw CancellationError()
+        }
+        providerSignInClients[start.session] = (thisLoad, gatewayClient, givesModel)
+        return start
+    }
+
+    private func signInClient(for session: String) throws -> GatewayClient {
+        guard let signIn = providerSignInClients[session], signIn.load == loadCount else { throw CancellationError() }
+        return signIn.client
+    }
+
+    func providerSignInStatus(_ provider: String, session: String, wait: Duration = .seconds(20)) async throws -> SignInStatus {
+        let status = try await signInClient(for: session).signInStatus(provider, session: session, wait: wait)
+        _ = try signInClient(for: session)
+        return status
+    }
+
+    func submitProviderSignInCode(_ code: String, provider: String, session: String) async throws -> SignInStatus {
+        let status = try await signInClient(for: session).submitSignInCode(code, provider: provider, session: session)
+        _ = try signInClient(for: session)
+        return status
+    }
+
+    func cancelProviderSignIn(session: String) async {
+        guard let signIn = providerSignInClients.removeValue(forKey: session) else { return }
+        await signIn.client.cancelSignIn(session: session)
+    }
+
+    /// The provider step went away with a browser sign-in still waiting. If the browser
+    /// already finished, take up its approval; otherwise end the sign-in it left behind.
+    func leaveProviderSignIn(provider: String, session: String) async {
+        if providerApprovals[session] != nil { return }
+        guard let signIn = providerSignInClients[session], signIn.load == loadCount else { return }
+        let status = try? await signIn.client.signInStatus(provider, session: session, wait: .zero)
+        guard let now = providerSignInClients[session], now.load == signIn.load, now.client === signIn.client else { return }
+        if case .approved(let model)? = status {
+            await providerSignInApproved(provider: provider, model: model, session: session)
+        } else {
+            await cancelProviderSignIn(session: session)
+        }
+    }
+
+    /// A finished sign-in no longer gets answers or cancellation traffic.
+    func forgetProviderSignIn(session: String) {
+        providerSignInClients.removeValue(forKey: session)
+    }
+
+    func checkProviderKey(_ key: String, env: String) async throws -> KeyCheck {
+        try await client(in: loadCount).checkKey(key, env: env)
+    }
+
+    /// How checking and then saving a key came out. A refusal is answered before anything is saved.
+    enum ProviderKeyOutcome: Equatable {
+        case saved(checked: Bool), refused(String)
+    }
+
+    /// Checks a key with its provider first, and saves it only when accepted or impossible to check.
+    func connectProviderKey(_ key: String, provider: SetupProvider) async throws -> ProviderKeyOutcome {
+        guard case .key(let env) = provider.way else { return .saved(checked: true) }
+        let thisLoad = loadCount
+        let gatewayClient = try await client(in: thisLoad)
+        let checked: Bool
+        switch try await gatewayClient.checkKey(key, env: env) {
+        case .refused(let message): return .refused(message)
+        case .accepted: checked = true
+        case .notChecked: checked = false
+        }
+        guard thisLoad == loadCount else { throw CancellationError() }
+        _ = try await saveProviderKey(key, provider: provider.id, client: gatewayClient, load: thisLoad)
+        return .saved(checked: checked)
+    }
+
+    /// Saves the key; when this is the gateway's first provider, gives the main bot a model of it.
+    /// The model save is best-effort: the key being connected is still a success without it.
+    func saveProviderKey(_ key: String, provider: String, client boundClient: GatewayClient? = nil, load boundLoad: Int? = nil) async throws -> String? {
+        let thisLoad = boundLoad ?? loadCount
+        let gatewayClient: GatewayClient
+        if let boundClient { gatewayClient = boundClient } else { gatewayClient = try await client(in: thisLoad) }
+        await providerStatusRefresh?.value
+        guard thisLoad == loadCount else { throw CancellationError() }
+        let shouldGiveModel = providerWasConfigured != true
+        let model = try await gatewayClient.saveKey(key, provider: provider)
+        guard thisLoad == loadCount else { throw CancellationError() }
+        providerWasConfigured = true
+        if shouldGiveModel, let model {
+            await giveMainBotModel(provider: provider, model: model, client: gatewayClient, load: thisLoad)
+        }
+        return model
+    }
+
+    /// Gives the main bot a model of a provider that was just connected, when it is not on
+    /// that provider already. A refusal here is deliberately not a failure of the connection.
+    private func giveMainBotModel(provider: String, model: String, client gatewayClient: GatewayClient? = nil, load thisLoad: Int? = nil, stillBound: (@MainActor () -> Bool)? = nil) async {
+        guard !model.isEmpty, let main = mainBot else { return }
+        func stillWanted() -> Bool {
+            (thisLoad == nil || thisLoad == loadCount) && (stillBound?() ?? true)
+        }
+        var slug = provider
+        if let gatewayClient {
+            let options = try? await gatewayClient.modelOptions(forBot: main.name)
+            guard stillWanted() else { return }
+            if let row = options?.providers.first(where: { $0.isCalled(provider) }) {
+                slug = row.slug
+                if let current = main.provider, row.isCalled(current) { return }
+            }
+        } else if main.provider == provider {
+            return
+        }
+        let choice = ModelChoice(provider: slug, model: model)
+        guard stillWanted() else { return }
+        var outcome = await setModel(choice, for: main, client: gatewayClient, load: thisLoad, stillWanted: stillWanted)
+        if case .needsConfirming = outcome {
+            guard stillWanted() else { return }
+            outcome = await setModel(choice, for: main, confirmed: true, client: gatewayClient, load: thisLoad, stillWanted: stillWanted)
+        }
+    }
+
+    /// After a browser sign-in. The gateway sometimes names the model it put the sign-in on;
+    /// otherwise the provider's first featured (else first) model is read back.
+    func providerSignInApproved(provider: String, model: String?, session: String? = nil) async {
+        if let session {
+            if let running = providerApprovals[session] {
+                await running.value
+                return
+            }
+            let approval = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.runProviderSignInApproval(provider: provider, model: model, session: session)
+            }
+            providerApprovals[session] = approval
+            await approval.value
+            if providerApprovals[session] == approval { providerApprovals.removeValue(forKey: session) }
+        } else {
+            await runProviderSignInApproval(provider: provider, model: model, session: nil)
+        }
+    }
+
+    private func runProviderSignInApproval(provider: String, model: String?, session: String?) async {
+        let signIn: (load: Int, client: GatewayClient, givesModel: Bool)?
+        let exactBinding: (@MainActor () -> Bool)?
+        if let session {
+            guard let bound = providerSignInClients[session], bound.load == loadCount else { return }
+            signIn = bound
+            exactBinding = {
+                guard let now = self.providerSignInClients[session] else { return false }
+                return now.load == bound.load && now.client === bound.client
+            }
+        } else {
+            signIn = nil
+            exactBinding = nil
+        }
+        defer {
+            if let session, exactBinding?() == true { providerSignInClients.removeValue(forKey: session) }
+        }
+        let thisLoad = signIn?.load ?? loadCount
+        let gatewayClient: GatewayClient
+        if let signIn {
+            gatewayClient = signIn.client
+        } else {
+            do { gatewayClient = try await client(in: thisLoad) } catch { return }
+        }
+        func stillWanted() -> Bool {
+            thisLoad == loadCount && (exactBinding?() ?? true)
+        }
+        await providerStatusRefresh?.value
+        guard stillWanted() else { return }
+        let shouldGiveModel = signIn?.givesModel ?? (providerWasConfigured != true)
+        providerWasConfigured = true
+        guard shouldGiveModel else { return }
+        do {
+            let options = try await gatewayClient.modelOptions(forBot: "default")
+            guard stillWanted() else { return }
+            guard let row = options.providers.first(where: { $0.isCalled(provider) }) else { return }
+            let chosen = model?.isEmpty == false ? model! : (row.featured.first ?? row.models.first)
+            if let chosen {
+                await giveMainBotModel(provider: row.slug, model: chosen, client: gatewayClient, load: thisLoad, stillBound: exactBinding)
+            }
+        } catch {
+            // The sign-in still stands; the main bot keeps whatever model it had.
+        }
+    }
+
     /// Counts the models this app has saved on each bot, in the order saved.
     private var modelSavesMade: [Bot.ID: Int] = [:]
     func modelSaves(of bot: Bot) -> Int { modelSavesMade[bot.id] ?? 0 }
@@ -3244,14 +3742,16 @@ final class RosterModel {
 
     /// Saves the model a bot runs on, on the bot. `confirmed` once the person has agreed
     /// to what Hermes asked.
-    func setModel(_ choice: ModelChoice, for bot: Bot, confirmed: Bool = false) async -> ModelSaving {
+    func setModel(_ choice: ModelChoice, for bot: Bot, confirmed: Bool = false, client boundClient: GatewayClient? = nil, load boundLoad: Int? = nil, stillWanted: (@MainActor () -> Bool)? = nil) async -> ModelSaving {
         guard !deleting.contains(bot.id) else { return .failed("This bot is being deleted.") }
-        let thisLoad = loadCount
+        let thisLoad = boundLoad ?? loadCount
         let name = bot.name
         let outcome: ModelSaving = await oneAtATime(for: bot.id) { [weak self] in
             guard let self else { return .failed("") }
             do {
-                let client = try await self.client(in: thisLoad)
+                let client: GatewayClient
+                if let boundClient { client = boundClient } else { client = try await self.client(in: thisLoad) }
+                if let stillWanted, !stillWanted() { return .failed("") }
                 switch try await client.setModel(choice, forBot: name, confirmed: confirmed) {
                 case .saved:
                     // Shown from what was saved, in the order saved, whether or not the roster
@@ -3473,6 +3973,8 @@ final class RosterModel {
         client = nil
         // The helper for Hermes on this Mac goes with the connection it served, and so
         // does that of any connection still being made: with no helper it gets no pass.
+        providerStatusRefresh?.cancel()
+        providerStatusRefresh = nil
         signIn = nil
         signInNotSaved = false
         let helpers = pendingLocals + (local.map { [$0] } ?? [])
@@ -3539,6 +4041,15 @@ final class RosterModel {
         cannotEditBots = false
         cannotPickModel = false
         cannotSetReasoning = false
+        needsProvider = false
+        settleProviderQuestion()
+        providerAskedThisRun = false
+        providerSkippedThisRun = false
+        canAddProvider = false
+        providerWasConfigured = nil
+        providerAddedFromSettings = false
+        providerSignInClients = [:]
+        providerApprovals = [:]
         offeredCommands = []
         commandsKnown = false
         commandsReading = nil
@@ -3646,14 +4157,56 @@ actor SavedGatewayKeeper {
         return true
     }
 
-    func saveThisMac() throws {
-        try store.saveThisMac()
-        generation += 1
+    struct ThisMacSave {
+        let previous: GatewayStore.Saved
+        let plainHTTPChosen: Bool
+        let nickname: String?
+        let generation: Int
     }
 
-    func forgetThisMac() {
-        store.forgetThisMac()
+    @discardableResult
+    func saveThisMac() throws -> ThisMacSave {
+        let previous = store.read()
+        let plainHTTPChosen = store.plainHTTPChosen
+        let nickname = store.nickname
+        try store.saveThisMac()
         generation += 1
+        return ThisMacSave(previous: previous, plainHTTPChosen: plainHTTPChosen, nickname: nickname, generation: generation)
+    }
+
+    @discardableResult
+    func undoThisMac(_ save: ThisMacSave) -> Bool {
+        guard save.generation == generation else { return false }
+        switch save.previous {
+        case .thisMac:
+            return true
+        case .gateway(let gateway):
+            do {
+                try store.save(gateway, plainHTTPChosen: save.plainHTTPChosen)
+                store.setNickname(save.nickname)
+                generation += 1
+                return true
+            } catch {
+                store.forgetThisMac()
+                generation += 1
+                return false
+            }
+        case .signedIn(let signIn):
+            do {
+                try store.save(signIn, plainHTTPChosen: save.plainHTTPChosen)
+                store.setNickname(save.nickname)
+                generation += 1
+                return true
+            } catch {
+                store.forgetThisMac()
+                generation += 1
+                return false
+            }
+        case .nothing, .unreadable:
+            store.forgetThisMac()
+            generation += 1
+            return true
+        }
     }
 
     func clear() throws {

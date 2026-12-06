@@ -313,7 +313,7 @@ struct SetupTests {
         return (command, { try? FileManager.default.removeItem(at: folder) })
     }
 
-    @Test func hermesRunningOnThisMacIsOfferedFirstAndOnlyWhenItIsRunning() async throws {
+    @Test func hermesOnThisMacIsOfferedWhetherItIsRunningOrOnlyInstalled() async throws {
         let pretend = try await SendingTests.Pretend(whenBusy: "tickets")
         let (command, remove) = try hermesCommand(sayingGatewayIsAt: "http://\(pretend.address)")
         defer { remove() }
@@ -324,7 +324,7 @@ struct SetupTests {
         defer { try? FileManager.default.removeItem(at: file) }
         try Data(#"{"connections": [{"id": "a", "kind": "remote", "label": "Home NAS", "url": "http://nas.local:9119", "authMode": "token", "token": {"encoding": "plain", "value": "made-up"}}]}"#.utf8).write(to: file)
         let roster = RosterModel(store: store, readsEnvironment: false, hermesConnections: file, hermesCommand: command)
-        #expect(roster.setupOffers.map(\.label) == ["Home NAS"])
+        #expect(roster.setupOffers.map(\.label) == ["This Mac", "Home NAS"])
         await roster.settleThisMac()
         #expect(roster.thisMacIsRunning)
         #expect(roster.setupOffers.map(\.label) == ["This Mac", "Home NAS"])
@@ -334,7 +334,8 @@ struct SetupTests {
         let other = RosterModel(store: self.store().0, readsEnvironment: false, hermesCommand: stopped)
         await other.settleThisMac()
         #expect(!other.thisMacIsRunning)
-        #expect(other.setupOffers.isEmpty)
+        #expect(other.setupOffers.map(\.label) == ["This Mac"])
+        #expect(other.setupOffers.first?.detail == "Hermes is installed here")
     }
 
     @Test func thisMacConnectsWithNoTokenAndStaysConnectedAcrossLaunches() async throws {
@@ -375,7 +376,7 @@ struct SetupTests {
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false, hermesCommand: stopped)
-        #expect(await roster.connectToThisMac()?.text == "Hermes isn't running on this Mac. Start it and try again.")
+        #expect(await roster.connectToThisMac()?.text == "Hermes on this Mac did not start.")
         #expect(store.read() == .nothing)
 
         // A gateway that knows nothing of passes refuses them; nothing is saved.

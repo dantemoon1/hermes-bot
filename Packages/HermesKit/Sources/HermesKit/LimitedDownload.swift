@@ -1,7 +1,7 @@
 import Foundation
 
 /// Fetches one response, taking it in as it arrives and stopping as soon as it is larger
-/// than allowed. It follows no redirect: the request carries a credential.
+/// than allowed. A redirect is followed only when the caller allows it, and never with a credential.
 final class LimitedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     struct Result: Sendable {
         let status: Int
@@ -12,6 +12,7 @@ final class LimitedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendab
     }
 
     private let limit: Int
+    private let allowsRedirect: @Sendable (URLRequest) -> Bool
     private let lock = NSLock()
     private var data = Data()
     private var response: HTTPURLResponse?
@@ -21,13 +22,19 @@ final class LimitedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendab
     /// as it starts is over before the wait for it has begun.
     private var finished: Swift.Result<Result, any Error>?
 
-    private init(limit: Int) {
+    private init(limit: Int, allowsRedirect: @Sendable @escaping (URLRequest) -> Bool = { _ in false }) {
         self.limit = limit
+        self.allowsRedirect = allowsRedirect
     }
 
-    static func run(_ request: URLRequest, limit: Int) async throws -> Result {
-        let download = LimitedDownload(limit: limit)
-        let configuration = URLSessionConfiguration.ephemeral
+    static func run(
+        _ request: URLRequest,
+        limit: Int,
+        allowsRedirect: @Sendable @escaping (URLRequest) -> Bool = { _ in false },
+        configuration: URLSessionConfiguration? = nil
+    ) async throws -> Result {
+        let download = LimitedDownload(limit: limit, allowsRedirect: allowsRedirect)
+        let configuration = configuration ?? URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         let session = URLSession(configuration: configuration, delegate: download, delegateQueue: nil)
@@ -52,7 +59,7 @@ final class LimitedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendab
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        completionHandler(nil)
+        completionHandler(request.value(forHTTPHeaderField: "Authorization") == nil && allowsRedirect(request) ? request : nil)
     }
 
     func urlSession(

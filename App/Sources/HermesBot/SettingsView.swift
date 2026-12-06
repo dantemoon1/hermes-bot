@@ -118,6 +118,22 @@ struct SettingsView: View {
                     }
                 }
                 .padding(14)
+                if roster.canAddProvider, roster.phase == .loaded {
+                    theme.hairline.frame(height: 1)
+                        .padding(.horizontal, 14)
+                    HStack {
+                        Text("Model providers")
+                            .font(.system(size: 14))
+                            .foregroundStyle(theme.text)
+                        Spacer(minLength: 12)
+                        pill("Add a Provider…", theme) {
+                            close()
+                            roster.addProvider()
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 46)
+                }
             }
 
             // Only where the gateway scopes settings per bot and knows approvals.mode.

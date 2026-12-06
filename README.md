@@ -43,7 +43,7 @@ Not affiliated with Nous Research.
 
 ## Get it
 
-Download the latest `Hermes Bot.dmg` from [Releases](../../releases), open it, and drag the app to Applications. It is signed and notarised by Apple. It needs macOS 15 or later and a Hermes gateway you run yourself.
+Download the latest `Hermes Bot.dmg` from [Releases](../../releases), open it, and drag the app to Applications. It is signed and notarised by Apple. It needs macOS 15 or later. It works with a Hermes gateway you already run, or can install Hermes on this Mac for you.
 
 The app updates itself: it checks for a new version once a day (you can turn that off in Settings, or check by hand from the app menu), and every update is signed and checked before it's installed.
 
@@ -51,7 +51,11 @@ The app updates itself: it checks for a new version once a day (you can turn tha
 
 The first time it opens it offers Hermes on this Mac, and any servers Hermes's own desktop app already connects to, with nothing to type. Otherwise it asks for your gateway's address, then for whatever that gateway takes: a token (with a command to copy that prints it) or a username and password.
 
-Tokens and sign-ins are kept in your Keychain, nowhere else. The app talks only to your gateway, and once a day to GitHub to see whether a newer version is out.
+If you don't have Hermes yet, choose Install Hermes. The app downloads Hermes's official installer, runs it step by step while showing its progress, and starts Hermes when it's done. You can cancel at any point.
+
+When the gateway has no model provider yet, the app offers to add one: paste an API key, or sign in through your browser for providers that work that way. The main bot is given a model from the first provider you add. You can skip this and add a provider later from Settings.
+
+Tokens and sign-ins are kept in your Keychain, nowhere else. The app talks only to your gateway, once a day to GitHub to see whether a newer version is out, and to Hermes's site for the installer if you ask it to install Hermes. Provider keys go to your gateway, which keeps them; the app does not.
 
 ## Build from source
 
