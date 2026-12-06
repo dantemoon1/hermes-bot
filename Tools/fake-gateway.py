@@ -64,6 +64,44 @@ REVISION = {}   # "authority" mode: chat id -> its revision, which moves wheneve
 REFRESHES = []  # "bot chat" for each chat told to build its instructions afresh, for tests to read from /api/status
 USAGE = {}      # chat id -> [model calls, tokens] since the chat was opened here
 ORDER = []      # "refresh" and "submit" as each happens, for tests to read from /api/status
+PROVIDER_CONNECTED = False  # providerless modes answer as connected once one is connected
+OAUTH_SESSIONS = {}  # session id -> its flow, provider, polls and final state
+OAUTH_ENDED = []     # sessions cancelled, for tests
+MODEL_OPTIONS_READS = 0
+PROFILES_CONFIGURED = 0
+SAVED_KEY_PROVIDERS = []  # slugs model.save_key was called with, never the keys
+SETTINGS_WRITE_RELEASE = threading.Event()
+MODEL_OPTIONS_HOLD_ENABLED = threading.Event()
+MODEL_OPTIONS_RELEASE = threading.Event()
+
+
+def unconfigured_provider_rows():
+    """Providers Hermes can be given a key for, listed only when asked for unconfigured ones."""
+    return [
+        {"slug": "openrouter", "name": "OpenRouter", "authenticated": False, "auth_type": "api_key", "key_env": "OPENROUTER_API_KEY", "models": [], "docs_url": "https://openrouter.example/keys"},
+        {"slug": "anthropic", "name": "Anthropic", "authenticated": False, "auth_type": "api_key", "key_env": "ANTHROPIC_API_KEY", "models": []},
+        {"slug": "openai", "name": "OpenAI API", "authenticated": False, "auth_type": "api_key", "key_env": "OPENAI_API_KEY", "models": []},
+        # Not an api-key sign-in: the app's list must pass over it.
+        {"slug": "vertex", "name": "Vertex", "authenticated": False, "auth_type": "vertex", "key_env": "", "models": []},
+    ]
+
+
+def oauth_provider_row(provider):
+    """The provider as model.options lists it once its browser sign-in has finished."""
+    if provider == "nous":
+        return {"slug": "nous", "name": "Nous Portal", "authenticated": True, "models": ["nous-hermes", "nous-small"], "featured_models": ["nous-hermes"]}
+    return {"slug": "anthropic", "name": "Claude", "authenticated": True, "aliases": [provider], "models": ["claude-sonnet", "claude-haiku"], "featured_models": ["claude-sonnet"]}
+
+
+def key_provider_row(slug):
+    names = {"openrouter": "OpenRouter", "anthropic": "Anthropic", "openai": "OpenAI API", "northwind": "Northwind"}
+    if slug == "northwind":
+        models = ["orbit-max"] if "costly-key" in BUSY_MODE else ["orbit-pro", "orbit-mini"]
+        return {"slug": slug, "name": names[slug], "authenticated": True,
+                "models": models, "featured_models": [models[0]]}
+    return {"slug": slug, "name": names.get(slug, slug), "authenticated": True,
+            "models": [slug + "-chat", slug + "-fast"], "featured_models": [slug + "-chat"]}
+
 
 
 def user_row(rows, text, hidden=False):
@@ -1105,13 +1143,22 @@ class Handler(socketserver.StreamRequestHandler):
             text = f"ask me {kind} quick" + (" short" if short else "")
             self.start_routine_ask(chat_id, row, text, push=push)
             return self.reply(200, {"started": True, "bot": bot_name, "chat_id": chat_id})
+        if url.path == "/api/hold-model-options":
+            MODEL_OPTIONS_HOLD_ENABLED.set()
+            return self.reply(200, {"held": True})
+        if url.path == "/api/release-settings-write":
+            SETTINGS_WRITE_RELEASE.set()
+            return self.reply(200, {"released": True})
+        if url.path == "/api/release-model-options":
+            MODEL_OPTIONS_RELEASE.set()
+            return self.reply(200, {"released": True})
         if url.path == "/api/status":
-            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES, "group_sends": GROUP_SENDS})
+            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES, "group_sends": GROUP_SENDS, "saved_key_providers": SAVED_KEY_PROVIDERS, "provider_connected": PROVIDER_CONNECTED, "oauth_ended": OAUTH_ENDED, "model_options_reads": MODEL_OPTIONS_READS, "profiles_configured": PROFILES_CONFIGURED})
         if url.path == "/api/auth/providers":
             # Like a real gateway that takes only a token: no ways of signing in are listed.
             return self.reply(200, {"providers": []})
         if url.path == "/api/ws":
-            if BUSY_MODE == "tickets":
+            if BUSY_MODE.startswith("tickets"):
                 # Hermes on the same Mac: no token, a pass named as a second protocol.
                 named = [name.strip() for name in headers.get("sec-websocket-protocol", "").split(",")]
                 passes = [name.removeprefix("hermes-gateway-ticket.") for name in named if name.startswith("hermes-gateway-ticket.")]
@@ -1122,7 +1169,7 @@ class Handler(socketserver.StreamRequestHandler):
             if query.get("token") != [TOKEN]:
                 return self.reply(401, {"detail": "Unauthorized"})
             return self.socket(headers)
-        if BUSY_MODE == "tickets":
+        if BUSY_MODE.startswith("tickets"):
             if "x-hermes-session-token" in headers or not self.takes(headers.get("x-hermes-gateway-ticket", ""), "native-http", query.get("profile", [""])[0]):
                 return self.reply(401, {"detail": "Unauthorized"})
         elif headers.get("x-hermes-session-token") != TOKEN:
@@ -1132,6 +1179,76 @@ class Handler(socketserver.StreamRequestHandler):
     def read(self, url, method="GET", body=None):
         """What an authorised HTTP read or session mutation gets."""
         parts = [unquote(part) for part in url.path.strip("/").split("/")]
+        if parts == ["api", "providers", "oauth"] and method == "GET":
+            return self.reply(200, {"providers": [
+                {"id": "nous", "name": "Nous Portal", "flow": "device_code", "docs_url": "https://nous.example/sign-in", "status": {}},
+                {"id": "anthropic-oauth", "name": "Claude", "flow": "pkce", "docs_url": "https://claude.example/sign-in", "status": {}},
+                {"id": "copilot-external", "name": "Copilot External", "flow": "external", "docs_url": "https://copilot.example", "status": {}},
+            ]})
+        if len(parts) == 5 and parts[:3] == ["api", "providers", "oauth"] and parts[4] == "start" and method == "POST":
+            provider = parts[3]
+            if provider == "nous":
+                session = "oauth-nous-" + str(len(OAUTH_SESSIONS) + 1)
+                OAUTH_SESSIONS[session] = {"provider": provider, "flow": "device_code", "polls": 0, "status": "pending"}
+                return self.reply(200, {"session_id": session, "flow": "device_code", "user_code": "WDJB-MJHT", "verification_url": "http://127.0.0.1:9/sign-in", "expires_in": 600, "poll_interval": 1})
+            if provider == "anthropic-oauth":
+                session = "oauth-claude-" + str(len(OAUTH_SESSIONS) + 1)
+                OAUTH_SESSIONS[session] = {"provider": provider, "flow": "pkce", "polls": 0, "status": "pending"}
+                return self.reply(200, {"session_id": session, "flow": "pkce", "auth_url": "http://127.0.0.1:9/claude-sign-in", "expires_in": 600, "poll_interval": 0.05})
+            return self.reply(400, {"detail": "Unknown or external provider"})
+        if len(parts) == 6 and parts[:3] == ["api", "providers", "oauth"] and parts[4] == "poll" and method == "GET":
+            provider, session = parts[3], parts[5]
+            begun = OAUTH_SESSIONS.get(session)
+            if begun is None or begun["provider"] != provider:
+                return self.reply(404, {"detail": "Session not found"})
+            if begun["status"] == "pending":
+                begun["polls"] += 1
+                if "oauth-expire" in BUSY_MODE:
+                    begun["status"] = "expired"
+                # A device-code sign-in approves on its second poll; pkce waits for the pasted code.
+                if begun["flow"] == "device_code" and begun["polls"] >= 2:
+                    begun["status"] = "approved"
+                    global PROVIDER_CONNECTED
+                    PROVIDER_CONNECTED = True
+                    if not any(row["slug"] == provider for row in PROVIDERS):
+                        PROVIDERS.append(oauth_provider_row(provider))
+            if begun["status"] == "approved":
+                model = "nous-hermes" if provider == "nous" else "claude-sonnet"
+                return self.reply(200, {"session_id": session, "status": "approved", "model": model})
+            return self.reply(200, {"session_id": session, "status": begun["status"], "error_message": begun.get("error_message", "")})
+        if len(parts) == 5 and parts[:3] == ["api", "providers", "oauth"] and parts[4] == "submit" and method == "POST":
+            provider = parts[3]
+            session = str((body or {}).get("session_id", ""))
+            begun = OAUTH_SESSIONS.get(session)
+            if begun is None or begun["provider"] != provider or begun["flow"] != "pkce":
+                return self.reply(400, {"detail": "Unknown sign-in session"})
+            if (body or {}).get("code") == "good":
+                begun["status"] = "approved"
+                PROVIDER_CONNECTED = True
+                if not any(row["slug"] == provider for row in PROVIDERS):
+                    PROVIDERS.append(oauth_provider_row(provider))
+                return self.reply(200, {"ok": True, "session_id": session, "status": "approved", "model": "claude-sonnet"})
+            begun["status"] = "error"
+            begun["error_message"] = "Claude did not accept that code."
+            return self.reply(200, {"ok": False, "session_id": session, "status": "error", "error_message": begun["error_message"]})
+        if len(parts) == 5 and parts[:3] == ["api", "providers", "oauth"] and parts[3] == "sessions" and method == "DELETE":
+            session = parts[4]
+            if session in OAUTH_SESSIONS:
+                OAUTH_SESSIONS[session]["status"] = "cancelled"
+                OAUTH_ENDED.append(session)
+            return self.reply(200, {"ok": True})
+        if parts == ["api", "providers", "validate"] and method == "POST":
+            if BUSY_MODE == "validate-slow":
+                time.sleep(0.5)
+            key_name = str((body or {}).get("key", ""))
+            value = str((body or {}).get("value", ""))
+            if key_name == "OPENAI_API_KEY":
+                return self.reply(200, {"ok": True, "reachable": False, "message": ""})
+            if value == "bad":
+                return self.reply(200, {"ok": False, "reachable": True, "message": "The provider refused that key."})
+            if value == "offline":
+                return self.reply(200, {"ok": False, "reachable": False, "message": "The provider could not be reached."})
+            return self.reply(200, {"ok": True, "reachable": True, "message": "The provider accepted the key."})
         if BUSY_MODE == "no-sessions" and parts[:2] == ["api", "sessions"] and not (len(parts) == 4 and parts[3] == "messages"):
             return self.reply(404, {"detail": "Not found"})
         if parts == ["api", "sessions"] and method == "GET":
@@ -1314,6 +1431,7 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
 
     def socket(self, headers, protocol=None):
+        global MODEL_OPTIONS_READS, PROFILES_CONFIGURED
         self.writing = threading.Lock()
         chosen = f"Sec-WebSocket-Protocol: {protocol}\r\n" if protocol else ""
         accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
@@ -1517,15 +1635,63 @@ class Handler(socketserver.StreamRequestHandler):
                     # As Hermes does (hermes_cli/config_defaults.py), a new bot starts at the default mode.
                     APPROVAL_MODES[name] = "smart"
                     self.result(frame, {"ok": True, "name": name, "path": "/pretend/" + name, "mirrored": {}})
+            elif method == "setup.status":
+                if BUSY_MODE == "provider-unsupported":
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
+                else:
+                    if BUSY_MODE == "provider-slow":
+                        time.sleep(5)
+                    if "provider-status-slow" in BUSY_MODE:
+                        time.sleep(0.5)
+                    configured = True
+                    if "no-provider" in BUSY_MODE:
+                        configured = PROVIDER_CONNECTED
+                    self.result(frame, {"provider_configured": configured})
+            elif method == "setup.runtime_check":
+                if BUSY_MODE in ("provider-unsupported", "runtime-unsupported"):
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
+                elif ("no-provider" in BUSY_MODE or "fresh-install" in BUSY_MODE) and not PROVIDER_CONNECTED:
+                    self.result(frame, {"ok": False, "error": "Hermes is not connected to any AI provider yet."})
+                else:
+                    self.result(frame, {"ok": True, "provider": "northwind", "model": "orbit-mini"})
+            elif method == "model.save_key":
+                slug = str(params.get("slug", ""))
+                key = str(params.get("api_key", ""))
+                rows = PROVIDERS + unconfigured_provider_rows()
+                row = next((row for row in rows if row["slug"] == slug and row.get("auth_type") == "api_key"), None)
+                if row is None:
+                    row = next((row for row in rows if row["slug"] == slug), None)
+                if not key:
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4001, "message": "api_key is required"}})
+                elif row is None:
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4002, "message": "unknown provider"}})
+                elif row.get("auth_type") != "api_key":
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4003, "message": "not an api-key provider"}})
+                elif not row.get("key_env"):
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4004, "message": "provider has no env var"}})
+                else:
+                    saved = key_provider_row(slug)
+                    SAVED_KEY_PROVIDERS.append(slug)
+                    PROVIDERS[:] = [existing for existing in PROVIDERS if existing["slug"] != slug] + [saved]
+                    globals()["PROVIDER_CONNECTED"] = True
+                    self.result(frame, {"provider": saved})
             elif method in ("model.options", "config.get", "config.set") and BUSY_MODE == "no-models":
                 # A gateway that cannot list models or read a bot's settings.
                 self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
             elif method == "model.options":
+                MODEL_OPTIONS_READS += 1
+                if "model-options-slow" in BUSY_MODE:
+                    time.sleep(0.5)
+                if "model-options-gated" in BUSY_MODE and MODEL_OPTIONS_HOLD_ENABLED.is_set():
+                    MODEL_OPTIONS_RELEASE.wait()
                 # "unscoped": as Hermes before 0.21.6, the main bot's model whichever is named.
                 asked = "default" if BUSY_MODE == "unscoped" else (params.get("profile") or "default")
                 row = next((row for row in BOTS if row["name"] == asked), None)
                 current = {"model": row["model"], "provider": row["provider"]} if row else {}
-                self.result(frame, {"providers": PROVIDERS, **current})
+                providers = list(PROVIDERS)
+                if params.get("include_unconfigured"):
+                    providers += [row for row in unconfigured_provider_rows() if not any(existing["slug"] == row["slug"] for existing in providers)]
+                self.result(frame, {"providers": providers, **current})
             elif method in ("config.get", "config.set") and BUSY_MODE != "unscoped" and params.get("profile") \
                     and not any(row["name"] == params["profile"] for row in BOTS):
                 # A bot that is not there is refused, as Hermes since 0.21.6 does.
@@ -1548,6 +1714,13 @@ class Handler(socketserver.StreamRequestHandler):
                     REVISION[chat_id] = REVISION.get(chat_id, 0) + 1
                     self.result(frame, {"key": "reasoning", "value": value, "scope": "session"})
                 else:
+                    if "settings-write-held" in BUSY_MODE:
+                        def slowed(frame=frame, name=name, value=value):
+                            SETTINGS_WRITE_RELEASE.wait()
+                            REASONING[name] = value
+                            self.result(frame, {"key": "reasoning", "value": value})
+                        threading.Thread(target=slowed, daemon=True).start()
+                        continue
                     REASONING[name] = value
                     self.result(frame, {"key": "reasoning", "value": value})
             elif method == "config.set" and params.get("key") == "model" and chat_id in CHATS:
@@ -1621,6 +1794,7 @@ class Handler(socketserver.StreamRequestHandler):
                     self.read_approvals = True
                 self.result(frame, {"key": "approvals.mode", "value": APPROVAL_MODES.get(name, "manual")})
             elif method == "profiles.configure":
+                PROFILES_CONFIGURED += 1
                 row = next((row for row in BOTS if row["name"] == params.get("name")), None)
                 if row is None:
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4004, "message": "profile not found"}})
@@ -2651,6 +2825,13 @@ if __name__ == "__main__":
     BUSY_MODE = sys.argv[2] if len(sys.argv) > 2 else "interrupt"
     if BUSY_MODE == "old-hermes":
         VERSION = "v2026.9.21"
+    if "key-northwind" in BUSY_MODE or "costly-key" in BUSY_MODE:
+        PROVIDERS[0]["authenticated"] = False
+        PROVIDERS[0]["auth_type"] = "api_key"
+        PROVIDERS[0]["key_env"] = "NORTHWIND_API_KEY"
+    if "costly-key" in BUSY_MODE:
+        BOTS[0]["provider"] = "lumen"
+        BOTS[0]["model"] = "lumen-6"
     if BUSY_MODE == "approvals-mixed":
         APPROVAL_MODES["garden"] = "smart"
     if BUSY_MODE == "long":

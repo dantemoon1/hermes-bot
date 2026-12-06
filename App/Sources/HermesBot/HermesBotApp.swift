@@ -47,11 +47,14 @@ struct HermesBotApp: App {
                     )
                         .task {
                             // For screenshots in development: HERMES_BOT_SHOW=details opens the
-                            // details pane once things have loaded, and =newgroup the New Group sheet.
+                            // details pane once things have loaded, =newgroup the New Group sheet,
+                            // =settings Settings, and =provider the provider step from Settings.
                             guard let wanted = ProcessInfo.processInfo.environment["HERMES_BOT_SHOW"] else { return }
                             try? await Task.sleep(for: .seconds(3))
                             if wanted == "details" { showsDetails = true }
                             if wanted == "newgroup" { panel = .newGroup }
+                            if wanted == "settings" { panel = .settings }
+                            if wanted == "provider" { roster.addProvider() }
                         }
                         .task {
                             // A bot's name in a message leads to its chat.
@@ -90,13 +93,13 @@ struct HermesBotApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { panel = .settings }
                     .keyboardShortcut(",")
-                    .disabled(roster.phase == .needsSetup || roster.isMakingBot)
+                    .disabled(roster.setupCoversWindow || roster.isMakingBot)
             }
             CommandGroup(after: .textEditing) {
                 // Again to close it, as in the reference.
                 Button("Search…") { panel = panel == .search ? nil : .search }
                     .keyboardShortcut("k")
-                    .disabled(roster.phase == .needsSetup || roster.isMakingBot)
+                    .disabled(roster.setupCoversWindow || roster.isMakingBot)
                 Button("Find in Chat") {
                     if let group = roster.showingGroup { roster.room(for: group).find() }
                     else if let target = roster.currentTarget { roster.chat(for: target).find() }
@@ -108,17 +111,17 @@ struct HermesBotApp: App {
                 if roster.appMode == .chats {
                     Button("New Chat") { roster.startNewRegularChat() }
                         .keyboardShortcut("n")
-                        .disabled(roster.phase != .loaded || roster.regularChatsPhase == .unsupported || roster.isMakingBot)
+                        .disabled(roster.phase != .loaded || roster.setupCoversWindow || roster.regularChatsPhase == .unsupported || roster.isMakingBot)
                     Button("New Bot") { panel = .newBot }
                         .keyboardShortcut("n", modifiers: [.command, .shift])
-                        .disabled(roster.phase != .loaded || roster.cannotMakeBots || roster.isMakingBot)
+                        .disabled(roster.phase != .loaded || roster.setupCoversWindow || roster.cannotMakeBots || roster.isMakingBot)
                 } else {
                     Button("New Bot") { panel = .newBot }
                         .keyboardShortcut("n")
-                        .disabled(roster.phase != .loaded || roster.cannotMakeBots || roster.isMakingBot)
+                        .disabled(roster.phase != .loaded || roster.setupCoversWindow || roster.cannotMakeBots || roster.isMakingBot)
                     Button("New Chat") { roster.startNewRegularChat() }
                         .keyboardShortcut("n", modifiers: [.command, .shift])
-                        .disabled(roster.phase != .loaded || roster.regularChatsPhase == .unsupported || roster.isMakingBot)
+                        .disabled(roster.phase != .loaded || roster.setupCoversWindow || roster.regularChatsPhase == .unsupported || roster.isMakingBot)
                 }
             }
             CommandGroup(after: .sidebar) {
@@ -132,7 +135,7 @@ struct HermesBotApp: App {
                 Button(showsDetails ? "Hide Details" : "Show Details") { showsDetails.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .shift])
                     // A group chat has details too, though it is no bot's or chat's target.
-                    .disabled(roster.phase == .needsSetup || (roster.currentTarget == nil && roster.showingGroup == nil) || roster.currentTarget?.isDraft == true || panel != nil)
+                    .disabled(roster.setupCoversWindow || (roster.currentTarget == nil && roster.showingGroup == nil) || roster.currentTarget?.isDraft == true || panel != nil)
                 // Goes to the next item with something unread or waiting on the person, in the roster's order.
                 Button("View Unread") {
                     roster.selectNextUnreadInCurrentMode()
@@ -153,7 +156,7 @@ struct HermesBotApp: App {
             CommandGroup(replacing: .help) {
                 Button("Keyboard Shortcuts") { panel = panel == .shortcuts ? nil : .shortcuts }
                     .keyboardShortcut("/")
-                    .disabled(roster.phase == .needsSetup || roster.isMakingBot)
+                    .disabled(roster.setupCoversWindow || roster.isMakingBot)
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -175,7 +178,7 @@ struct HermesBotApp: App {
     }
 
     /// The roster is up and nothing is open over it, so the keyboard can move between bots.
-    private var canMove: Bool { roster.phase != .needsSetup && panel == nil }
+    private var canMove: Bool { !roster.setupCoversWindow && panel == nil }
     private var rosterFailed: Bool {
         if case .failed = roster.phase { return true }
         return false
@@ -230,8 +233,22 @@ struct MainWindow: View {
                     panel = nil
                     showsDetails = false
                 }
+        } else if roster.needsProvider && !roster.providerUnsettled {
+            ProviderSetupView(roster: roster)
+                .ignoresSafeArea()
+                .onAppear {
+                    panel = nil
+                    showsDetails = false
+                }
         } else {
             main(theme)
+                .overlay {
+                    if roster.providerUnsettled {
+                        theme.canvas
+                            .ignoresSafeArea()
+                            .overlay { ProgressView().controlSize(.small) }
+                    }
+                }
                 // Behind the panel nothing takes clicks. Not `disabled`, which would also
                 // grey the bots' faces.
                 .allowsHitTesting(panel == nil)
@@ -324,8 +341,8 @@ struct MainWindow: View {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in look() }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in look() }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in look() }
-                .onChange(of: panel == nil && roster.phase != .needsSetup, initial: true) {
-                    modeSwitchGate.canMove = panel == nil && roster.phase != .needsSetup
+                .onChange(of: panel == nil && !roster.setupCoversWindow, initial: true) {
+                    modeSwitchGate.canMove = panel == nil && !roster.setupCoversWindow
                 }
                 .onAppear {
                     look()
@@ -355,7 +372,7 @@ struct MainWindow: View {
                 // The reference's other way to search, and its ways between bots, kept off
                 // the menus as the reference keeps them. Not there at all under a panel, so
                 // its fields have the keys (⌥↑ moves the caret there).
-                .background { if panel == nil { keys } }
+                .background { if panel == nil && !roster.setupCoversWindow { keys } }
         }
     }
 

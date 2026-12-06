@@ -10,15 +10,26 @@ at once, like a Mac where Hermes is not running. With "silent" it says nothing a
 and with "gone:" in front of the address it says where the gateway is and then ends.
 """
 import json
+import os
 import secrets
 import sys
+import time
 
 origin, command = sys.argv[1], sys.argv[2:]
+if command[:2] == ["gateway", "ensure"]:
+    delay = float(os.environ.get("HERMES_FAKE_ENSURE_DELAY", "0"))
+    if delay:
+        time.sleep(delay)
+    if origin == "none" or origin.startswith("ensure-fails:"):
+        sys.exit(5)
+    print(json.dumps({"ok": True, "running": True}), flush=True)
+    sys.exit(0)
 if command[:3] != ["gateway", "tickets", "--serve"] or origin == "none":
     sys.exit(3)
 if origin == "silent":
     sys.stdin.read()
     sys.exit(0)
+origin = origin.removeprefix("ensure-fails:")
 gone = origin.startswith("gone:")
 origin = origin.removeprefix("gone:")
 print(json.dumps({"type": "hello", "protocol": 1, "endpoint": {"api_origin": origin, "profile_id": "/pretend"}}), flush=True)

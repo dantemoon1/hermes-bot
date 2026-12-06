@@ -76,6 +76,80 @@ public actor LocalHermes: TicketSource {
         places.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
+    /// The ensure processes this process has running, so quitting can end every one.
+    private final class EnsureRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var processes: [pid_t: Process] = [:]
+
+        func add(_ process: Process) {
+            lock.withLock { processes[process.processIdentifier] = process }
+        }
+
+        func remove(_ process: Process) {
+            lock.withLock { processes.removeValue(forKey: process.processIdentifier) }
+        }
+
+        func running() -> [Process] {
+            lock.withLock { Array(processes.values) }
+        }
+    }
+
+    private static let ensureRegistry = EnsureRegistry()
+
+    /// Ends every gateway ensure now running, as the app ends. Synchronous, because the
+    /// process may not run another asynchronous step once termination has begun. Each
+    /// command itself is signalled, never its group: it is not run in one of its own.
+    public static func terminateEnsuresForQuit() {
+        let processes = ensureRegistry.running()
+        for process in processes where process.isRunning { process.terminate() }
+        let ends = ContinuousClock.now + .seconds(1)
+        while ContinuousClock.now < ends {
+            if processes.allSatisfy({ !$0.isRunning }) { return }
+            usleep(20_000)
+        }
+        for process in processes where process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+    }
+
+    /// Starts Hermes's gateway when it is installed but not running. Whether the command
+    /// itself says it became ready; output is for its own log, not for the app to parse.
+    public static func ensureGateway(command: URL, timeout: Duration = .seconds(90)) async -> Bool {
+        let process = Process()
+        process.executableURL = command
+        process.arguments = ["gateway", "ensure", "--json", "--timeout", "60"]
+        var environment = ProcessInfo.processInfo.environment
+        let home = environment["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(home)/.local/bin"
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        ensureRegistry.add(process)
+        defer { ensureRegistry.remove(process) }
+        let ends = ContinuousClock.now + timeout
+        // Once the caller has been cancelled `Task.sleep` returns at once, so the grace
+        // and the wait for exit are synchronous: cancellation must never leave the child.
+        func endAndWait() {
+            process.terminate()
+            let killAfter = ContinuousClock.now + .seconds(3)
+            while process.isRunning, ContinuousClock.now < killAfter {
+                usleep(20_000)
+            }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            while process.isRunning { usleep(10_000) }
+        }
+        while process.isRunning {
+            if Task.isCancelled || ContinuousClock.now >= ends {
+                endAndWait()
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return process.terminationStatus == 0
+    }
+
     private enum Said: Sendable {
         case line(String)
         case end
