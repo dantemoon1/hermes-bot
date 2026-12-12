@@ -28,7 +28,7 @@ public struct SignedIn: Sendable, Equatable, CustomStringConvertible, CustomDebu
 /// Signing in to a gateway with a username and password, as Hermes's own desktop app
 /// does (its "native" sign-in), without a browser.
 ///
-/// The password is sent once, to the address the person chose, and never kept. What
+/// The password is sent once, to the address the person chose. What
 /// comes back is a pair of tokens: one that opens the gateway for some hours, and one
 /// that is exchanged for a new pair when that runs out.
 public enum GatewaySignIn {

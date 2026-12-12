@@ -2,6 +2,8 @@ import Foundation
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// Connecting a provider on a gateway that has none, against the pretend gateway.
 @MainActor
@@ -11,7 +13,7 @@ struct ProviderSetupTests {
         var value = false
     }
 
-    private func open(_ pretend: SendingTests.Pretend, store: GatewayStore? = nil) async -> RosterModel {
+    private func open(_ pretend: Pretend, store: GatewayStore? = nil) async -> RosterModel {
         let roster = RosterModel(gateway: (pretend.address, "demo"), store: store)
         await roster.load()
         return roster
@@ -26,7 +28,7 @@ struct ProviderSetupTests {
         })
     }
 
-    private func status(_ pretend: SendingTests.Pretend) async throws -> [String: Any] {
+    private func status(_ pretend: Pretend) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://\(pretend.address)/api/status")!)
         request.setValue("demo", forHTTPHeaderField: "X-Hermes-Session-Token")
         let (data, _) = try await URLSession.shared.data(for: request)
@@ -35,22 +37,22 @@ struct ProviderSetupTests {
 
     /// A poll made outside the roster, as the browser finishing the sign-in would leave
     /// the session ready before this app had asked about it.
-    private func directPoll(_ pretend: SendingTests.Pretend, provider: String, session: String) async throws {
+    private func directPoll(_ pretend: Pretend, provider: String, session: String) async throws {
         var request = URLRequest(url: URL(string: "http://\(pretend.address)/api/providers/oauth/\(provider)/poll/\(session)?wait=0")!)
         request.setValue("demo", forHTTPHeaderField: "X-Hermes-Session-Token")
         _ = try await URLSession.shared.data(for: request)
     }
 
-    private func hold(_ pretend: SendingTests.Pretend, _ what: String) async throws {
+    private func hold(_ pretend: Pretend, _ what: String) async throws {
         _ = try await URLSession.shared.data(from: URL(string: "http://\(pretend.address)/api/hold-\(what)")!)
     }
 
-    private func release(_ pretend: SendingTests.Pretend, _ what: String) async throws {
+    private func release(_ pretend: Pretend, _ what: String) async throws {
         _ = try await URLSession.shared.data(from: URL(string: "http://\(pretend.address)/api/release-\(what)")!)
     }
 
     @Test func aGatewayWithoutAProviderAsksOnceAndSkipOrForgettingEndsThat() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let (store, cleanUp) = isolatedStore()
         defer { cleanUp() }
         let forgotten = await open(pretend, store: store)
@@ -67,14 +69,14 @@ struct ProviderSetupTests {
         #expect(!roster.needsProvider)
         #expect(!roster.providerUnsettled)
 
-        let ordinary = try await SendingTests.Pretend()
+        let ordinary = try await Pretend()
         let other = await open(ordinary)
         #expect(!other.needsProvider)
         #expect(!other.providerUnsettled)
     }
 
     @Test func botsAreNeverPublishedWithTheProviderQuestionNeitherOpenNorAnswered() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         let flashed = Flag()
         roster.botsPublishedForTests = { [weak roster] in
@@ -88,7 +90,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aSlowProviderAnswerHoldsTheWindowOnlyForTheCap() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "provider-slow")
+        let pretend = try await Pretend(whenBusy: "provider-slow")
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         let loading = Task { await roster.load() }
 
@@ -114,7 +116,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aRefusedKeySavesNothingAndAGoodKeyConnectsTheMainBot() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         let providers = try await roster.setupProviders()
         let openrouter = try #require(providers.first { $0.id == "openrouter" })
@@ -134,7 +136,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aKeyThatCannotBeCheckedIsStillSaved() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         let openai = try #require(await roster.setupProviders().first { $0.id == "openai" })
         #expect(try await roster.connectProviderKey("not-checked", provider: openai) == .saved(checked: false))
@@ -142,7 +144,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aDeviceCodeSignInApprovesAndTheMainBotGetsItsModel() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         let providers = try await roster.setupProviders()
         #expect(providers.map(\.id) == ["nous", "anthropic-oauth", "openrouter", "anthropic", "openai"])
@@ -164,7 +166,7 @@ struct ProviderSetupTests {
 
 
     @Test func aPastedCodeSignInResolvesTheProviderSlugAndConnectsTheMainBot() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         let claude = try #require(await roster.setupProviders().first { $0.id == "anthropic-oauth" })
         let start = try await roster.startProviderSignIn(claude.id)
@@ -179,7 +181,7 @@ struct ProviderSetupTests {
     }
 
     @Test func providerApprovalWithoutAModelReadsTheProviderBack() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         let claude = try #require(await roster.setupProviders().first { $0.id == "anthropic-oauth" })
         let start = try await roster.startProviderSignIn(claude.id)
@@ -191,7 +193,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aGatewayLeftDuringKeyValidationNeverGetsTheKey() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "validate-slow")
+        let pretend = try await Pretend(whenBusy: "validate-slow")
         let (store, cleanUp) = isolatedStore()
         defer { cleanUp() }
         let roster = await open(pretend, store: store)
@@ -206,8 +208,8 @@ struct ProviderSetupTests {
 
 
     @Test func aSignInApprovalOrCancelAfterLeavingItsGatewayNeverReachesTheNewOne() async throws {
-        let first = try await SendingTests.Pretend(whenBusy: "no-provider")
-        let second = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let first = try await Pretend(whenBusy: "no-provider")
+        let second = try await Pretend(whenBusy: "no-provider")
         let (store, cleanUp) = isolatedStore()
         defer { cleanUp() }
         let roster = await open(first, store: store)
@@ -229,7 +231,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aKeyForTheMainBotsOwnProviderLeavesItsModelAlone() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-key-northwind")
+        let pretend = try await Pretend(whenBusy: "no-provider-key-northwind")
         let roster = await open(pretend)
         let northwind = try #require(await roster.setupProviders().first { $0.id == "northwind" })
         #expect(roster.mainBot?.provider == "northwind")
@@ -241,7 +243,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aCostlyModelAnsweredConfirmRequiredIsRetriedWithConfirmation() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-costly-key")
+        let pretend = try await Pretend(whenBusy: "no-provider-costly-key")
         let roster = await open(pretend)
         let northwind = try #require(await roster.setupProviders().first { $0.id == "northwind" })
         #expect(roster.mainBot?.provider == "lumen")
@@ -254,7 +256,7 @@ struct ProviderSetupTests {
 
 
     @Test func cancellingASignInDuringApprovalStopsBeforeTheModelSave() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-model-options-slow")
+        let pretend = try await Pretend(whenBusy: "no-provider-model-options-slow")
         let roster = await open(pretend)
         let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
         let start = try await roster.startProviderSignIn(nous.id)
@@ -274,7 +276,7 @@ struct ProviderSetupTests {
     }
 
     @Test func twoApprovalsForOneSessionSaveTheModelOnce() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-model-options-slow")
+        let pretend = try await Pretend(whenBusy: "no-provider-model-options-slow")
         let roster = await open(pretend)
         let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
         let start = try await roster.startProviderSignIn(nous.id)
@@ -294,7 +296,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aSignInStatusStillAnswersWhileItsApprovalIsInFlight() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-model-options-slow")
+        let pretend = try await Pretend(whenBusy: "no-provider-model-options-slow")
         let roster = await open(pretend)
         let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
         let start = try await roster.startProviderSignIn(nous.id)
@@ -309,7 +311,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aKeySaveWaitsForTheSettingsProviderStatus() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-provider-status-slow")
+        let pretend = try await Pretend(whenBusy: "no-provider-provider-status-slow")
         let roster = await open(pretend)
         let openrouter = try #require(await roster.setupProviders().first { $0.id == "openrouter" })
         roster.addProvider()
@@ -322,7 +324,7 @@ struct ProviderSetupTests {
 
 
     @Test func cancellingASignInStopsAQueuedModelSave() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-settings-write-held")
+        let pretend = try await Pretend(whenBusy: "no-provider-settings-write-held")
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         let before = try #require(try await status(pretend)["profiles_configured"] as? Int)
@@ -353,8 +355,8 @@ struct ProviderSetupTests {
     }
 
     @Test func anOldGatewayApprovalLeavesTheNewGatewaysSameSessionAlone() async throws {
-        let first = try await SendingTests.Pretend(whenBusy: "no-provider-model-options-gated")
-        let second = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let first = try await Pretend(whenBusy: "no-provider-model-options-gated")
+        let second = try await Pretend(whenBusy: "no-provider")
         let (store, cleanUp) = isolatedStore()
         defer { cleanUp() }
         let roster = await open(first, store: store)
@@ -387,13 +389,13 @@ struct ProviderSetupTests {
     }
 
     @Test func leavingAPendingSignInCancelsItAndForgetsItsBinding() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
         let start = try await roster.startProviderSignIn(nous.id)
         let session = start.session
 
-        await roster.leaveProviderSignIn(provider: nous.id, session: session)
+        #expect(await roster.leaveProviderSignIn(provider: nous.id, session: session) == false)
 
         #expect(try await status(pretend)["oauth_ended"] as? [String] == [session])
         await #expect(throws: CancellationError.self) {
@@ -404,7 +406,7 @@ struct ProviderSetupTests {
     }
 
     @Test func leavingAnApprovedSignInTakesUpItsApproval() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
         let start = try await roster.startProviderSignIn(nous.id)
@@ -412,7 +414,7 @@ struct ProviderSetupTests {
         try await directPoll(pretend, provider: nous.id, session: session)
         let configuredBefore = try #require(try await status(pretend)["profiles_configured"] as? Int)
 
-        await roster.leaveProviderSignIn(provider: nous.id, session: session)
+        #expect(await roster.leaveProviderSignIn(provider: nous.id, session: session))
 
         #expect(try await status(pretend)["profiles_configured"] as? Int == configuredBefore + 1)
         #expect(roster.mainBot?.provider == "nous")
@@ -421,7 +423,7 @@ struct ProviderSetupTests {
     }
 
     @Test func leavingWhileAnApprovalIsInFlightNeitherCancelsNorStopsIt() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider-model-options-gated")
+        let pretend = try await Pretend(whenBusy: "no-provider-model-options-gated")
         let roster = await open(pretend)
         let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
         let start = try await roster.startProviderSignIn(nous.id)
@@ -438,7 +440,7 @@ struct ProviderSetupTests {
         }
         try #require(Date.now < deadline)
 
-        await roster.leaveProviderSignIn(provider: nous.id, session: session)
+        #expect(await roster.leaveProviderSignIn(provider: nous.id, session: session))
 
         #expect(try await status(pretend)["oauth_ended"] as? [String] == [])
         try await release(pretend, "model-options")
@@ -448,24 +450,125 @@ struct ProviderSetupTests {
         #expect(roster.mainBot?.model == "nous-hermes")
     }
 
+    /// Back's last look is answered "pending" while the poll, a moment later, takes up the
+    /// approval: leaving sees the approval under way and leaves it alone, rather than
+    /// cancelling the sign-in and taking the binding the approval needs to give the model.
+    @Test func anApprovalBegunWhileLeavingAsksIsNeitherCancelledNorStopped() async throws {
+        let pretend = try await Pretend(whenBusy: "no-provider-model-options-gated")
+        let roster = await open(pretend)
+        let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
+        let session = try await roster.startProviderSignIn(nous.id).session
+        try await hold(pretend, "model-options")
+
+        let leaving = Task { await roster.leaveProviderSignIn(provider: nous.id, session: session) }
+        // Leaving asks the gateway (its first poll, so "pending"); the approval begins meanwhile
+        // and waits on the models while leaving decides.
+        await Task.yield()
+        let approval = Task { await roster.providerSignInApproved(provider: nous.id, model: "nous-hermes", session: session) }
+
+        #expect(await leaving.value)
+        // The browser's approval lands on the gateway (its second poll), then the models come.
+        try await directPoll(pretend, provider: nous.id, session: session)
+        try await release(pretend, "model-options")
+        await approval.value
+        #expect(try await status(pretend)["oauth_ended"] as? [String] == [])
+        #expect(roster.mainBot?.provider == "nous")
+        #expect(roster.mainBot?.model == "nous-hermes")
+    }
+
+    /// A sign-in still waiting when its gateway is left is ended there, since nothing will
+    /// take it up now, and nothing of it reaches the new gateway.
+    @Test func aSignInStillWaitingIsCancelledOnTheGatewayLeft() async throws {
+        let first = try await Pretend(whenBusy: "no-provider")
+        let second = try await Pretend(whenBusy: "no-provider")
+        let (store, cleanUp) = isolatedStore()
+        defer { cleanUp() }
+        let roster = await open(first, store: store)
+        let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
+        let session = try await roster.startProviderSignIn(nous.id).session
+
+        #expect(await roster.connect(address: second.address, token: "demo") == nil)
+        let deadline = Date.now.addingTimeInterval(5)
+        while (try await status(first)["oauth_ended"] as? [String]) != [session] {
+            try #require(Date.now < deadline, "The sign-in was not cancelled on the gateway left")
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try await status(second)["oauth_ended"] as? [String] == [])
+    }
+
+    /// The same for Hermes on this Mac, whose every request needs a pass from its helper:
+    /// the helper is stopped only once the sign-in has been ended there.
+    @Test func aSignInWaitingOnThisMacIsCancelledThereWhenItIsLeft() async throws {
+        let local = try await Pretend(whenBusy: "tickets-no-provider")
+        let remote = try await Pretend()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hermes-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let script = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Tools/fake-hermes.py")
+        let command = folder.appendingPathComponent("hermes")
+        try Data("#!/bin/sh\nexec /usr/bin/env python3 '\(script.path)' 'http://\(local.address)' \"$@\"\n".utf8).write(to: command)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+        let (store, cleanUp) = isolatedStore()
+        defer { cleanUp() }
+        let roster = RosterModel(store: store, readsEnvironment: false, hermesCommand: command)
+        #expect(await roster.connectToThisMac() == nil)
+        let nous = try #require(await roster.setupProviders().first { $0.id == "nous" })
+        let session = try await roster.startProviderSignIn(nous.id).session
+
+        #expect(await roster.connect(address: remote.address, token: "demo") == nil)
+        let deadline = Date.now.addingTimeInterval(5)
+        while (try await status(local)["oauth_ended"] as? [String]) != [session] {
+            try #require(Date.now < deadline, "The sign-in was not cancelled on this Mac")
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    /// A sign-in ended on the gateway's side (by another app, or let go of there) answers the
+    /// step's poll as cancelled, which ends the step's waiting with words of its own, as a
+    /// failure or running out does. (The Mac's step once took no notice of it and sat waiting.)
+    @Test func aSignInCancelledOnTheGatewayEndsTheWaitWithWordsOfItsOwn() async throws {
+        let pretend = try await Pretend(whenBusy: "no-provider")
+        let roster = await open(pretend)
+        let claude = try #require(await roster.setupProviders().first { $0.id == "anthropic-oauth" })
+        let session = try await roster.startProviderSignIn(claude.id).session
+        #expect(try await roster.providerSignInStatus(claude.id, session: session, wait: .zero) == .pending)
+
+        var request = URLRequest(url: URL(string: "http://\(pretend.address)/api/providers/oauth/sessions/\(session)")!)
+        request.httpMethod = "DELETE"
+        request.setValue("demo", forHTTPHeaderField: "X-Hermes-Session-Token")
+        _ = try await URLSession.shared.data(for: request)
+
+        let status = try await roster.providerSignInStatus(claude.id, session: session, wait: .zero)
+        #expect(status == .cancelled)
+        #expect(status.unfinished == "That sign-in was cancelled. Try again.")
+        // Every other ending says something too; only waiting and approval say nothing.
+        #expect(SignInStatus.expired.unfinished == "That sign-in ran out. Try again.")
+        #expect(SignInStatus.failed(nil).unfinished == "That sign-in didn't finish. Try again.")
+        #expect(SignInStatus.failed("Claude did not accept that code.").unfinished == "Claude did not accept that code.")
+        #expect(SignInStatus.pending.unfinished == nil)
+        #expect(SignInStatus.approved(model: nil).unfinished == nil)
+    }
+
     @Test func secretRedactionRemovesEveryOccurrence() {
         #expect(redactingSecrets("bad abc middle abc end", secrets: ["abc", ""]) == "bad ••• middle ••• end")
     }
 
     @Test func settingsCanOfferAProviderOnlyOnceTheGatewayAnswers() async throws {
-        let ordinary = try await SendingTests.Pretend()
+        let ordinary = try await Pretend()
         let roster = await open(ordinary)
         #expect(roster.canAddProvider)
         #expect(!roster.needsProvider)
 
-        let unsupported = try await SendingTests.Pretend(whenBusy: "provider-unsupported")
+        let unsupported = try await Pretend(whenBusy: "provider-unsupported")
         let old = await open(unsupported)
         #expect(!old.canAddProvider)
         #expect(!old.needsProvider)
     }
 
     @Test func addingFromSettingsCanBeCancelledAndOpenedAgain() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
 
         roster.addProvider()
@@ -480,7 +583,7 @@ struct ProviderSetupTests {
         #expect(roster.needsProvider)
         #expect(roster.providerAddedFromSettings)
 
-        let unsupported = try await SendingTests.Pretend(whenBusy: "provider-unsupported")
+        let unsupported = try await Pretend(whenBusy: "provider-unsupported")
         let old = await open(unsupported)
         old.addProvider()
         #expect(!old.needsProvider)
@@ -488,7 +591,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aSecondProviderLeavesTheMainBotOnItsModel() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         #expect(main.provider == "northwind")
@@ -505,7 +608,7 @@ struct ProviderSetupTests {
     }
 
     @Test func aFreshInstallAsksForAProviderAndConnectingGivesTheMainBotItsModel() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "fresh-install")
+        let pretend = try await Pretend(whenBusy: "fresh-install")
         let roster = await open(pretend)
         #expect(roster.needsProvider)
         #expect(roster.canAddProvider)
@@ -517,7 +620,7 @@ struct ProviderSetupTests {
     }
 
     @Test func afterSkipSettingsCanStillAddTheFirstProviderAndGiveTheMainBotItsModel() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-provider")
+        let pretend = try await Pretend(whenBusy: "no-provider")
         let roster = await open(pretend)
         #expect(roster.needsProvider)
         roster.skipProvider()

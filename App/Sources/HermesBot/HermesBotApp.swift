@@ -1,11 +1,12 @@
 import AppKit
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
 
 @main
 struct HermesBotApp: App {
-    @State private var roster = RosterModel(alerts: .live())
+    @State private var roster = RosterModel(alerts: .live(), synced: .forApp())
     @State private var panel: Panel?
     @State private var showsDetails = false
     @AppStorage(Appearance.key) private var appearance = Appearance.system
@@ -14,6 +15,7 @@ struct HermesBotApp: App {
     /// The Chats sidebar hidden (⌘B), kept on this Mac separately from Bots.
     @AppStorage("hideChatsSidebar") private var isChatsSidebarHidden = false
     @AppStorage(TextZoom.key) private var zoom = 1.0
+    @AppStorage(AppIconChoice.key) private var appIcon = AppIconChoice.automatic
     private let updates = Updates.shared
     @Environment(\.openWindow) private var openWindow
 
@@ -24,19 +26,46 @@ struct HermesBotApp: App {
         if let flag = arguments.firstIndex(of: "--write-icon"), arguments.indices.contains(flag + 1) {
             exit(AppIconWriter.write(to: URL(fileURLWithPath: arguments[flag + 1])) ? 0 : 1)
         }
+        // `--write-layered-icon <folder>.icon` writes the Mac's layered icon, light, dark and
+        // tinted, as an Icon Composer document for `actool`.
+        if let flag = arguments.firstIndex(of: "--write-layered-icon"), arguments.indices.contains(flag + 1) {
+            exit(AppIconWriter.writeLayered(to: URL(fileURLWithPath: arguments[flag + 1])) ? 0 : 1)
+        }
+        // `--write-ios-icons <Assets.xcassets>` draws the iPhone app's icons, light, dark and
+        // tinted, each Hermie on a square iOS rounds itself, into its app icon and the
+        // alternate icons a person may choose.
+        if let flag = arguments.firstIndex(of: "--write-ios-icons"), arguments.indices.contains(flag + 1) {
+            exit(AppIconWriter.writePhone(catalog: URL(fileURLWithPath: arguments[flag + 1])) ? 0 : 1)
+        }
+        // `--write-faces <folder>` draws each thing a working face does, frame by frame.
+        if let flag = arguments.firstIndex(of: "--write-faces"), arguments.indices.contains(flag + 1) {
+            exit(FaceWriter.write(to: URL(fileURLWithPath: arguments[flag + 1])) ? 0 : 1)
+        }
+        // `--check-sync` says whether this copy may use iCloud Keychain, for the script that
+        // makes the app bundle. It reads only whether anything of ours is there.
+        if arguments.contains("--check-sync") {
+            let works = SyncedKeychain.forApp() != nil
+            print(works ? "iCloud Keychain: on" : "iCloud Keychain: off")
+            exit(works ? 0 : 1)
+        }
         // Single-window app: prevent macOS from adding a conflicting "Show Next Tab (⌃⇥)" menu item.
         NSWindow.allowsAutomaticWindowTabbing = false
         // Needed while the app runs unbundled from `swift run`.
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate()
+        DockIcon.show(DockIcon.chosen)
+        LitDelete.start()
+        ChatModel.personSent = { StarPrompt.shared.messageSent() }
     }
 
     var body: some Scene {
         // One window: the roster and its connection belong to it.
-        Window("Hermes Bot", id: "main") {
+        Window("Hermie", id: "main") {
             Group {
                 if CommandLine.arguments.contains("--avatars") {
                     AvatarGallery()
+                } else if CommandLine.arguments.contains("--faces") {
+                    FaceGallery()
                 } else {
                     MainWindow(
                         roster: roster,
@@ -47,11 +76,19 @@ struct HermesBotApp: App {
                     )
                         .task {
                             // For screenshots in development: HERMES_BOT_SHOW=details opens the
-                            // details pane once things have loaded, =newgroup the New Group sheet,
+                            // details pane once things have loaded (=faces with its faces to pick),
+                            // =newgroup the New Group sheet, =rail the bots' rail for this run only,
                             // =settings Settings, and =provider the provider step from Settings.
                             guard let wanted = ProcessInfo.processInfo.environment["HERMES_BOT_SHOW"] else { return }
                             try? await Task.sleep(for: .seconds(3))
-                            if wanted == "details" { showsDetails = true }
+                            if wanted == "details" || wanted == "faces" { showsDetails = true }
+                            if wanted == "rail" {
+                                let was = isBotsCompact
+                                isBotsCompact = true
+                                // Put back as it was once the screenshot has had time.
+                                try? await Task.sleep(for: .seconds(4))
+                                isBotsCompact = was
+                            }
                             if wanted == "newgroup" { panel = .newGroup }
                             if wanted == "settings" { panel = .settings }
                             if wanted == "provider" { roster.addProvider() }
@@ -76,6 +113,8 @@ struct HermesBotApp: App {
                         }
                 }
             }
+            // The Dock's icon follows a choice made in Settings at once.
+            .onChange(of: appIcon) { DockIcon.show(appIcon) }
             // For screenshots in both appearances without changing the system setting.
             .preferredColorScheme(
                 CommandLine.arguments.contains("--light") ? .light
@@ -96,7 +135,7 @@ struct HermesBotApp: App {
                     .disabled(roster.setupCoversWindow || roster.isMakingBot)
             }
             CommandGroup(after: .textEditing) {
-                // Again to close it, as in the reference.
+                // Again to close it.
                 Button("Search…") { panel = panel == .search ? nil : .search }
                     .keyboardShortcut("k")
                     .disabled(roster.setupCoversWindow || roster.isMakingBot)
@@ -131,7 +170,7 @@ struct HermesBotApp: App {
                 Button(sidebarToggleTitle) { toggleSidebar() }
                     .keyboardShortcut("b")
                     // Not while a Bots roster that could not be read is held open.
-                    .disabled(!canMove || (roster.appMode == .bots && rosterFailed))
+                    .disabled(!canMove || (roster.appMode == .bots && rosterFailed) || roster.isToSignInAgain)
                 Button(showsDetails ? "Hide Details" : "Show Details") { showsDetails.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .shift])
                     // A group chat has details too, though it is no bot's or chat's target.
@@ -225,7 +264,7 @@ struct MainWindow: View {
 
     var body: some View {
         let theme = Theme(scheme)
-        if roster.phase == .needsSetup {
+        if roster.showsSetup {
             SetupView(roster: roster)
                 .ignoresSafeArea()
                 // Settings belongs to a gateway; it must not reappear over the next one.
@@ -243,7 +282,7 @@ struct MainWindow: View {
         } else {
             main(theme)
                 .overlay {
-                    if roster.providerUnsettled {
+                    if roster.isSettlingIn {
                         theme.canvas
                             .ignoresSafeArea()
                             .overlay { ProgressView().controlSize(.small) }
@@ -369,8 +408,8 @@ struct MainWindow: View {
                     if let modeSwitchWatch { NSEvent.removeMonitor(modeSwitchWatch) }
                     modeSwitchWatch = nil
                 }
-                // The reference's other way to search, and its ways between bots, kept off
-                // the menus as the reference keeps them. Not there at all under a panel, so
+                // The other way to search, and the ways between bots, kept off
+                // the menus. Not there at all under a panel, so
                 // its fields have the keys (⌥↑ moves the caret there).
                 .background { if panel == nil && !roster.setupCoversWindow { keys } }
         }
@@ -445,14 +484,16 @@ struct MainWindow: View {
     }
 
     private var hidesChatsSidebar: Bool {
-        roster.appMode == .chats && isChatsSidebarHidden
+        roster.appMode == .chats && isChatsSidebarHidden && !roster.isToSignInAgain
     }
 
     /// Whether the chat on screen can be seen: the app in front, with a window of its own
     /// showing. Asked a moment later, once the system has finished what it was announcing.
     private func look() {
         Task { @MainActor in
+            let was = roster.isLookedAt
             roster.isLookedAt = NSApp.isActive && NSApp.windows.contains { $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized }
+            if roster.isLookedAt, !was { roster.cameToFront() }
         }
     }
 
@@ -497,7 +538,8 @@ struct MainWindow: View {
 
     private func main(_ theme: Theme) -> some View {
         HStack(spacing: 0) {
-            if roster.appMode == .bots {
+            // Where the person is to sign in again, whichever list was up says so.
+            if roster.appMode == .bots || roster.isToSignInAgain {
                 RosterView(
                     roster: roster, openSettings: { panel = .settings }, newBot: { panel = .newBot }, search: { panel = .search },
                     rename: { bot in
@@ -725,8 +767,7 @@ struct MainWindow: View {
 struct BotPill: View {
     let bot: Bot
     let look: AvatarLook
-    /// Under the pointer it lightens and opens out to show where it leads, as the
-    /// reference's does.
+    /// Under the pointer it lightens and opens out to show where it leads.
     var isHovered = false
     @Environment(\.colorScheme) private var scheme
 

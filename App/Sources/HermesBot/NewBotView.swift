@@ -1,3 +1,4 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -8,7 +9,7 @@ struct NewBotView: View {
     let close: () -> Void
     @State private var name = ""
     @State private var look = AvatarLook(
-        shape: AvatarShape.allCases.randomElement() ?? .square,
+        shape: AvatarShape.crew.randomElement() ?? .square,
         color: AvatarColor.allCases.filter { $0 != .ink }.randomElement() ?? .green
     )
     @State private var problem: String?
@@ -70,7 +71,7 @@ struct NewBotView: View {
                     .onSubmit(create)
                     .frame(height: 36)
                     .padding(.horizontal, 12)
-                    // Level with the card, marked out by its edge alone, as in the reference.
+                    // Level with the card, marked out by its edge alone.
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(theme.hairline))
                     .padding(.top, 20)
 
@@ -167,16 +168,26 @@ struct FacePicker: View {
     @Binding var look: AvatarLook
     /// Smaller, to fit a narrow pane.
     var isCompact = false
+    /// The main bot's, which may be winged Hermie, first; no other bot's may.
+    var isMain = false
     @Environment(\.colorScheme) private var scheme
+
+    /// How large a winged face is drawn beside the others: so far his wings keep about
+    /// the room from the selection ring that the other faces keep (4 to 5 points).
+    static let wingedScale: CGFloat = 0.9
 
     var body: some View {
         let theme = Theme(scheme)
         VStack(spacing: isCompact ? 16 : 20) {
-            grid(AvatarShape.allCases, columns: 5, spacing: isCompact ? 10 : 14) { shape in
+            grid(isMain ? [.hermie] + AvatarShape.crew : AvatarShape.crew, columns: 5, spacing: isCompact ? 10 : 14) { shape in
                 choice(isChosen: look.shape == shape, label: shape.rawValue, ring: RoundedRectangle(cornerRadius: 10), gap: 4, theme) {
                     look.shape = shape
                 } content: {
-                    BotAvatar(AvatarLook(shape: shape, color: look.color), size: isCompact ? 30 : 36)
+                    let side: CGFloat = isCompact ? 30 : 36
+                    // Hermie's wings reach past where the other faces end, up into the ring's
+                    // corners, so he is drawn a little smaller in the same room.
+                    BotAvatar(AvatarLook(shape: shape, color: look.color), size: shape.hasWings ? side * Self.wingedScale : side)
+                        .frame(width: side, height: side)
                 }
             }
             .accessibilityElement(children: .contain)
@@ -194,7 +205,7 @@ struct FacePicker: View {
         }
     }
 
-    /// Rows of at most `columns`, each centred, as the reference wraps its choices.
+    /// Rows of at most `columns`, each centred.
     private func grid<Item: Hashable>(
         _ items: [Item], columns: Int, spacing: CGFloat, @ViewBuilder cell: @escaping (Item) -> some View
     ) -> some View {

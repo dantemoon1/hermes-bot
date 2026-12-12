@@ -88,6 +88,8 @@ public enum GatewayProbe: Sendable, Equatable {
         public let takesToken: Bool?
         /// The person asked for plain http themselves, by typing it or by having saved it.
         public var plainHTTPChosen = false
+        /// Which Hermes it is, by the id it gave itself. Nil on one too old to say.
+        public var installID: String?
     }
 
     /// Hermes's usual port, tried when the person typed none.
@@ -304,7 +306,8 @@ public enum GatewayProbe: Sendable, Equatable {
             }
             var takesToken: Bool?
             if case .array(let named)? = status["auth_providers"] { takesToken = named.contains(.string("session-token")) }
-            return .found(Found(endpoint: candidate, version: version, signInWays: ways, takesPassword: takesPassword, passwordProvider: passwordProvider, takesToken: takesToken, plainHTTPChosen: plainHTTPChosen && candidate.baseURL.scheme == "http"))
+            return .found(Found(endpoint: candidate, version: version, signInWays: ways, takesPassword: takesPassword, passwordProvider: passwordProvider, takesToken: takesToken, plainHTTPChosen: plainHTTPChosen && candidate.baseURL.scheme == "http",
+                installID: status["install_id"]?.stringValue.flatMap { InstallID.isOne($0) ? $0 : nil }))
         }
         return answered.map { .notHermes($0, tried: tried) } ?? .unreachable(tried: tried)
     }

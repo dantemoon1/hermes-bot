@@ -1,3 +1,4 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -14,13 +15,13 @@ struct DetailsPanel: View {
     /// The name as last asked for, so leaving the field and closing the pane ask once.
     @State private var asked: String
     @State private var look: AvatarLook
-    /// The face as last asked for, as `asked` is for the name.
-    @State private var askedLook: AvatarLook
+    /// The face as last asked for and the saves of it on their way, counted so only the
+    /// latest choice's answer changes what is shown.
+    @State private var lookSaves: ChoiceSaves<AvatarLook>
     /// Saves of the name and of the face still on their way.
     @State private var namesSaving = 0
     /// Counts renames asked for, to tell the latest from an earlier one for the same name.
     @State private var renames = 0
-    @State private var looksSaving = 0
     @State private var isPickingFace = false
     @State private var isOverFace = false
     @State private var isOverName = false
@@ -97,9 +98,11 @@ struct DetailsPanel: View {
         _name = State(initialValue: bot.title)
         _asked = State(initialValue: bot.title)
         _look = State(initialValue: roster.look(for: bot))
-        _askedLook = State(initialValue: roster.look(for: bot))
+        _lookSaves = State(initialValue: ChoiceSaves(roster.look(for: bot)))
         _about = State(initialValue: bot.description)
         _askedAbout = State(initialValue: bot.description)
+        // For screenshots in development: HERMES_BOT_SHOW=faces opens the pane with its faces.
+        _isPickingFace = State(initialValue: ProcessInfo.processInfo.environment["HERMES_BOT_SHOW"] == "faces")
     }
 
     var body: some View {
@@ -107,7 +110,7 @@ struct DetailsPanel: View {
         ScrollView {
             VStack(spacing: 0) {
                 Button { withAnimation(.easeOut(duration: 0.2)) { isPickingFace.toggle() } } label: {
-                    BotAvatar(look, size: 64, isWorking: roster.isWorking(bot))
+                    BotAvatar(look, size: 64)
                         .avatarsFollowPointer()
                         .scaleEffect(isOverFace ? 1.05 : 1)
                         .animation(.easeOut(duration: 0.15), value: isOverFace)
@@ -168,7 +171,7 @@ struct DetailsPanel: View {
                 }
 
                 if isPickingFace {
-                    FacePicker(look: $look, isCompact: true)
+                    FacePicker(look: $look, isCompact: true, isMain: bot.isDefault)
                         .padding(.vertical, 16)
                         .frame(maxWidth: .infinity)
                         .background(theme.control, in: RoundedRectangle(cornerRadius: 12))
@@ -196,7 +199,7 @@ struct DetailsPanel: View {
                 card(theme) {
                     WhenHovered { isHovered in
                     Button {
-                        // As the reference does: the question goes in the composer, to send or
+                        // The question goes in the composer, to send or
                         // change. Words already there are the person's and stay.
                         roster.chat(for: bot).suggest("What's a routine and how do I set one up?")
                     } label: {
@@ -409,23 +412,18 @@ struct DetailsPanel: View {
         }
         .onChange(of: roster.look(for: bot)) { old, new in
             // The same for the face, as when a save begun before this pane opened lands.
-            if looksSaving == 0, look == old, askedLook == old { (look, askedLook) = (new, new) }
+            if let shown = lookSaves.heard(old, new, shown: look) { look = shown }
         }
         .onChange(of: look) {
-            guard look != askedLook else { return }
             let chosen = look
-            askedLook = chosen
-            looksSaving += 1
+            guard let this = lookSaves.choose(chosen) else { return }
             Task {
                 let trouble = await roster.update(bot, look: chosen)
-                looksSaving -= 1
-                // A newer choice is not put back because an older one failed.
-                guard askedLook == chosen else { return }
+                // A newer choice is not put back because an older one failed, even when it
+                // is the same face again; a refusal of the latest shows what the gateway holds.
+                guard let shown = lookSaves.settle(this, kept: trouble == nil, held: roster.look(for: bot)) else { return }
                 problem = trouble
-                if trouble != nil {
-                    askedLook = roster.look(for: bot)
-                    look = askedLook
-                }
+                look = shown
             }
         }
     }
@@ -446,6 +444,8 @@ struct DetailsPanel: View {
         Task {
             // Once the pane has slid in; a popover asked for sooner is not shown.
             try? await Task.sleep(for: .milliseconds(300))
+            // Not over a bot whose delete began, or a gateway that refused, meanwhile.
+            guard models != nil, !roster.cannotPickModel, !isGoing else { return }
             isPickingModel = true
         }
     }

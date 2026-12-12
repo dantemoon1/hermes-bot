@@ -229,10 +229,26 @@ extension GatewayClient {
         guard rows.isEmpty || !chats.isEmpty else {
             throw GatewayError.unexpectedReply(method: "sessions.list")
         }
-        let visible = chats.filter {
-            !$0.isHidden && !$0.isArchived && $0.title.trimmingCharacters(in: .whitespacesAndNewlines) != botChatTitle
-        }
+        let visible = chats.filter(Self.isShown)
         return visible.filter(\.isPinned) + visible.filter { !$0.isPinned }
+    }
+
+    private static func isShown(_ chat: RegularChat) -> Bool {
+        !chat.isHidden && !chat.isArchived && chat.title.trimmingCharacters(in: .whitespacesAndNewlines) != botChatTitle
+    }
+
+    /// One regular chat by its session, as it has since gone on (a chat that was compressed
+    /// goes on in another session). Nil where the gateway has none, or it is not one listed.
+    public func regularChat(_ sessionID: String, profile: String = "default") async throws -> RegularChat? {
+        let newest = try await sendHTTP(
+            "GET", "/api/sessions/\(Self.escapedSessionID(sessionID))/latest-descendant", query: ["profile": profile],
+            profile: profile, as: "sessions.latest_descendant")?["session_id"]?.stringValue ?? sessionID
+        guard let row = try await sendHTTP(
+            "GET", "/api/sessions/\(Self.escapedSessionID(newest))", query: ["profile": profile],
+            profile: profile, as: "sessions.get")
+        else { return nil }
+        guard let chat = try? row.decode(RegularChat.self) else { throw GatewayError.unexpectedReply(method: "sessions.get") }
+        return Self.isShown(chat) && !RegularChat.excludedRegularSources.contains(chat.source) ? chat : nil
     }
 
     /// Searches regular conversations on `profile` via SQLite FTS5 + title/ID matching.

@@ -1,3 +1,4 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -36,18 +37,19 @@ struct ChatsSidebarView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                            Text(section.group.title)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(theme.secondaryText)
+                            SidebarHeading(section.group.title)
                                 .padding(.horizontal, 10)
                                 .padding(.top, index == 0 ? 4 : 14)
                                 .padding(.bottom, 5)
                             ForEach(section.chats) { chat in
                                 let target = ChatTarget(chat)
+                                let title = roster.rowTitle(for: chat)
+                                let preview = roster.rowPreview(for: chat)
+                                let waiting = roster.waitingText(for: target)
                                 ChatRow(
-                                    title: roster.rowTitle(for: chat),
-                                    preview: roster.rowPreview(for: chat),
-                                    waiting: roster.waitingText(for: target),
+                                    title: title,
+                                    preview: waiting != nil || !RosterModel.hidesDuplicatePreview(title: title, preview: preview) ? preview : nil,
+                                    waiting: waiting,
                                     isUnread: roster.showsDot(for: chat),
                                     isWorking: roster.isWorking(target),
                                     isSelected: roster.chatSelection == .chat(chat.id)
@@ -65,32 +67,9 @@ struct ChatsSidebarView: View {
                 }
             }
 
-            HStack(spacing: 4) {
-                WhenHovered { isHovered in
-                    Button(action: openSettings) {
-                        HStack(spacing: 10) {
-                            GatewayBadge()
-                            Text(roster.gatewayName ?? "Settings")
-                                .font(.system(size: 14))
-                                .foregroundStyle(theme.text)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 8)
-                        .frame(maxWidth: .infinity, minHeight: 46, maxHeight: 46)
-                        .background(theme.surface.opacity(isHovered ? 0.55 : 0), in: RoundedRectangle(cornerRadius: 10))
-                        .contentShape(Rectangle())
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(roster.gatewayName.map { "Settings, gateway \($0)" } ?? "Settings")
-                .help("Settings")
-
+            SidebarFooter(gateway: roster.gatewayName, openSettings: openSettings) {
                 ModeIconsToggle(roster: roster)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 58)
         }
         .frame(maxWidth: .infinity)
     }
@@ -136,7 +115,8 @@ struct ChatsSidebarView: View {
                     await roster.pinRegularChat(chat, !pinned)
                 }
             }
-            if roster.showsDot(for: chat) {
+            // By what was said, not by a question waiting, as for bots.
+            if chat.isUnread {
                 Button("Mark as Read", systemImage: "circlebadge") {
                     act("Couldn't mark \(title) as read") { await roster.markRegularChat(chat, unread: false) }
                 }
@@ -158,7 +138,7 @@ struct ChatsSidebarView: View {
                 act("Couldn't archive \(title)") { await roster.archiveRegularChat(chat) }
             }
             Divider()
-            Button("Delete", systemImage: "trash", role: .destructive) { delete(chat) }
+            DeleteItem { delete(chat) }
         }
     }
 
@@ -167,56 +147,5 @@ struct ChatsSidebarView: View {
             guard let problem = await change() else { return }
             report(what, problem.hasPrefix("Couldn't save that. ") ? String(problem.dropFirst("Couldn't save that. ".count)) : problem)
         }
-    }
-}
-
-private struct ChatRow: View {
-    let title: String
-    let preview: String
-    var waiting: String?
-    let isUnread: Bool
-    let isWorking: Bool
-    let isSelected: Bool
-    let select: () -> Void
-    @State private var isHovered = false
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let theme = Theme(scheme)
-        Button(action: select) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(theme.text)
-                    if waiting != nil || !RosterModel.hidesDuplicatePreview(title: title, preview: preview) {
-                        Text(preview)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(theme.secondaryText)
-                    }
-                }
-                .lineLimit(1)
-                Spacer(minLength: 0)
-                if isUnread {
-                    Circle().fill(theme.unread).frame(width: 8, height: 8)
-                        .padding(.trailing, 4)
-                        .accessibilityLabel(waiting == nil ? "Unread" : "Waiting for you")
-                } else if isWorking && waiting == nil {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .padding(.trailing, 2)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 52)
-            .background {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(theme.surface.opacity(isSelected ? 1 : isHovered ? 0.55 : 0))
-                    .animation(.easeOut(duration: 0.15), value: isHovered)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 10))
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
     }
 }

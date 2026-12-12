@@ -3,6 +3,7 @@
 
     python3 Tools/fake-gateway.py            # listens on 127.0.0.1:9119, token "demo"
     python3 Tools/fake-gateway.py 9120 queue # another port; a message to a busy bot waits its turn
+    python3 Tools/fake-gateway.py 9120 steers # the answer under way takes such a message in, as one turn
     python3 Tools/fake-gateway.py 9120 authority # chats go through the session authority
     python3 Tools/fake-gateway.py 9120 no-rewind # no undo and no reactions, as an older gateway
     python3 Tools/fake-gateway.py 9120 unsaved   # a description or soul is answered as not saved
@@ -15,8 +16,26 @@
                                                  # "groups-pages": their log comes one entry a page;
                                                  # "groups-unheard": nothing says when a group moves;
                                                  # "groups-more": a third group with a lead, files and a pause)
+    python3 Tools/fake-gateway.py 9149 no-revisions # an older gateway: no revisions of an app's notes and no id
+                                                 # of its own ("groups-no-revisions": with group chats too;
+                                                 # "groups-not-kept", "groups-no-edits": it keeps no notes)
     python3 Tools/fake-gateway.py 9149 botmessage # the main bot's chat holds messages from other bots near its
                                                  # end, stored as the person's (message_agent)
+    python3 Tools/fake-gateway.py 9174 push      # says it has the notifications plugin already ("push-hot": taken up
+                                                 # with no restart once installed; "push-none": takes no plugins;
+                                                 # "push-refused": will not install it; "push-lost": never comes
+                                                 # back from its restart; "push-stuck": the restart fails with
+                                                 # all else still answering; "push-foreground": one that never
+                                                 # says it is over; "push-no-relay": has the plugin, with no
+                                                 # relay to send to; "push-bare": the same, once installed;
+                                                 # "push-old", "push-old-hot", "push-old-refused",
+                                                 # "push-old-lost", "push-old-unproven",
+                                                 # "push-old-unloaded", "push-old-dropped", "push-old-live",
+                                                 # "push-old-installed", "push-old-unchanged", "push-ancient",
+                                                 # "push-ancient-hot", "push-ancient-mute", "push-ancient-nohub", "push-newer", "push-newer-off", "push-newer-later",
+                                                 # "push-newer-hidden", "push-unversioned": see PUSH_FIRST;
+                                                 # in any other mode it is put there by the app and Hermes is
+                                                 # gone for two seconds as it restarts)
     (in any mode, a message saying "ask me approve", "ask me clarify secret", … gets questions: see REQUESTS)
     HERMES_URL=127.0.0.1:9119 HERMES_TOKEN=demo swift run HermesBot
 
@@ -29,7 +48,8 @@ a chat, sending and stopping over the socket, slash commands (made-up readouts, 
 rewinding the chat, /btw answered on the side, /yolo; mode "no-commands" lists none, "commands-fail" fails to), and stored
 chat messages over HTTP. A message gets a canned reply, typed out slowly
 enough to watch; a message containing "slow" takes long enough to stop, and one containing
-"quick" skips the pauses. "late" makes it slow to say it has the message. "then a page" has a
+"quick" skips the pauses. "late" makes it slow to say it has the message, and "dawdle" slow to
+begin on one that waited its turn. "then a page" has a
 page in the chat talk to the bot after the answer (a hidden turn). Undo, Retry's cut and
 reactions are kept as the real gateway keeps them. A message sent while
 a bot is answering turns the answer to it, as the real gateway does by default, and every app with
@@ -69,6 +89,15 @@ OAUTH_SESSIONS = {}  # session id -> its flow, provider, polls and final state
 OAUTH_ENDED = []     # sessions cancelled, for tests
 MODEL_OPTIONS_READS = 0
 PROFILES_CONFIGURED = 0
+REFUSE_META = 0      # saves of our notes still to be refused, set by /api/refuse-next-meta
+NOTES = threading.Lock()  # held to read or change any bot's ui_meta and its revisions
+REVISIONS = {}       # bot -> app's key -> how many times it was written (_ui_meta_revisions)
+OVERTAKE = {}        # bot -> saves of its notes that another device gets in just ahead of, set by /api/overtake
+HIDDEN_GROUPS = set()  # rooms left out of groups.list, as ones another sign-in owns are; set by /api/hide-group, and put back with show=1
+REFUSE_ENDED = 0     # asks which rooms have ended still to be failed, set by /api/refuse-ended
+HIDDEN_BOTS = set()  # profiles left out of profiles.list, as ones it cannot read just now; set by /api/hide-bot
+OVERTAKEN = 0        # saves refused for their revision, for tests to read from /api/status
+INSTALL_ID = uuid.uuid4().hex  # hermes_cli/install_identity.py: one for each install, kept; here, for each run
 SAVED_KEY_PROVIDERS = []  # slugs model.save_key was called with, never the keys
 SETTINGS_WRITE_RELEASE = threading.Event()
 MODEL_OPTIONS_HOLD_ENABLED = threading.Event()
@@ -147,7 +176,7 @@ CHATS = {
     ),
     "chat-garden": chat(
         ("user", 0, "show me the bed layout", None),
-        ("assistant", 6, "Here is the layout I drew.\n\nMEDIA:/demo/beds.png\n\nAnd the planting calendar to print: MEDIA:/demo/planting calendar.pdf.\n\nThe old sketch is gone: MEDIA:/demo/missing.png", None),
+        ("assistant", 6, "Here is the layout I drew.\n\nMEDIA:/demo/beds.png\n\nAnd the planting calendar to print: MEDIA:/demo/planting calendar.pdf.\n\nThe new drip line running: MEDIA:/demo/watering.mp4\n\nThe old sketch is gone: MEDIA:/demo/missing.png", None),
         ("user", 600, "how did each bed do last year?", None),
         ("assistant", 5, "Here is the water each bed took, week by week:\n\n::preview{file=\"/demo/charts/water.html\"}\n\nAnd what each bed gave.\n\n::preview{file=\"/demo/yield.html\"}\n\nBed C had the tomatoes.", None),
         ("hidden", 40, "Sort the beds by yield", None),
@@ -235,7 +264,8 @@ def cut(chat_id, row_id, empty_ok, deep_ok):
 # Group chats (Hermes's hosted rooms), in the "groups" modes only: any other mode answers the
 # group calls as a gateway without them does. A message in a group is answered by each of its
 # bots in turn, or by those it names with an @; "ask me approve" has the first ask leave to run
-# a command, "fail" has the first one's turn fail, and "slow" makes each take five seconds.
+# a command (with "lingers", one still listed a while after it was answered), "fail" has the
+# first one's turn fail, and "slow" makes each take five seconds.
 GROUPS = {}       # room id -> room
 GROUP_LOGS = {}   # room id -> its events, oldest first
 GROUP_WORK = {}   # room id -> {"working", "member_activity", "pending_actions", "run"}
@@ -378,6 +408,8 @@ def run_group(room_id, user_event):
                                                 else {"command": "", "description": "do something", "request_id": request} if "blind" in text
                                                 else {"command": "rm -rf ~/garden/old-plans", "description": "delete the old plans", "request_id": request})}]
                 # Hermes names the choices of every request; "deny only" offers no leave.
+                if "lingers" in text:
+                    work["pending_actions"][0]["approval"]["lingers"] = True
                 work["pending_actions"][0]["approval"]["choices"] = ["deny"] if "deny only" in text else ["once", "deny"]
             tell_all_groups_changed(room_id)
             while work["pending_actions"]:
@@ -414,6 +446,12 @@ def run_group(room_id, user_event):
     tell_all_groups_changed(room_id)
 
 
+def linger_over(room_id, work, waiting):
+    with GROUPS_LOCK:
+        work["pending_actions"] = [a for a in work["pending_actions"] if a is not waiting]
+    tell_all_groups_changed(room_id)
+
+
 def seed_more_groups():
     """A group with everything a group's chat can hold: a lead, a routed message, files both
     ways and a discussion paused at its cap. For screenshots, in the "groups-more" mode."""
@@ -428,10 +466,11 @@ def seed_more_groups():
     coordinates = {"thread_id": "y1", "discussion_event_id": asked["event_id"]}
     group_event("room-yard", "room.assignment", gateway, {**coordinates, "task_id": "route-y1", "lead_member_id": "garden", "member_ids": ["trips"], "fallback": False})
     plan = group_file("watering-plan.pdf", "application/pdf", b"%PDF-1.4 pretend " * 900, "yard-garden")
+    clip = group_file("drip-line.mp4", "video/mp4", PRETEND_VIDEO, "yard-garden")
     layout = group_file("bed-layout.png", "image/png", pretend_png(92, 184, 122), "yard-garden")
     for profile, event_id, text, files in (
             ("trips", "yard-trips", "We leave Friday at 8, so anything on a timer has to be set Thursday night.", []),
-            ("garden", "yard-garden", "@trips noted. Bed C gets the morning drip timer; the plan is in the PDF.", [layout, plan])):
+            ("garden", "yard-garden", "@trips noted. Bed C gets the morning drip timer; the plan is in the PDF.", [layout, plan, clip])):
         payload = {"member_id": profile, "member_index": 0, "round_index": 0, "task_id": "seed-" + event_id, "turn_id": "seed-" + event_id, **coordinates, "text": text}
         if files:
             payload["attachments"] = files
@@ -457,6 +496,7 @@ def seed_groups():
 
 def group_call(self, frame, method, params):
     """One of the group calls, answered as Hermes's session authority answers them."""
+    global REFUSE_ENDED
     def refuse(code, message):
         self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": code, "message": message}})
     GROUP_SAID.append({"method": method, **{key: params.get(key) for key in ("room_id", "event_id", "name", "choice") if key in params}})
@@ -471,7 +511,11 @@ def group_call(self, frame, method, params):
                                                "groups.continue", "groups.attachment.upload", "groups.attachment.download"],
                                    "max_log_limit": 500, "seatable_profiles": sorted(row["name"] for row in BOTS)})
     if method == "groups.list":
-        rooms = [dict(room) for room in GROUPS.values() if not room.get("disbanded_at")]
+        if params.get("include_disbanded") is True and REFUSE_ENDED > 0:
+            REFUSE_ENDED -= 1
+            return refuse(5000, "the rooms could not be read")
+        rooms = [dict(room) for room in GROUPS.values() if room["room_id"] not in HIDDEN_GROUPS
+                 and (params.get("include_disbanded") is True or not room.get("disbanded_at"))]
         return self.result(frame, {"rooms": rooms, "next_offset": None})
     if method == "groups.create":
         members, name = params.get("members") or [], (params.get("name") or "").strip()
@@ -607,7 +651,11 @@ def group_call(self, frame, method, params):
             return refuse(4001, "room approval is no longer pending")
         with GROUPS_LOCK:
             work["denied"] = params["choice"] == "deny"
-            work["pending_actions"] = []
+            if waiting["approval"].get("lingers"):
+                # Answered, and listed still until Hermes next looks at what its bots wait for.
+                threading.Timer(1.5, linger_over, (room_id, work, waiting)).start()
+            else:
+                work["pending_actions"] = []
         tell_all_groups_changed(room_id)
         return self.result(frame, {"approved": True, "result": {}})
     return refuse(-32601, "unknown method")
@@ -642,6 +690,55 @@ def bot(name, title, chat_id, default=False, look=None):
     if last:
         row["canonical_session"] = {"id": chat_id, "title": "Bot Chat", "preview": last["content"][:80], "last_active": last["timestamp"], "message_count": len(rows)}
     return row
+
+
+def keeps_revisions():
+    return "no-revisions" not in BUSY_MODE
+
+
+def install_id():
+    # As get_install_id() in the real one: left out where there is none.
+    return {"install_id": INSTALL_ID} if keeps_revisions() else {}
+
+
+def listing():
+    """The answer to profiles.list, as it stands this moment."""
+    with NOTES:
+        rows = [dict(row, **({"ui_meta_revisions": REVISIONS.get(row["name"], {})} if keeps_revisions() else {})) for row in list(BOTS) if row["name"] not in HIDDEN_BOTS]
+        return json.loads(json.dumps({"profiles": rows, **install_id()}))
+
+
+def keep_notes(row, incoming, expected):
+    """Writes ui_meta as the real gateway does (_configure_ui_meta in tui_gateway/methods_profiles.py):
+    key by key, and only if every key still stands at the revision given. Answers `applied`."""
+    global OVERTAKEN
+    with NOTES:
+        revisions = REVISIONS.setdefault(row["name"], {})
+        if OVERTAKE.get(row["name"], 0) > 0:
+            # Another device read these notes when this app did, and saves its change first.
+            OVERTAKE[row["name"]] -= 1
+            theirs = dict(row["ui_meta"].get("hermes-bot") or {})
+            theirs["elsewhere"] = theirs.get("elsewhere", 0) + 1
+            row["ui_meta"]["hermes-bot"] = theirs
+            revisions["hermes-bot"] = revisions.get("hermes-bot", 0) + 1
+        if len(json.dumps(incoming)) > 65536:
+            return {"ui_meta": False}
+        conflicts = {}
+        if isinstance(expected, dict):
+            for key in incoming:
+                wanted, actual = expected.get(key), revisions.get(key, 0)
+                if type(wanted) is not int or wanted != actual:
+                    conflicts[key] = {"expected": wanted, "actual": actual}
+        if conflicts:
+            OVERTAKEN += 1
+            return {"ui_meta": False, "ui_meta_conflicts": conflicts, "ui_meta_revisions": {key: revisions.get(key, 0) for key in incoming}}
+        for key, value in incoming.items():
+            if value is None:
+                row["ui_meta"].pop(key, None)
+            else:
+                row["ui_meta"][key] = value
+            revisions[key] = revisions.get(key, 0) + 1
+        return {"ui_meta": True, "ui_meta_revisions": {key: revisions[key] for key in incoming}}
 
 
 BOTS = [
@@ -871,6 +968,9 @@ HELD = {}    # "authority" mode: where a held picture is -> its kind, until a me
 HELD_COUNT = iter(range(1, 1 << 30))  # names each held picture, never the same twice
 
 
+PRETEND_VIDEO = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pretend", "watering.mp4"), "rb").read()
+
+
 def picture(width, height):
     """A small made-up PNG: garden beds as coloured blocks on a pale ground."""
     import zlib
@@ -966,6 +1066,8 @@ def page(note="Kilograms by bed, last year."):
 FILES = {
     "/demo/beds.png": ("image/png", picture(340, 210)),
     "/demo/planting calendar.pdf": ("application/pdf", b"%PDF-1.4\n% a made-up file for the pretend gateway\n"),
+    # A made-up clip, drawn by Tools/make-pretend-video.swift.
+    "/demo/watering.mp4": ("video/mp4", PRETEND_VIDEO),
     "/demo/yield.html": page(),
     "/demo/charts/water.html": ("text/html", CHART_PAGE.encode()),
     "/demo/charts/lib/line.js": ("text/javascript", CHART_SCRIPT.encode()),
@@ -979,6 +1081,61 @@ SOCKET_PASSES = set()
 # a client that looks only for the bare name would not send it back.
 PKCE_COOKIE = "hermes_session_pkce_0123456789abcdef"
 SESSION_LASTS = 43200
+
+
+# The notifications plugin (Push/plugin), as the app finds it here. The keys are made up, those
+# of Push/tests/fixtures/sealed.json, and the relay is one run on this machine.
+PUSH = {"here": False, "installs": [], "restarts": 0, "gone_until": 0.0}
+# What any commit the app installs here is. Modes that start with the plugin have one version
+# on disk ("push-old…": 0.2.0, whose route reads the disk and says what the gateway runs, which the
+# app brings up to date; "push-ancient": 0.1.1, whose route says the version it was loaded as and
+# nothing of what runs; "push-newer": newer than the app; "push-unversioned": an early one that
+# says none). As in Hermes, a route mounted keeps the code it was mounted with until Hermes
+# restarts, and Hermes's inventory of plugins (`/api/dashboard/plugins/hub`) reads the disk,
+# turned off and hidden ones included ("push-ancient-nohub": it cannot be had).
+# "push-ancient-hot": the same, and the install is taken up at once. "push-ancient-mute": the same,
+# and the install's answer says nothing of whether it was taken up. "push-old-live": the install
+# says a restart is owed, and the plugin proves the gateway took it up all the same.
+# "push-old-unproven": the route cannot prove what the gateway runs. "push-old-unloaded": an
+# install Hermes reloads its plugins for, and this one then fails to load. "push-old-dropped": the
+# connection goes before an install is answered, and nothing is installed. "push-old-installed":
+# a newer one is on disk already, and Hermes has not restarted since. "push-old-unchanged": a
+# restart comes back with the gateway still running the old one. "push-newer-off" and
+# "push-newer-hidden": a newer one is on disk, turned off or hidden from the dashboard, and no
+# route answers. "push-newer-later": none at first, and a newer one turned off is there from the
+# third reading of the inventory on, as one put there while the person was being asked.
+# `/api/reboot` starts all of it again, as a host started again by other means
+# than the app.
+PUSH_NEXT = "0.3.0"
+PUSH_OUT_OF_SIGHT = ("push-newer-off", "push-newer-hidden", "push-newer-later")
+PUSH_FIRST = {"push": PUSH_NEXT, "push-no-relay": PUSH_NEXT, "push-old": "0.2.0", "push-old-hot": "0.2.0",
+              "push-old-refused": "0.2.0", "push-old-lost": "0.2.0", "push-old-unproven": "0.2.0",
+              "push-old-unloaded": "0.2.0", "push-old-dropped": "0.2.0", "push-old-installed": "0.2.0",
+              "push-old-unchanged": "0.2.0", "push-old-live": "0.2.0", "push-ancient": "0.1.1", "push-ancient-hot": "0.1.1", "push-ancient-mute": "0.1.1", "push-ancient-nohub": "0.1.1", "push-newer": "9.0.0", "push-newer-off": "9.0.0",
+              "push-newer-hidden": "9.0.0", "push-unversioned": ""}
+
+
+def push_plugin():
+    """The plugin as it stands here, set up from the mode the first time it is asked about:
+    whether a route answers (`here`), the version of its code, what is on disk (None: nothing)
+    and what the gateway runs."""
+    if "disk" not in PUSH:
+        if BUSY_MODE in PUSH_FIRST:
+            first = PUSH_FIRST[BUSY_MODE]
+            PUSH.update(here=BUSY_MODE not in PUSH_OUT_OF_SIGHT, disk=first, route=first, running=first)
+            if BUSY_MODE == "push-old-installed":
+                PUSH["disk"] = PUSH_NEXT
+        else:
+            PUSH.update(disk=None, route=None, running=None)
+    return PUSH
+
+
+def push_version(text):
+    return [int(part) for part in text.split(".")] if text else []
+
+
+PUSH_RELAY = os.environ.get("HERMES_PRETEND_RELAY", "http://127.0.0.1:9184")
+PUSH_KEYS = {"install_key": "0123456789abcdef" * 4, "preview_key": base64.b64encode(bytes(range(32))).decode()}
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -1013,7 +1170,7 @@ class Handler(socketserver.StreamRequestHandler):
             # gateway does for Hermes's own desktop app. "password" takes the token as well.
             ways = ["basic"] + (["session-token"] if BUSY_MODE == "password" else [])
             if url.path == "/api/status":
-                return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ways, "auth_flows": ["cookie", "native_pkce"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER})
+                return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ways, "auth_flows": ["cookie", "native_pkce"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, **install_id()})
             if url.path == "/api/auth/providers":
                 return self.reply(200, {"providers": [{"name": "basic", "display_name": "Username & Password", "supports_password": True}]})
             if url.path == "/auth/native/authorize":
@@ -1063,12 +1220,22 @@ class Handler(socketserver.StreamRequestHandler):
                     return self.reply(403, {"detail": "Forbidden"})
                 SOCKET_PASSES.discard(query["ticket"][0])
                 return self.socket(headers)
-            if url.path.startswith("/api/") and url.path != "/api/ws" and "authorization" in headers:
+            if url.path.startswith("/api/") and url.path not in ("/api/ws", "/api/end-sessions") and "authorization" in headers:
                 if not signed_in:
                     return self.reply(401, {"detail": "Unauthorized"})
                 return self.read(url, method=request[0], body=body)
-            if BUSY_MODE == "password-only":
+            if BUSY_MODE == "password-only" and url.path != "/api/end-sessions":
                 return self.reply(403 if url.path == "/api/ws" else 401, {"detail": "Unauthorized"})
+        if url.path == "/api/end-sessions":
+            # Every sign-in it has given is over, as when its password is changed.
+            REFRESH_TOKENS.clear()
+            ACCESS_TOKENS.clear()
+            for handler in list(SOCKETS):
+                try:
+                    handler.connection.shutdown(2)
+                except OSError:
+                    pass
+            return self.reply(200, {"ended": True})
         if url.path == "/api/drop":
             # Every app's socket is closed, as when the network goes for a moment; nothing
             # asked or said is forgotten.
@@ -1085,6 +1252,18 @@ class Handler(socketserver.StreamRequestHandler):
             return self.reply(200, {"status_down": STATUS_DOWN})
         if url.path == "/api/status" and STATUS_DOWN:
             return self.reply(503, {"detail": "Service Unavailable"})
+        if url.path == "/api/push-away":
+            # The plugin's route does not answer for now, as while Hermes's dashboard is back
+            # from a restart before it has mounted its plugins.
+            push_plugin()["here"] = False
+            return self.reply(200, {"away": True})
+        if url.path == "/api/reboot":
+            # The host started again by other means than the app: everything of Hermes runs
+            # what is on disk, and nothing restarted through the app is counted.
+            plugin = push_plugin()
+            plugin["route"] = plugin["running"] = plugin["disk"]
+            plugin["here"] = plugin["here"] or (plugin["disk"] is not None and BUSY_MODE not in PUSH_OUT_OF_SIGHT)
+            return self.reply(200, {"rebooted": True})
         if url.path == "/api/stale-resume":
             # The next opening of this chat is answered late: its turn's end comes first, then
             # a snapshot taken before that end, holding an approval another app has answered.
@@ -1143,6 +1322,27 @@ class Handler(socketserver.StreamRequestHandler):
             text = f"ask me {kind} quick" + (" short" if short else "")
             self.start_routine_ask(chat_id, row, text, push=push)
             return self.reply(200, {"started": True, "bot": bot_name, "chat_id": chat_id})
+        if url.path == "/api/refuse-next-meta":
+            # The next save of an app's notes is answered as not kept, as a real gateway can.
+            global REFUSE_META
+            REFUSE_META += 1
+            return self.reply(200, {"refusing": REFUSE_META})
+        if url.path == "/api/overtake":
+            # The next `n` saves of this bot's notes each find that another device saved first.
+            name = query.get("bot", ["default"])[0]
+            OVERTAKE[name] = int(query.get("n", ["1"])[0])
+            return self.reply(200, {"overtaking": OVERTAKE[name]})
+        if url.path == "/api/hide-group":
+            (HIDDEN_GROUPS.discard if query.get("show") else HIDDEN_GROUPS.add)(query.get("room", [""])[0])
+            return self.reply(200, {"hidden": sorted(HIDDEN_GROUPS)})
+        if url.path == "/api/refuse-ended":
+            # The next `n` asks for the rooms that have ended fail, as while a gateway is starting.
+            global REFUSE_ENDED
+            REFUSE_ENDED = int(query.get("n", ["1"])[0])
+            return self.reply(200, {"refusing": REFUSE_ENDED})
+        if url.path == "/api/hide-bot":
+            (HIDDEN_BOTS.discard if query.get("show") else HIDDEN_BOTS.add)(query.get("bot", [""])[0])
+            return self.reply(200, {"hidden": sorted(HIDDEN_BOTS)})
         if url.path == "/api/hold-model-options":
             MODEL_OPTIONS_HOLD_ENABLED.set()
             return self.reply(200, {"held": True})
@@ -1153,7 +1353,7 @@ class Handler(socketserver.StreamRequestHandler):
             MODEL_OPTIONS_RELEASE.set()
             return self.reply(200, {"released": True})
         if url.path == "/api/status":
-            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES, "group_sends": GROUP_SENDS, "saved_key_providers": SAVED_KEY_PROVIDERS, "provider_connected": PROVIDER_CONNECTED, "oauth_ended": OAUTH_ENDED, "model_options_reads": MODEL_OPTIONS_READS, "profiles_configured": PROFILES_CONFIGURED})
+            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "gateway_running": True, "push_installs": PUSH["installs"], "restarts": PUSH["restarts"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES, "group_sends": GROUP_SENDS, "saved_key_providers": SAVED_KEY_PROVIDERS, "provider_connected": PROVIDER_CONNECTED, "oauth_ended": OAUTH_ENDED, "model_options_reads": MODEL_OPTIONS_READS, "profiles_configured": PROFILES_CONFIGURED, "overtaken": OVERTAKEN, **install_id()})
         if url.path == "/api/auth/providers":
             # Like a real gateway that takes only a token: no ways of signing in are listed.
             return self.reply(200, {"providers": []})
@@ -1179,6 +1379,76 @@ class Handler(socketserver.StreamRequestHandler):
     def read(self, url, method="GET", body=None):
         """What an authorised HTTP read or session mutation gets."""
         parts = [unquote(part) for part in url.path.strip("/").split("/")]
+        if parts == ["api", "status"]:
+            return self.reply(200, {"version": VERSION, "gateway_running": True})
+        if parts == ["api", "plugins", "hermes-bot-push", "pairing"] and method == "GET":
+            plugin = push_plugin()
+            if time.time() < PUSH["gone_until"]:
+                return self.reply(503, {"detail": "Restarting"})
+            if BUSY_MODE == "push-no-relay" or (BUSY_MODE == "push-bare" and PUSH["here"]):
+                return self.reply(409, {"detail": "No relay is set for notifications."})
+            if not plugin["here"]:
+                return self.reply(404, {"detail": "Not found"})
+            # From 0.2.0 the route reads the disk, and says what the gateway runs where it can prove it.
+            if push_version(plugin["route"]) >= [0, 2, 0]:
+                said = {"plugin_version": plugin["disk"]}
+                if plugin["running"] and BUSY_MODE != "push-old-unproven":
+                    said["running_version"] = plugin["running"]
+            else:
+                said = {"plugin_version": plugin["route"]} if plugin["route"] else {}
+            return self.reply(200, {"relay_url": PUSH_RELAY, "payload_version": 1, **said, **PUSH_KEYS})
+        if parts == ["api", "dashboard", "plugins", "hub"] and method == "GET":
+            plugin = push_plugin()
+            PUSH["hub_reads"] = PUSH.get("hub_reads", 0) + 1
+            if BUSY_MODE == "push-newer-later" and PUSH["hub_reads"] >= 3:
+                plugin["disk"] = "9.0.0"
+            if BUSY_MODE == "push-ancient-nohub":
+                return self.reply(500, {"detail": "Failed to build plugins hub."})
+            rows = [{"name": "hermes-bot-push", "version": plugin["disk"], "source": "user",
+                     "runtime_status": "disabled" if BUSY_MODE in ("push-newer-off", "push-newer-later") else "enabled",
+                     "user_hidden": BUSY_MODE == "push-newer-hidden"}] if plugin["disk"] is not None else []
+            return self.reply(200, {"plugins": [{"name": "another", "version": "1.0.0", "source": "user"}, *rows], "orphan_dashboard_plugins": []})
+        if parts == ["api", "dashboard", "agent-plugins", "install"] and method == "POST" and BUSY_MODE != "push-none":
+            plugin = push_plugin()
+            PUSH["installs"].append(body or {})
+            if BUSY_MODE in ("push-refused", "push-old-refused"):
+                return self.reply(400, {"detail": "The plugin could not be fetched."})
+            if BUSY_MODE == "push-old-dropped":
+                try:
+                    self.connection.shutdown(2)
+                except OSError:
+                    pass
+                return
+            # Long enough for the app to be seen waiting.
+            time.sleep(0.2)
+            if not plugin["here"]:
+                plugin["route"] = PUSH_NEXT
+            plugin.update(here=True, disk=PUSH_NEXT)
+            reloaded = BUSY_MODE in ("push-hot", "push-old-hot", "push-old-unloaded", "push-ancient-hot")
+            if BUSY_MODE in ("push-hot", "push-old-hot", "push-ancient-hot", "push-old-live"):
+                plugin["running"] = PUSH_NEXT
+            activation = {"name": "hermes-bot-push", "load_error": "ImportError: no module named hermes_bot_push.hooks"} if BUSY_MODE == "push-old-unloaded" else None
+            if BUSY_MODE == "push-ancient-mute":
+                return self.reply(200, {"ok": True, "plugin_name": "hermes-bot-push", "enabled": True})
+            return self.reply(200, {"ok": True, "plugin_name": "hermes-bot-push", "enabled": True, "gateway_reloaded": reloaded, "restart_required": not reloaded,
+                                    "activation": activation, "missing_env": []})
+        if parts == ["api", "gateway", "restart"] and method == "POST":
+            plugin = push_plugin()
+            PUSH["restarts"] += 1
+            plugin["route"] = plugin["disk"]
+            # A restart that fails leaves the gateway as it ran, as does one that restarts
+            # something else ("push-old-unchanged").
+            if BUSY_MODE not in ("push-stuck", "push-old-unchanged"):
+                plugin["running"] = plugin["disk"]
+            # As where the dashboard is apart from what runs the bots, it goes on answering.
+            if BUSY_MODE not in ("push-stuck", "push-foreground"):
+                PUSH["gone_until"] = time.time() + (2 if BUSY_MODE not in ("push-lost", "push-old-lost") else 86400)
+            return self.reply(200, {"ok": True, "pid": 1, "name": "gateway-restart"})
+        if parts == ["api", "actions", "gateway-restart", "status"] and method == "GET":
+            if time.time() < PUSH["gone_until"]:
+                return self.reply(503, {"detail": "Restarting"})
+            return self.reply(200, {"name": "gateway-restart", "running": BUSY_MODE == "push-foreground",
+                                    "exit_code": {"push-stuck": 1, "push-foreground": None}.get(BUSY_MODE, 0), "pid": 1, "lines": []})
         if parts == ["api", "providers", "oauth"] and method == "GET":
             return self.reply(200, {"providers": [
                 {"id": "nous", "name": "Nous Portal", "flow": "device_code", "docs_url": "https://nous.example/sign-in", "status": {}},
@@ -1316,6 +1586,16 @@ class Handler(socketserver.StreamRequestHandler):
                         if len(results) >= limit:
                             break
             return self.reply(200, {"results": results})
+        # A chat compressed goes on in another session: "reg-older-0" in "reg-older".
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "latest-descendant" and method == "GET":
+            newest = "reg-older" if parts[2] == "reg-older-0" else parts[2]
+            if newest not in REGULAR_SESSIONS:
+                return self.reply(404, {"detail": "Session not found"})
+            return self.reply(200, {"requested_session_id": parts[2], "session_id": newest, "path": [parts[2]], "changed": newest != parts[2]})
+        if len(parts) == 3 and parts[:2] == ["api", "sessions"] and method == "GET":
+            row = REGULAR_SESSIONS.get(parts[2])
+            # As Hermes answers for one chat, which leaves these out.
+            return self.reply(200, {k: v for k, v in row.items() if k not in ("preview", "last_active")}) if row else self.reply(404, {"detail": "Session not found"})
         if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "mutation-snapshot" and method == "GET":
             sid = parts[2]
             if sid in REGULAR_SESSIONS or sid in CHATS:
@@ -1431,7 +1711,7 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
 
     def socket(self, headers, protocol=None):
-        global MODEL_OPTIONS_READS, PROFILES_CONFIGURED
+        global MODEL_OPTIONS_READS, PROFILES_CONFIGURED, REFUSE_META
         self.writing = threading.Lock()
         chosen = f"Sec-WebSocket-Protocol: {protocol}\r\n" if protocol else ""
         accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
@@ -1478,10 +1758,10 @@ class Handler(socketserver.StreamRequestHandler):
                 elif BUSY_MODE == "approvals-stale-bookend" and getattr(self, "read_approvals", False):
                     # Holds the post-readback list snapshot while a newer refresh can overtake it.
                     self.read_approvals = False
-                    snapshot = list(BOTS)
-                    threading.Thread(target=lambda frame=frame, snapshot=snapshot: (time.sleep(0.8), self.result(frame, {"profiles": snapshot})), daemon=True).start()
+                    snapshot = listing()
+                    threading.Thread(target=lambda frame=frame, snapshot=snapshot: (time.sleep(0.8), self.result(frame, snapshot)), daemon=True).start()
                 else:
-                    self.result(frame, {"profiles": BOTS})
+                    self.result(frame, listing())
             elif method == "client.capabilities":
                 self.answers = bool(params.get("server_requests"))
                 self.result(frame, {"server_requests": ["approval", "clarify", "secret", "sudo"], "declines_not_shown": True, "canonical_clarify_batch": True})
@@ -1559,7 +1839,7 @@ class Handler(socketserver.StreamRequestHandler):
                     entry["emit"](entry["method"] + ".settled", {"prompt_id": entry["id"], "execution_generation": GENERATION})
                     entry["event"].set()
                     self.result(frame, {"status": "resolved", "prompt_id": params["prompt_id"]})
-            elif method in ("profiles.configure", "cli.exec") and BUSY_MODE == "no-edits":
+            elif method in ("profiles.configure", "cli.exec") and BUSY_MODE in ("no-edits", "groups-no-edits"):
                 # A gateway that lists bots but cannot change or delete them.
                 self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
             elif method == "profiles.describe" and BUSY_MODE != "no-describe":
@@ -1634,6 +1914,7 @@ class Handler(socketserver.StreamRequestHandler):
                     BOTS.append({"name": name, "is_default": False, "model": "orbit-mini", "provider": "northwind", "description": "", "display_name": "", "ui_meta": {}})
                     # As Hermes does (hermes_cli/config_defaults.py), a new bot starts at the default mode.
                     APPROVAL_MODES[name] = "smart"
+                    REVISIONS.pop(name, None)
                     self.result(frame, {"ok": True, "name": name, "path": "/pretend/" + name, "mirrored": {}})
             elif method == "setup.status":
                 if BUSY_MODE == "provider-unsupported":
@@ -1798,14 +2079,19 @@ class Handler(socketserver.StreamRequestHandler):
                 row = next((row for row in BOTS if row["name"] == params.get("name")), None)
                 if row is None:
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4004, "message": "profile not found"}})
-                elif BUSY_MODE == "not-kept":
+                elif "ui_meta_expected_revisions" in params and not keeps_revisions():
+                    # An older gateway checks every call's fields and refuses one it does not know.
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4000, "message": "invalid params"}})
+                elif BUSY_MODE in ("not-kept", "groups-not-kept") or (REFUSE_META > 0 and isinstance(params.get("ui_meta"), dict)):
+                    if "not-kept" not in BUSY_MODE:
+                        REFUSE_META -= 1
                     # A gateway that answers but says it kept none of it, as a real one can.
                     self.result(frame, {"ok": True, "applied": {"ui_meta": False}})
                 else:
                     applied = {}
                     # Merged key by key, as the real gateway does: one app's key leaves another's alone.
                     if isinstance(params.get("ui_meta"), dict):
-                        row["ui_meta"].update(params["ui_meta"])
+                        applied.update(keep_notes(row, params["ui_meta"], params.get("ui_meta_expected_revisions")))
                     model, provider = params.get("model"), params.get("provider")
                     if model and provider:
                         known = any(p["slug"] == provider and p.get("authenticated") and model in p["models"] for p in PROVIDERS)
@@ -2062,6 +2348,16 @@ class Handler(socketserver.StreamRequestHandler):
                 self.batch = bool(params.get("clarify_batch"))
                 lock = BUSY.setdefault(chat_id, threading.Lock())
                 with TURNING:
+                    # "steers": as the older route of a real Hermes takes a message for a bot at
+                    # work (`redirected` in its source does the same): the turn under way goes on
+                    # and answers it, with no end and no beginning of a turn in between.
+                    steered = BUSY_MODE == "steers" and bool(TAKEN.get(chat_id, 0)) and not params.get("queued")
+                    if steered:
+                        CHATS[chat_id].append({**user_row(CHATS[chat_id], text), "display_kind": "steer"})
+                if steered:
+                    self.result(frame, {"status": "steered"})
+                    continue
+                with TURNING:
                     # Decided and recorded in one step, so the bot cannot go idle in between.
                     turning = bool(TAKEN.get(chat_id, 0)) and not params.get("queued") and BUSY_MODE != "queue"
                     if turning:
@@ -2220,6 +2516,8 @@ class Handler(socketserver.StreamRequestHandler):
                 if "late" in text.lower():
                     time.sleep(1)  # a gateway slow to say it has the message
                 taken()
+            elif "dawdle" in text.lower():
+                time.sleep(2)  # a gateway slow to begin the turn of a message that waited
             stopped = STOPS.setdefault(chat_id, threading.Event())
             # As the real gateway does: a stop drops a message that was waiting, without a word.
             try:
@@ -2879,7 +3177,7 @@ if __name__ == "__main__":
             stamp += gap
             rows.append({"id": last["id"] + offset + 1, "role": role, "content": content, "timestamp": stamp})
         changed("chat-main")
-    if BUSY_MODE in ("groups", "groups-more", "groups-no-driver", "groups-pages", "groups-unheard"):
+    if BUSY_MODE in ("groups", "groups-more", "groups-no-driver", "groups-pages", "groups-unheard", "groups-no-revisions", "groups-not-kept", "groups-no-edits"):
         seed_groups()
     REDIRECT_TO = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     if BUSY_MODE.endswith("+late-ready"):
@@ -2896,5 +3194,13 @@ if __name__ == "__main__":
     if port_file:
         with open(port_file, "w") as written:
             written.write(str(port))
+
+        # A test does not always stop the one it started, so it stops when the tests do.
+        def end_with(tests):
+            while os.getppid() == tests:
+                time.sleep(1)
+            os._exit(0)
+
+        threading.Thread(target=end_with, args=(os.getppid(),), daemon=True).start()
     print(f"Pretend gateway on http://127.0.0.1:{port}, token: {TOKEN}. Leave this running; Ctrl-C stops it.", flush=True)
     server.serve_forever()

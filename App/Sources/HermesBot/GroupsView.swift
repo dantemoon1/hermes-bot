@@ -1,183 +1,7 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
-
-/// The faces of a group's bots, overlapping in a row: three at most, then how many more.
-struct GroupFaces: View {
-    let looks: [AvatarLook]
-    var size: CGFloat = 24
-    /// What the faces sit on, for the ring that parts one from the next.
-    let ground: Color
-    var isWorking = false
-    @Environment(\.colorScheme) private var scheme
-
-    static let most = 3
-
-    var body: some View {
-        let theme = Theme(scheme)
-        let shown = Array(looks.prefix(Self.most))
-        let more = looks.count - shown.count
-        HStack(spacing: -size * 0.3) {
-            ForEach(Array(shown.enumerated()), id: \.offset) { index, look in
-                BotAvatar(look, size: size, isWorking: isWorking && index == 0)
-                    .background(Circle().fill(ground).padding(-1.5))
-                    .zIndex(Double(shown.count - index))
-            }
-            if more > 0 {
-                Text("+\(more)")
-                    .font(.system(size: size * 0.42, weight: .medium))
-                    .foregroundStyle(theme.secondaryText)
-                    .frame(width: size, height: size)
-                    .background(theme.raised, in: Circle())
-                    .overlay(Circle().strokeBorder(theme.hairline))
-                    .background(Circle().fill(ground).padding(-1.5))
-            }
-        }
-        .accessibilityHidden(true)
-    }
-}
-
-/// The same faces gathered into the slot a bot's face has, in a row and in the rail: two on
-/// a slant, three in a triangle, four in a square, and past four three with how many more.
-struct GroupCluster: View {
-    let looks: [AvatarLook]
-    let ground: Color
-    /// The side of the square the faces are gathered into.
-    var side: CGFloat = 44
-    @Environment(\.colorScheme) private var scheme
-
-    /// Where each face's centre is, as parts of the side, and how big a face is beside it.
-    static func places(for count: Int) -> (size: CGFloat, at: [CGPoint]) {
-        switch count {
-        case ...1: (0.82, [CGPoint(x: 0.5, y: 0.5)])
-        case 2: (0.58, [CGPoint(x: 0.31, y: 0.31), CGPoint(x: 0.69, y: 0.69)])
-        case 3: (0.5, [CGPoint(x: 0.5, y: 0.26), CGPoint(x: 0.25, y: 0.72), CGPoint(x: 0.75, y: 0.72)])
-        default: (0.48, [CGPoint(x: 0.25, y: 0.25), CGPoint(x: 0.75, y: 0.25), CGPoint(x: 0.25, y: 0.75), CGPoint(x: 0.75, y: 0.75)])
-        }
-    }
-
-    var body: some View {
-        let theme = Theme(scheme)
-        let shown = Array(looks.prefix(looks.count > 4 ? 3 : 4))
-        let more = looks.count - shown.count
-        let (part, places) = Self.places(for: shown.count + (more > 0 ? 1 : 0))
-        let size = (side * part).rounded()
-        ZStack {
-            // None of its bots is on the gateway any more: a plain mark, not an empty slot.
-            if looks.isEmpty {
-                Image(systemName: "person.2")
-                    .font(.system(size: side * 0.36))
-                    .foregroundStyle(theme.secondaryText)
-            }
-            ForEach(Array(shown.enumerated()), id: \.offset) { index, look in
-                BotAvatar(look, size: size)
-                    .background(Circle().fill(ground).padding(-1))
-                    .position(x: places[index].x * side, y: places[index].y * side)
-            }
-            if more > 0, let last = places.last {
-                Text("+\(more)")
-                    .font(.system(size: max(8, size * 0.42), weight: .medium))
-                    .foregroundStyle(theme.secondaryText)
-                    .frame(width: size, height: size)
-                    .background(theme.raised, in: Circle())
-                    .overlay(Circle().strokeBorder(theme.hairline))
-                    .position(x: last.x * side, y: last.y * side)
-            }
-        }
-        .frame(width: side, height: side)
-        .accessibilityHidden(true)
-    }
-}
-
-/// A group chat's row in the roster.
-struct GroupRow: View {
-    let group: GroupChat
-    let looks: [AvatarLook]
-    let preview: String
-    let isUnread: Bool
-    let isWorking: Bool
-    let isSelected: Bool
-    let select: () -> Void
-    @State private var isHovered = false
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let theme = Theme(scheme)
-        Button(action: select) {
-            HStack(spacing: 9) {
-                // The faces sit where a bot's face does, so groups line up with the bots.
-                // Lit rows sit on the surface colour, the rest on the sidebar's.
-                GroupCluster(looks: looks, ground: isSelected ? theme.surface : theme.sidebar, side: 38)
-                    .frame(width: 36)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: ShownText.visible(group.name, oneLine: true))
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(theme.text)
-                    if !preview.isEmpty {
-                        Text(verbatim: preview)
-                            .font(.system(size: 13))
-                            .foregroundStyle(theme.secondaryText)
-                    }
-                }
-                .lineLimit(1)
-                Spacer(minLength: 0)
-                if isUnread {
-                    Circle().fill(theme.unread).frame(width: 8, height: 8)
-                        .accessibilityLabel("Unread")
-                }
-            }
-            .padding(.leading, 11)
-            .padding(.trailing, 10)
-            .frame(height: 58)
-            .background {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(theme.surface.opacity(isSelected ? 1 : isHovered ? 0.55 : 0))
-                    .animation(.easeOut(duration: 0.15), value: isHovered)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 10))
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .accessibilityLabel("\(group.name), group chat\(isUnread ? ", unread" : "")")
-    }
-}
-
-/// A group chat in the rail of faces.
-struct GroupRailFace: View {
-    let group: GroupChat
-    let looks: [AvatarLook]
-    let isUnread: Bool
-    let isSelected: Bool
-    let select: () -> Void
-    @State private var isHovered = false
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let theme = Theme(scheme)
-        Button(action: select) {
-            GroupCluster(looks: looks, ground: isSelected ? theme.surface : theme.sidebar)
-                .overlay(alignment: .bottomTrailing) {
-                    if isUnread {
-                        Circle().fill(theme.unread).frame(width: 9, height: 9)
-                            .overlay(Circle().strokeBorder(theme.sidebar, lineWidth: 1.5))
-                            .offset(x: 1, y: 1)
-                            .accessibilityLabel("Unread")
-                    }
-                }
-                .frame(width: 56, height: 56)
-                .background {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(theme.surface.opacity(isSelected ? 1 : isHovered ? 0.55 : 0))
-                        .animation(.easeOut(duration: 0.15), value: isHovered)
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(group.name)
-        .accessibilityLabel("\(group.name), group chat")
-    }
-}
 
 /// The group's faces and name, floating over the top of its chat.
 struct GroupPill: View {
@@ -232,6 +56,8 @@ struct GroupChatView: View {
     @State private var paste = GroupPaste()
     @FocusState private var isTyping: Bool
     @AppStorage(TextZoom.key) private var zoom = 1.0
+    /// The first thing said since the group was last read, which the NEW line goes above.
+    @State private var new = GroupNewLine()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isCovered) private var isCovered
 
@@ -255,6 +81,7 @@ struct GroupChatView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        if item.id == new.from { NewLine(size: 10.5) }
                         row(item, after: index > 0 ? items[index - 1] : nil, theme)
                             .id(item.id)
                     }
@@ -270,15 +97,14 @@ struct GroupChatView: View {
                     // Who is at work, one line each, while nothing is asked of the person.
                     if room.status.approvals.isEmpty {
                         ForEach(room.status.work.filter { $0.status != "queued" }, id: \.memberID) { work in
-                            WorkingMark(look(of: work.memberID), status: workingText(work, isStopping: room.isStopping))
+                            WorkingMark(look(of: work.memberID), status: roster.workLine(work, in: group, isStopping: room.isStopping))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.leading, 6)
                                 .padding(.top, 4)
                         }
                         // Those whose turn has not come: one quiet line, not a mark each.
-                        let queued = room.status.work.filter { $0.status == "queued" }.map { name(of: $0.memberID) }
-                        if !queued.isEmpty, !room.isStopping {
-                            Text("\(queued.formatted(.list(type: .and))) \(queued.count == 1 ? "is" : "are") waiting for a turn")
+                        if let waiting = roster.turnLine(room.status, in: group), !room.isStopping {
+                            Text(waiting)
                                 .font(.system(size: 12))
                                 .foregroundStyle(theme.secondaryText)
                                 .lineLimit(1)
@@ -420,13 +246,19 @@ struct GroupChatView: View {
             paste.take = { pasteFiles(into: room) }
             paste.isOn = !isCovered
             paste.start()
+            // Back from Chats, or the window opened again.
+            roster.groupBackInSight()
         }
-        .onDisappear { paste.stop() }
+        .onDisappear {
+            paste.stop()
+            roster.leftScreen(group)
+        }
         .onChange(of: isCovered) {
             paste.isOn = !isCovered
             if !isCovered { isTyping = true }
         }
         .onChange(of: room.lastSeq) { roster.looked(at: group) }
+        .onChange(of: roster.isReadSinceShown(group), initial: true) { new.place(in: group, of: roster) }
         .onChange(of: room.findAsks) { if room.phase == .loaded { isFinding = true } }
     }
 
@@ -460,14 +292,6 @@ struct GroupChatView: View {
         return false
     }
 
-    /// What a bot at work is doing: the tool it is using where the gateway says, as its name.
-    private func workingText(_ work: GroupStatus.Work, isStopping: Bool) -> String {
-        if isStopping || work.status == "stopping" { return "Stopping…" }
-        let name = name(of: work.memberID)
-        guard let tool = work.tool, !tool.isEmpty else { return "\(name) is working…" }
-        return "\(name) · \(ShownText.visible(tool, oneLine: true))…"
-    }
-
     @ViewBuilder
     private func row(_ item: GroupItem, after previous: GroupItem?, _ theme: Theme) -> some View {
         switch item {
@@ -496,9 +320,9 @@ struct GroupChatView: View {
                 }
                 if !text.isEmpty {
                     WithActions(text: text, isLeading: false, reactionPicker: .constant(nil)) {
-                        GroupBubble(id: id, anchor: item.id, blocks: marked([StyledBlock(id: 0, kind: .paragraph, raw: text, text: AttributedString(text))], in: item.id),
-                                    zoom: TextZoom.clamped(zoom), roster: roster)
-                            .background(theme.sentBubble, in: RoundedRectangle(cornerRadius: 18))
+                        GroupBubble(id: id, anchor: item.id, blocks: marked([StyledBlock(id: 0, kind: .paragraph, raw: text, text: AttributedString(text))], in: item.id, on: .ink),
+                                    zoom: TextZoom.clamped(zoom), roster: roster, bubble: .ink)
+                            .background(AvatarColor.ink.fill(scheme), in: RoundedRectangle(cornerRadius: 18))
                             .frame(maxWidth: 560, alignment: .trailing)
                             .opacity(going == .sending || notSaid ? 0.6 : 1)
                     }
@@ -544,8 +368,7 @@ struct GroupChatView: View {
             // Whose it is, said once for a run of one bot's messages; and who it is said to,
             // where it opens by naming another of the group's bots.
             let said = GroupMention.addressed(by: text, in: group, from: memberID)
-            // The one before it is the same bot's, and this one is said to no one by name.
-            let follows: Bool = { if case .member(_, let before, _, _, _)? = previous { before == memberID && said == nil } else { false } }()
+            let follows = item.goesOn(from: previous, newFrom: new.from, in: group)
             VStack(alignment: .leading, spacing: 5) {
                 if !follows {
                     HStack(spacing: 5) {
@@ -587,10 +410,10 @@ struct GroupChatView: View {
     }
 
     /// A message's blocks as they are shown, a bot's name where its handle was written,
-    /// with what Find found in them marked.
-    private func marked(_ blocks: [StyledBlock], in item: String) -> [StyledBlock] {
+    /// with what Find found in them marked: on the person's bubble, so it reads on its colour.
+    private func marked(_ blocks: [StyledBlock], in item: String, on bubble: AvatarColor? = nil) -> [StyledBlock] {
         let shown = Mentions.drawn(blocks, roster.mentionBook(in: group))
-        return isFinding ? ChatFind.marked(shown, in: item, query: findQuery, current: currentFind, theme: Theme(scheme)) : shown
+        return isFinding ? ChatFind.marked(shown, in: item, query: findQuery, current: currentFind, theme: Theme(scheme), on: bubble) : shown
     }
 
     /// Every find in what the group has on screen, from the top down. Dates, the quiet
@@ -829,7 +652,7 @@ struct MentionMenu: View {
     }
 }
 
-/// What a bot said in a group, laid out as a reply is.
+/// What a bot said in a group, laid out as a reply is; or what the person did, in their bubble.
 private struct GroupBubble: View {
     let id: String
     /// The row's id, which each part of the message is named from for Find to scroll to.
@@ -837,6 +660,8 @@ private struct GroupBubble: View {
     let blocks: [StyledBlock]
     let zoom: CGFloat
     let roster: RosterModel
+    /// The colour of the person's bubble, for what they said.
+    var bubble: AvatarColor?
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -846,7 +671,7 @@ private struct GroupBubble: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(stretches.enumerated()), id: \.element.id) { index, stretch in
                 ReplyPart(blocks: stretch.blocks, flows: stretch.flows, zoom: zoom, isSettled: true,
-                          itemID: "group-\(id)", target: nil, roster: roster, chat: nil)
+                          itemID: "group-\(id)", target: nil, roster: roster, chat: nil, bubble: bubble)
                     .equatable()
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, index == 0 ? 0 : ChatView.gap(above: stretch.blocks[0].kind, below: stretches[index - 1].blocks.last!.kind) * zoom)
@@ -1229,13 +1054,12 @@ struct GroupDetailsPanel: View {
                             HStack(spacing: 10) {
                                 Image(systemName: "trash")
                                     .font(.system(size: 12.5))
-                                    .foregroundStyle(theme.secondaryText)
                                     .frame(width: 16)
                                 Text("Delete group")
-                                    .foregroundStyle(theme.text)
                                 Spacer(minLength: 0)
                             }
                             .font(.system(size: 13))
+                            .foregroundStyle(Color.red)
                             .padding(.horizontal, 14)
                             .frame(height: 40)
                             .background(theme.hover.opacity(isHovered ? 1 : 0))

@@ -1,5 +1,6 @@
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
 
 @Suite struct SearchTests {
     private let bots = [

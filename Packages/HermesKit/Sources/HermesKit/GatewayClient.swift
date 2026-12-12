@@ -60,6 +60,11 @@ public actor GatewayClient {
     /// whoever asked for it and whatever became of it (`noteListing`).
     var listingsHeard: [(number: Int, names: Set<String>)] = []
     var listingsCount = 0
+    /// The gateway's own id for its install, as its last list of bots gave it (the same as
+    /// `/api/status` gives). Nil from a Hermes that gives none.
+    public internal(set) var installID: String?
+    /// Whether it has listed its bots to this client, so `installID` is its word.
+    var installIsKnown = false
     /// Told the bots of each such answer as it is noted (`hearBotListings`).
     var listingHeard: (@Sendable (Int, Set<String>) -> Void)?
     /// Counts sockets opened, so what was found out on one is not kept for the next.
@@ -367,7 +372,7 @@ public actor GatewayClient {
             case .ask(let question):
                 // Nobody here to put it to: said at once, rather than left to its deadline.
                 guard answersQuestions, !listeners.isEmpty else {
-                    return send(.error(code: -32603, message: "Nothing in Hermes Bot can show this question now."), to: id, on: task)
+                    return send(.error(code: -32603, message: "Nothing in Hermie can show this question now."), to: id, on: task)
                 }
                 let event = GatewayEvent(type: method, payload: params, sessionID: question.sessionID, requestID: id)
                 for listener in listeners.values { listener.yield(event) }
@@ -473,7 +478,7 @@ public actor GatewayClient {
     /// session authority's prompt is not a request and cannot be refused; it waits its own.
     public func decline(_ question: BotQuestion) {
         guard case .request(let id) = question.route, let socket else { return }
-        send(.error(code: -32603, message: "Nothing in Hermes Bot can show this question now."), to: id, on: socket)
+        send(.error(code: -32603, message: "Nothing in Hermie can show this question now."), to: id, on: socket)
     }
 
     /// Waits until the gateway has been told this app answers requests, so a chat opened
@@ -726,6 +731,7 @@ public actor GatewayClient {
         body: JSONValue? = nil,
         profile: String? = nil,
         as method: String,
+        timeout: TimeInterval = 30,
         afterRenewing: Bool = false
     ) async throws -> JSONValue? {
         let sentWith: String?
@@ -742,7 +748,7 @@ public actor GatewayClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         sentWith = try await sign(&request, forBot: profile ?? query["profile"])
-        request.timeoutInterval = 30
+        request.timeoutInterval = timeout
         // Never answered from a cache, even if the caller passed a session that has one.
         request.cachePolicy = .reloadIgnoringLocalCacheData
 
@@ -794,7 +800,7 @@ public actor GatewayClient {
                 } catch {
                     throw GatewayError.connectionLost("No session")
                 }
-                return try await sendHTTP(httpMethod, path, query: query, body: body, profile: profile, as: method, afterRenewing: true)
+                return try await sendHTTP(httpMethod, path, query: query, body: body, profile: profile, as: method, timeout: timeout, afterRenewing: true)
             }
             if case .signedIn = credential {
                 throw GatewayError.rejected(code: 403, message: errorDetail() ?? "The gateway turned the request away.")

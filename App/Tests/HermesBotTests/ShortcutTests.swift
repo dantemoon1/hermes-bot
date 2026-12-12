@@ -3,6 +3,7 @@ import HermesKit
 import SwiftUI
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
 
 /// Going between bots by the keyboard, finding words in a chat, and the chat's text size.
 @MainActor
@@ -61,66 +62,38 @@ struct ShortcutTests {
         #expect(history.goBack(from: "a", among: ["gone"]) == nil)
     }
 
-    /// Find reads a stored message as its bubble shows it: what was attached for the bot
-    /// is not looked through.
-    @Test func findReadsASentMessageAsItsBubbleShowsIt() {
-        let stored = "see this @file:attachments/notes.txt\n\n--- Attached Context ---\n\n📄 @file:attachments/notes.txt (3 tokens)\n```\nsecret words\n```\n@image:/tmp/a.png\n[screenshot]"
-        let chat = ChatModel()
-        let blocks = ChatView.shownBlocks(of: .user(id: 4, text: stored), in: chat) ?? []
-        let words = blocks.map { String($0.text.characters) }.joined()
-        #expect(!words.contains("secret"))
-        #expect(!words.contains("@image"))
-        #expect(ChatFind.matches(of: "secret", in: [("user-4", blocks)]).isEmpty)
-        #expect(ChatView.shownBlocks(of: .date(.now), in: chat) == nil)
-    }
-
-    private func block(_ id: Int, _ kind: ReplyBlock.Kind, _ text: String) -> StyledBlock {
-        StyledBlock(id: id, kind: kind, raw: text, text: AttributedString(text))
-    }
-
-    @Test func findLooksThroughEveryBlockWithWordsInOrder() {
-        var table = block(2, .table, "")
-        table.cells = [[AttributedString("Café"), AttributedString("x")], [AttributedString("cafe au lait"), AttributedString("CAFE")]]
-        let messages: [(id: TranscriptItem.ID, blocks: [StyledBlock])] = [
-            ("user-1", [block(0, .paragraph, "Where's the café?")]),
-            ("bot-2", [block(0, .heading(2), "Cafés"), block(1, .code, "cafe --open"), table, block(3, .file, "/tmp/cafe.png"), block(4, .quote, "cafe, cafe")]),
-        ]
-        let found = ChatFind.matches(of: " CAFE ", in: messages)
-        typealias M = ChatFind.Match
-        let expected: [M] = [
-            M(item: "user-1", block: 0, index: 0),
-            M(item: "bot-2", block: 0, index: 0),
-            M(item: "bot-2", block: 1, index: 0),
-            M(item: "bot-2", block: 2, cell: 0, index: 0),
-            M(item: "bot-2", block: 2, cell: 2, index: 0),
-            M(item: "bot-2", block: 2, cell: 3, index: 0),
-            M(item: "bot-2", block: 4, index: 0),
-            M(item: "bot-2", block: 4, index: 1),
-        ]
-        #expect(found == expected)
-        #expect(ChatFind.matches(of: "   ", in: messages).isEmpty)
-        #expect(ChatFind.matches(of: "tea", in: messages).isEmpty)
-    }
-
-    @Test func findsDoNotOverlapAndAreMarkedTheOneGoneToApart() {
+    /// Finds marked by the shared matching are carried into the text a reply's paragraphs
+    /// are shown in.
+    @Test func findsAreCarriedIntoFlowingText() {
         let theme = Theme(.dark)
-        #expect(ChatFind.ranges(of: "aa", in: AttributedString("aaaaa")).count == 2)
         let marked = ChatFind.marked(AttributedString("one two one"), query: "one", current: 1, theme: theme)
-        let behind = marked.runs.map(\.backgroundColor)
-        #expect(behind == [theme.findMatch, nil, theme.findCurrent])
-        // Carried into the text a reply's paragraphs are shown in.
         let flowing = ChatView.flowing([StyledBlock(id: 0, kind: .paragraph, raw: "", text: marked)], theme)
         #expect(flowing.attribute(.backgroundColor, at: 0, effectiveRange: nil) != nil)
         #expect(flowing.attribute(.backgroundColor, at: 4, effectiveRange: nil) == nil)
     }
 
-    @Test func returnStepsThroughTheFindsGoingRound() {
-        let all = [ChatFind.Match(item: "a", block: 0, index: 0), .init(item: "b", block: 0, index: 0), .init(item: "b", block: 0, index: 1)]
-        #expect(ChatFind.step(-1, from: all[1], in: all) == all[0])
-        #expect(ChatFind.step(-1, from: all[0], in: all) == all[2])
-        #expect(ChatFind.step(1, from: all[2], in: all) == all[0])
-        #expect(ChatFind.step(-1, from: nil, in: all) == all[2])
-        #expect(ChatFind.step(1, from: nil, in: []) == nil)
+    /// On the person's bubble the words take the colour that reads on it, and the find gone
+    /// to keeps the words that read on its own ground.
+    @Test func wordsOnTheBubbleTakeItsColour() {
+        let theme = Theme(.light)
+        func color(_ text: NSAttributedString, at index: Int) -> NSColor? {
+            (text.attribute(.foregroundColor, at: index, effectiveRange: nil) as? NSColor)?.usingColorSpace(.sRGB)
+        }
+        let plain = StyledBlock(id: 0, kind: .paragraph, raw: "one two", text: AttributedString("one two"))
+        let dark = NSColor(AvatarColor.yellow.words(.light)).usingColorSpace(.sRGB)
+        #expect(color(ChatView.flowing([plain], theme, on: .red), at: 0) == NSColor(Color.white).usingColorSpace(.sRGB))
+        #expect(color(ChatView.flowing([plain], theme, on: .yellow), at: 0) == dark)
+        #expect(color(ChatView.flowing([plain], Theme(.dark), on: .ink), at: 0) == dark)
+        let twice = StyledBlock(id: 0, kind: .paragraph, raw: "one two two", text: AttributedString("one two two"))
+        let found = ChatFind.marked([twice], in: "a", query: "two", current: .init(item: "a", block: 0, index: 0), theme: theme, on: .red)
+        let shown = ChatView.flowingText(found, theme, on: .red)
+        #expect(color(shown.text, at: 0) == NSColor(Color.white).usingColorSpace(.sRGB))
+        #expect(color(shown.text, at: 4) == NSColor(theme.text).usingColorSpace(.sRGB))
+        // The other find keeps the bubble's words, on the bubble's own ground for a find.
+        #expect(color(shown.text, at: 8) == NSColor(Color.white).usingColorSpace(.sRGB))
+        #expect(shown.text.attribute(.backgroundColor, at: 8, effectiveRange: nil) as? NSColor == NSColor(AvatarColor.red.findMatch(.light)))
+        // Not taken for words that have only just arrived.
+        #expect(shown.grey == nil)
     }
 
     @Test func zoomGoesByStepsAndStopsAtTheEnds() {
@@ -132,13 +105,13 @@ struct ShortcutTests {
         #expect(TextZoom.clamped(9) == 1.75)
         #expect(TextZoom.step(1, from: 1.2) == 1.3)
         // The text of a reply is set at the size asked for.
-        let text = ChatView.flowing([block(0, .paragraph, "Hi")], Theme(.light), zoom: 1.5)
+        let text = ChatView.flowing([StyledBlock(id: 0, kind: .paragraph, raw: "Hi", text: AttributedString("Hi"))], Theme(.light), zoom: 1.5)
         #expect((text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize == 21)
     }
 
     @Test func theShortcutsListedAreTheOnesTheAppHas() {
         let titles = (ShortcutList.left + ShortcutList.right).flatMap(\.shortcuts).map(\.title)
-        // Nothing the reference has and this app does not: voice, skills, connected apps.
+        // Nothing this app does not do: voice, skills, connected apps.
         for absent in ["Dictate", "Skills", "Connect apps", "Switch Bots", "Add selection to chat"] {
             #expect(!titles.contains(absent))
         }

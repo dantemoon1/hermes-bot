@@ -1,10 +1,11 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
 
-/// The first thing a new person sees. It offers what Hermes's own app on this Mac already
-/// connects to; failing that it asks where Hermes is, and then asks that server what it
-/// takes, so the person is only ever asked for what is needed.
+/// The first thing a new person sees. It offers the servers their other devices connect to
+/// and those Hermes's own app on this Mac does; failing that it asks where Hermes is, and then
+/// asks that server what it takes, so the person is only ever asked for what is needed.
 struct SetupView: View {
     let roster: RosterModel
     @State private var step = Step.address
@@ -27,13 +28,22 @@ struct SetupView: View {
     @State private var tokenHelp = TokenHelp.docker
     @State private var copied = 0
     @State private var showsCopied = false
+    /// A server the person has asked to take out of iCloud, until they confirm it.
+    @State private var removing: SyncedGateway?
+    /// The person has done something here, so the screen no longer moves or connects by itself.
+    @State private var hasActed = false
+    /// The address and username the screen filled in itself.
+    @State private var filledIn = (address: "", username: "")
+    /// Servers this screen connected to by itself and did not get into, so it does not go on
+    /// trying.
+    @State private var triedUnasked: Set<String> = []
     @FocusState private var focus: Field?
     @Environment(\.colorScheme) private var scheme
 
     private enum Field { case list, address, token, username, password }
 
     private enum Step: Equatable {
-        /// Servers found on this Mac, to pick from.
+        /// Servers from iCloud or found on this Mac, to pick from.
         case saved
         case address
         /// Hermes can be put on this Mac.
@@ -80,7 +90,7 @@ struct SetupView: View {
             BotAvatar(.main, size: 64, isWorking: isBusy || isInstalling)
                 .avatarsFollowPointer()
             Text(title)
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 20, weight: .bold, design: .rounded))
                 .foregroundStyle(theme.text)
                 .padding(.top, 18)
             subtitle(theme)
@@ -114,11 +124,22 @@ struct SetupView: View {
                 .padding(.top, 20)
 
             if let other = otherWay {
-                Button(other.title, action: other.go)
+                Button(other.title) {
+                    hasActed = true
+                    other.go()
+                }
                     .buttonStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundStyle(theme.secondaryText)
                     .padding(.top, 14)
+                    .disabled(isBusy)
+            }
+            if isSigningInAgain {
+                Button("Cancel") { roster.cancelSignInAgain() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.secondaryText)
+                    .padding(.top, otherWay == nil ? 14 : 12)
                     .disabled(isBusy)
             }
 
@@ -167,7 +188,31 @@ struct SetupView: View {
         .frame(width: 340)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.canvas)
-        .onAppear(perform: settle)
+        .onAppear {
+            settle()
+            if let asked = roster.signInAsked {
+                askSignIn(asked.found, username: asked.username, notice: nil)
+                roster.signInTaken()
+            }
+        }
+        .onChange(of: [address, username, token, password]) {
+            if [address, username, token, password] != [filledIn.address, filledIn.username, "", ""] { hasActed = true }
+        }
+        // A server set up on another device a minute ago may come, or one come into reach.
+        .task {
+            while !Task.isCancelled {
+                if !isBusy { await roster.lookForSynced() }
+                takeSynced()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+        .alert("Remove \(removing?.label ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { server in
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+            Button("Remove", role: .destructive) { Task { await roster.removeSynced(server) } }
+        } message: { _ in
+            Text("It will be removed from iCloud. Devices already connected will stay connected.")
+        }
         .onChange(of: roster.setupOffers) { settle() }
         // Hermes's own app may have been set right while this was in the background.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -183,6 +228,10 @@ struct SetupView: View {
         // Escape goes back a step.
         .onExitCommand {
             guard !isBusy else { return }
+            if isSigningInAgain {
+                roster.cancelSignInAgain()
+                return
+            }
             if case .running = roster.installState { return }
             if case .failed = roster.installState {
                 roster.leaveInstall()
@@ -190,7 +239,7 @@ struct SetupView: View {
                 return
             }
             switch step {
-            case .password, .token, .unsupported: go(to: .address)
+            case .password, .token, .unsupported: change()
             case .install: leave(to: .address)
             case .address: if !roster.setupOffers.isEmpty { leave(to: .saved) }
             case .saved: break
@@ -210,7 +259,7 @@ struct SetupView: View {
         if case .running = roster.installState { return "Installing Hermes" }
         if case .failed = roster.installState { return "Couldn't install Hermes" }
         switch step {
-        case .saved, .address: return "Connect to Hermes"
+        case .saved, .address: return "Connect Hermie"
         case .install: return "Set up Hermes"
         case .password, .token, .unsupported: return "Sign in to Hermes"
         }
@@ -224,7 +273,7 @@ struct SetupView: View {
             Text("Stopped at \(stage).")
         } else {
             switch step {
-            case .saved: Text("Choose a Hermes found on this Mac.")
+            case .saved: Text("Choose a Hermes server.")
             case .address: Text("Enter the address of your Hermes server.")
             case .install: Text("No Hermes was found on this Mac.")
             case .password(let found), .token(let found), .unsupported(let found):
@@ -233,7 +282,7 @@ struct SetupView: View {
                     Text(found.endpoint.baseURL.absoluteString)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Button("Change") { go(to: .address) }
+                    Button("Change") { change() }
                         .buttonStyle(.plain)
                         .underline()
                         .disabled(isBusy)
@@ -286,7 +335,13 @@ struct SetupView: View {
         if case .running = roster.installState {
             return ("Cancel", {
                 roster.cancelInstall()
-                go(to: .install)
+                switch Self.placeAfterCancel(canInstall: roster.canInstallHermes, hasOffers: !roster.setupOffers.isEmpty) {
+                case .install: go(to: .install)
+                case .saved:
+                    if !roster.setupOffers.contains(where: { $0.id == chosen }) { chosen = roster.setupOffers.first?.id }
+                    go(to: .saved)
+                case .address: go(to: .address)
+                }
             })
         }
         if case .failed = roster.installState {
@@ -319,6 +374,7 @@ struct SetupView: View {
                     if !isBusy {
                         chosen = saved.id
                         hasChosenRow = true
+                        hasActed = true
                     }
                 } label: {
                     HStack(spacing: 10) {
@@ -345,6 +401,10 @@ struct SetupView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(chosen == saved.id ? .isSelected : [])
+                .modifier(Removable(server: saved.synced, isBusy: isBusy) {
+                    hasActed = true
+                    removing = $0
+                })
             }
         }
         .padding(4)
@@ -474,7 +534,8 @@ struct SetupView: View {
                     }
                 }
             }
-            Text("The ones you use for Hermes's dashboard. Your password is sent to this server once and isn't kept.")
+            Text(keepsPassword ? "The ones you use for Hermes's dashboard. Saved in iCloud Keychain for your other devices."
+                : "The ones you use for Hermes's dashboard. Your password is sent to this server once and isn't kept.")
                 .font(.system(size: 12))
                 .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
@@ -536,8 +597,8 @@ struct SetupView: View {
     }
 
     private func unsupportedCard(_ found: GatewayProbe.Found, _ theme: Theme) -> some View {
-        let ways = found.signInWays.isEmpty ? "a way Hermes Bot doesn't have yet" : found.signInWays.formatted(.list(type: .or))
-        return Text("This server signs in with \(ways), and not with a token. Hermes Bot can't sign in that way yet.")
+        let ways = found.signInWays.isEmpty ? "a way Hermie doesn't have yet" : found.signInWays.formatted(.list(type: .or))
+        return Text("This server signs in with \(ways), and not with a token. Hermie can't sign in that way yet.")
             .font(.system(size: 13))
             .foregroundStyle(theme.text)
             .multilineTextAlignment(.center)
@@ -560,18 +621,83 @@ struct SetupView: View {
         switch step {
         case .saved: if saved.isEmpty { go(to: roster.canInstallHermes ? .install : .address) }
         case .address:
-            if !saved.isEmpty, !hasChosenStep, address.isEmpty { go(to: .saved) }
+            if !saved.isEmpty, !hasChosenStep, !hasActed, address.isEmpty { go(to: .saved) }
             else if saved.isEmpty, roster.canInstallHermes, !hasChosenStep { go(to: .install) }
             else if focus == nil { focus = .address }
         case .install:
             if !roster.canInstallHermes { go(to: saved.isEmpty ? .address : .saved) }
+            // What iCloud holds is read a moment after this opens.
+            else if !roster.syncedOffers.isEmpty, roster.installState == .idle, !hasChosenStep, !hasActed { go(to: .saved) }
         case .password, .token, .unsupported: break
+        }
+    }
+
+    enum PlaceAfterCancel: Equatable { case install, saved, address }
+
+    /// Where Cancel leaves the person. Cancelled while Hermes starts, Hermes is already
+    /// installed, so the install step has nothing to offer: This Mac is in the list instead.
+    static func placeAfterCancel(canInstall: Bool, hasOffers: Bool) -> PlaceAfterCancel {
+        if canInstall { return .install }
+        return hasOffers ? .saved : .address
+    }
+
+    /// Signing in again to the gateway in use, which can be backed out of.
+    private var isSigningInAgain: Bool { roster.signInAsked?.again == true }
+
+    /// The password will be in iCloud Keychain, not only sent.
+    private var keepsPassword: Bool {
+        if case .password(let found) = step { return roster.keepsPassword(for: found) }
+        return false
+    }
+
+    /// Away from the server being signed in to, to another.
+    private func change() {
+        leave(to: roster.syncedOffers.isEmpty ? .address : .saved)
+    }
+
+    /// Asks for what a known server needs: its password, or otherwise what else it takes.
+    private func askSignIn(_ found: GatewayProbe.Found, username: String?, notice said: String?) {
+        address = found.endpoint.baseURL.absoluteString
+        filledIn = (address, username ?? "")
+        if let username {
+            go(to: .password(found))
+            self.username = username
+            focus = username.isEmpty ? .username : .password
+        } else {
+            go(to: found.takesToken == false ? .unsupported(found) : .token(found))
+        }
+        notice = said.map { Notice(text: $0) }
+    }
+
+    /// Nothing has been done here yet, so the screen may move on by itself: also from the
+    /// password it opened on by itself, which may have been on its way.
+    private var isUntouched: Bool {
+        guard !isBusy, !hasActed, !isSigningInAgain, roster.installState == .idle else { return false }
+        switch step {
+        case .saved, .address, .install, .password: return true
+        case .token, .unsupported: return false
+        }
+    }
+
+    /// Connects to a server of the person's that has come, or come into reach.
+    private func takeSynced() {
+        guard isUntouched, let server = roster.syncedToTake(after: triedUnasked) else { return }
+        triedUnasked.insert(server.id)
+        isBusy = true
+        Task {
+            _ = await roster.connect(toSynced: server)
+            isBusy = false
+            settle()
+            // Back to the field, which was turned off meanwhile.
+            try? await Task.sleep(for: .milliseconds(60))
+            if case .password = step, focus == nil { focus = .password }
         }
     }
 
     /// A move the person asked for, between the saved servers and the address.
     private func leave(to next: Step) {
         hasChosenStep = true
+        hasActed = true
         go(to: next)
     }
 
@@ -627,11 +753,13 @@ struct SetupView: View {
         }
         chosen = saved[(at + by + saved.count) % saved.count].id
         hasChosenRow = true
+        hasActed = true
         return .handled
     }
 
     private func act() {
         guard canAct else { return }
+        hasActed = true
         if case .failed = roster.installState {
             notice = nil
             Task { await roster.installHermes() }
@@ -668,6 +796,14 @@ struct SetupView: View {
                 guard let offer = roster.setupOffers.first(where: { $0.id == chosen }) else { return }
                 if case .install = offer.kind {
                     go(to: .install)
+                    return
+                }
+                if case .synced(let server) = offer.kind {
+                    switch await roster.connect(toSynced: server) {
+                    case .connected: break
+                    case .asks(let found, let username, let said): askSignIn(found, username: username, notice: said)
+                    case .failed(let why): notice = Notice(text: why)
+                    }
                     return
                 }
                 guard case .saved(let saved) = offer.kind else {
@@ -760,6 +896,24 @@ struct SetupView: View {
             } else {
                 go(to: found.takesToken == false ? .unsupported(found) : .token(found))
             }
+        }
+    }
+}
+
+/// The menu of a row for a server in iCloud, which is the one place it can be taken out.
+private struct Removable: ViewModifier {
+    let server: SyncedGateway?
+    let isBusy: Bool
+    let remove: (SyncedGateway) -> Void
+
+    func body(content: Content) -> some View {
+        if let server {
+            content.contextMenu {
+                DeleteItem(title: "Remove") { remove(server) }
+                    .disabled(isBusy)
+            }
+        } else {
+            content
         }
     }
 }

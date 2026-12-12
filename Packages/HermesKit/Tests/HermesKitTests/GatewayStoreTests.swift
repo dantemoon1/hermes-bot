@@ -72,16 +72,16 @@ struct GatewayStoreTests {
     @Test func aNameForTheGatewayStaysWithItAndGoesWhenAnotherTakesItsPlace() throws {
         try withStore { store, name in
             #expect(store.nickname == nil)
-            try store.save(SavedGateway(address: "http://100.100.1.2:9119", token: "t"))
-            store.setNickname("  Home server ")
-            #expect(GatewayStore(suite: name, service: name).nickname == "Home server")
+            try store.save(SavedGateway(address: "http://100.123.30.19:9119", token: "t"))
+            store.setNickname("  Moonbase ")
+            #expect(GatewayStore(suite: name, service: name).nickname == "Moonbase")
             // The same gateway saved again, as a renewed sign-in is, keeps its name.
-            try store.save(SavedGateway(address: "http://100.100.1.2:9119", token: "newer"))
-            #expect(store.nickname == "Home server")
+            try store.save(SavedGateway(address: "http://100.123.30.19:9119", token: "newer"))
+            #expect(store.nickname == "Moonbase")
             // Nothing but spaces takes the name away.
             store.setNickname("   ")
             #expect(store.nickname == nil)
-            store.setNickname("Home server")
+            store.setNickname("Moonbase")
             // Another gateway, this Mac, or none at all: the name does not carry over.
             try store.save(SavedGateway(address: "http://nas.local:9119", token: "t"))
             #expect(store.nickname == nil)
@@ -93,6 +93,24 @@ struct GatewayStoreTests {
             #expect(store.nickname == "Here")
             try store.clear()
             #expect(store.nickname == nil)
+        }
+    }
+
+    /// A name from when each device kept its own has no standing noted: it was given here.
+    @Test func howANameStandsBesideTheGatewaysIsKeptWithIt() throws {
+        try withStore { store, name in
+            try store.save(SavedGateway(address: "http://100.123.30.19:9119", token: "t"))
+            UserDefaults(suiteName: name)?.set("Moonbase", forKey: "gateway.nickname")
+            #expect(store.nickname == "Moonbase")
+            #expect(store.nicknameStanding == .own)
+            store.setNickname(nil, standing: .asked)
+            #expect(GatewayStore(suite: name, service: name).nicknameStanding == .asked)
+            store.setNickname("Base", standing: .gateways)
+            #expect(store.nicknameStanding == .gateways)
+            // Another gateway takes nothing of it over.
+            try store.save(SavedGateway(address: "http://nas.local:9119", token: "t"))
+            #expect(store.nickname == nil)
+            #expect(store.nicknameStanding == .own)
         }
     }
 

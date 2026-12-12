@@ -1,0 +1,301 @@
+@font-face {
+  font-family: Nunito;
+  src: url(assets/nunito.woff2) format('woff2');
+  font-weight: 200 1000;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'DM Sans';
+  src: url(assets/dm-sans.woff2) format('woff2');
+  font-weight: 100 1000;
+  font-display: swap;
+}
+
+* { box-sizing: border-box }
+:root {
+  --ink: #111e40;
+  --blue: #204fed;
+  --muted: #4a5a73;
+  --line: #dfe6f0;
+  font: 500 100%/1.5 'DM Sans', system-ui, sans-serif;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+body, figure, h1, h2, p { margin: 0 }
+button { font: inherit; color: inherit; border: none; cursor: pointer }
+a { color: inherit; text-decoration: none }
+a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--blue); outline-offset: 5px }
+p a { color: var(--blue); text-decoration: underline; text-underline-offset: .17em }
+img { display: block; height: auto }
+.wrap { width: min(88%, 1170px); margin-inline: auto }
+.nav, .brand, nav, .github, footer { display: flex; align-items: center }
+.nav { height: 90px; justify-content: space-between; position: relative; z-index: 1 }
+.brand { gap: 9px; font: 900 30px/1 Nunito, sans-serif; letter-spacing: -.055em }
+nav { gap: 34px; font-size: 16px; font-weight: 650; letter-spacing: -.02em }
+.github { padding: 9px 17px; gap: 6px; background: #ffffff82; border-radius: 32px; border: 1px solid #fff9 }
+nav a:hover, footer a:hover { color: var(--blue) }
+.github:hover { background: white }
+
+.hero { text-align: center; padding-top: clamp(22px,2vw,38px) }
+.sky {
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 auto;
+  height: 725px;
+  overflow: hidden;
+  background: linear-gradient(180deg,#8bc4ff 0%,#b9e0ff 35%,#ecf7ff 72%,white 92%);
+}
+.clouds { position: absolute; inset: 170px 0 0; background: url(assets/clouds.svg) top / 100% 570px no-repeat }
+.flight { position: relative; width: min(100%, 1560px); height: 540px; margin: auto }
+.flight svg { width: 100%; height: 100% }
+.fly {
+  position: absolute;
+  filter: drop-shadow(0 10px 9px #3260c526);
+  animation: drift 5.8s ease-in-out infinite;
+}
+.hermie { width: 7%; left: 15%; top: 25%; rotate: -9deg }
+.garden { width: 5.4%; right: 15.5%; top: 32%; rotate: 24deg; animation-delay: -2.3s }
+.trips { width: 4.6%; left: 16.8%; top: 66%; rotate: 11deg; animation-delay: -1s }
+.books { width: 5.7%; right: 18%; top: 66%; rotate: -6deg; animation-delay: -4s }
+@keyframes drift { 50% { transform: translateY(-9px) rotate(5deg) } }
+@media (prefers-reduced-motion: reduce) { .fly { animation: none } }
+
+h1, h2 {
+  font-family: Nunito, system-ui, sans-serif;
+  font-weight: 900;
+  letter-spacing: -.044em;
+  text-wrap: balance;
+}
+h1 { font-size: clamp(60px,6.48vw,100px); line-height: .99 }
+h2 { font-size: clamp(36px,3.75vw,54px); line-height: 1.07 }
+.intro {
+  max-width: 510px;
+  margin: 18px auto 0;
+  font-size: 21px;
+  letter-spacing: -.025em;
+  color: #2d4566;
+  line-height: 1.38;
+  text-wrap: balance;
+}
+.download {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 28px;
+  padding: 16px 28px;
+  border-radius: 60px;
+  color: white;
+  background: var(--ink);
+  box-shadow: 0 3px 5px #243e7124, 0 9px 18px #243e7124, inset 0 1px 3px #ffffff4a;
+  font-size: 18px;
+  letter-spacing: -.015em;
+  font-weight: 700;
+  transition: background .18s, transform .18s;
+}
+.download svg { margin-top: -3px }
+.download:hover { background: #243c71; transform: translateY(-2px) }
+.download:active { transform: translateY(1px) }
+.fine { margin-top: 13px; color: #476181; font-size: 14px }
+.fine span { margin-inline: 4px }
+
+.tour { margin: 44px auto 0; width: min(82%, 980px) }
+.window {
+  position: relative;
+  display: block;
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px #14254e20,0 3px 5px #2a467014,0 16px 40px -8px #1d427735,0 46px 86px -32px #294d842b;
+  cursor: zoom-in;
+}
+.window img { width: 100% }
+.window svg {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  color: white;
+  padding: 6px;
+  border-radius: 50%;
+  background: #111e40ca;
+  opacity: 0;
+}
+.window:hover svg, .window:focus-visible svg { opacity: 1 }
+@media (hover: none) { .window svg { opacity: 1 } }
+.choices:not([hidden]) {
+  display: inline-flex;
+  margin-top: 54px;
+  background: #f0f4fa;
+  border-radius: 40px;
+  padding: 5px;
+}
+.choices button {
+  padding: 10px 20px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -.015em;
+  background: none;
+  border-radius: 40px;
+}
+.choices button:hover { color: var(--blue) }
+.choices [aria-pressed=true] { color: white; background: var(--ink) }
+.captions { margin: 32px auto 0; max-width: 730px }
+.choices[hidden] + .captions { margin-top: 64px }
+.captions p, .mobile-copy p:not(.label) {
+  color: var(--muted);
+  margin: 16px auto 0;
+  font-size: 19px;
+  letter-spacing: -.018em;
+  line-height: 1.55;
+  max-width: 580px;
+  text-wrap: pretty;
+}
+dialog { border: none; padding: 0; background: transparent; max-width: 96vw; max-height: 96dvh }
+dialog::backdrop { background: #101a33b8 }
+body:has(dialog[open]) { overflow: hidden }
+.zoom { overflow: auto; max-height: calc(96dvh - 56px); border-radius: 13px }
+.zoom img { width: clamp(810px,94vw,min(1500px,135dvh)) }
+dialog form { display: flex; justify-content: end; padding: 6px 6px 10px }
+dialog button {
+  background: var(--ink);
+  color: white;
+  border-radius: 50%;
+  width: 40px;
+  height: 40px;
+  font-size: 24px;
+}
+
+.mobile {
+  margin-block: 100px;
+  background: linear-gradient(120deg,#d3ebff,#edf7ff);
+  border-radius: 44px;
+  display: flex;
+  align-items: center;
+  padding: 7% 6%;
+  gap: 8%;
+  scroll-margin-top: 40px;
+}
+.devices { position: relative; flex: 0 0 54% }
+.devices img {
+  padding: 2%;
+  background: #16171b;
+  box-shadow: 0 0 0 2px #5d6067, 0 3px 4px #15264844, 0 14px 35px #29457533;
+}
+.ipad { width: 94%; border-radius: 5% / 7% }
+.devices .iphone {
+  position: absolute;
+  right: 0;
+  bottom: -6%;
+  width: 25%;
+  padding: 1%;
+  border-radius: 19% / 9%;
+}
+.label { font-weight: 750; color: var(--blue); margin-bottom: 15px }
+.mobile-copy .availability:last-child { font-size: 16px; color: var(--ink); font-weight: 700 }
+.answers { max-width: 760px; margin-bottom: 120px }
+.answers h2 { margin-bottom: 32px }
+details { border-top: 1px solid var(--line) }
+details:last-child { border-bottom: 1px solid var(--line) }
+summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 21px;
+  font-weight: 700;
+  cursor: pointer;
+  letter-spacing: -.025em;
+  padding: 22px 0;
+}
+summary::-webkit-details-marker { display: none }
+summary::after { content: '+'; font-weight: 450; font-size: 26px; line-height: 1; margin-left: 20px }
+details[open] summary::after { content: '−' }
+details p, .policy p { font-size: 18px; color: var(--muted); line-height: 1.65 }
+details p { padding: 0 5% 24px 0 }
+footer { gap: 26px; padding: 32px 0 50px; border-top: 1px solid var(--line); font-weight: 650 }
+footer .brand { font-size: 25px }
+footer span { margin-right: auto; color: var(--muted); font-size: 14px; font-weight: 500 }
+
+@media (max-width: 1080px) {
+  .mobile { gap: 6%; padding: 6% 5% }
+  .mobile-copy p:not(.label) { font-size: 17px }
+  .sky { height: 650px }
+  .flight { height: 490px }
+  .fly { scale: 1.1 }
+  .hermie { left: 13% }
+  .garden { right: 13% }
+  .intro { font-size: 19px; width: 440px }
+  .clouds { top: 157px; background-size: 100% 492px }
+  .tour { width: 88% }
+}
+@media (max-width: 850px) {
+  .nav { height: 80px }
+  nav { gap: 22px; font-size: 15px }
+  .brand { font-size: 26px }
+  .brand img { width: 35px }
+  .mobile { flex-direction: column-reverse; gap: 36px; padding: 52px 7% 66px; text-align: center; margin-block: 66px }
+  .mobile-copy { max-width: 420px }
+  .mobile-copy br { display: none }
+  .devices { width: min(100%, 520px) }
+  .hermie { left: 9% }
+  .garden { right: 9% }
+  .trips { left: 13% }
+  .books { right: 13% }
+  .flight svg { display: none }
+  .tour { width: 92% }
+  footer { gap: 16px }
+}
+@media (max-width: 680px) {
+  .nav { width: 90%; height: 70px }
+  nav { gap: 15px; font-size: 14px }
+  .brand { font-size: 24px; gap: 6px }
+  .brand img { width: 30px }
+  nav .privacy { display: none }
+  .github { padding: 7px 11px; gap: 3px }
+  .github svg { width: 14px }
+  .hero { padding-top: 78px }
+  h1 { font-size: min(11.45vw,62px); line-height: 1.01 }
+  .intro { width: min(88%,390px); margin-top: 16px; font-size: 17px; line-height: 1.43 }
+  .sky { height: 560px }
+  .clouds { top: 204px; background-size: 119% 340px }
+  .flight { height: 405px }
+  .flight svg { display: block; position: absolute; height: 246px; top: 12px; left: -9%; width: 118% }
+  .flight svg g[stroke] { stroke-width: 5px; stroke-dasharray: 11 16 }
+  .fly { scale: 1 }
+  .hermie { left: 14%; width: 51px; top: 21% }
+  .garden { right: 15%; width: 39px; top: 23% }
+  .trips, .books { top: calc(313px + min(18vw,92px)) }
+  .trips { left: 7%; width: 34px }
+  .books { right: 6%; width: 39px }
+  .fine { font-size: 13px; margin-top: 10px }
+  .download { font-size: 16px; padding: 14px 22px; margin-top: 22px; gap: 8px }
+  .download svg { width: 19px }
+  .tour { width: 93%; margin-top: 34px }
+  .window { border-radius: 10px }
+  .choices:not([hidden]) { padding: 4px; margin-top: 32px }
+  .choices button { padding: 11px clamp(9px,2.4vw,17px); font-size: clamp(12px,3.45vw,15px) }
+  .captions { margin-top: 24px; padding-inline: 3% }
+  .captions p, .mobile-copy p:not(.label), details p, .policy p { font-size: 16px }
+  h2 { font-size: 34px }
+  .mobile { border-radius: 28px; width: 93%; padding: 42px 6% 54px; margin-block: 56px }
+  .answers { margin-bottom: 64px }
+  .answers h2 { margin-bottom: 24px }
+  summary { font-size: 18px; padding: 18px 0 }
+  footer { flex-wrap: wrap; padding-block: 24px 36px; font-size: 15px }
+  footer .brand { margin-right: auto; font-size: 22px }
+  footer span { order: 1; width: 100% }
+}
+@media (max-width: 370px) {
+  .nav { width: 93% }
+  nav { gap: 10px; font-size: 13px }
+  .brand { font-size: 21px }
+  .brand img { width: 26px }
+  .trips { left: 4%; width: 29px }
+  .books { right: 3%; width: 33px }
+  .choices button { padding-inline: 7px }
+}
+
+.privacy-page { background: linear-gradient(#b9dfff,white 390px) no-repeat }
+.policy { max-width: 720px; padding: clamp(44px,6vw,96px) 0 100px }
+.policy h1 { font-size: clamp(38px,7vw,70px) }
+.policy h1 + p { font-size: 15px; margin-top: 8px }
+.policy h2 { font-size: clamp(26px,4vw,34px); margin-top: 48px }
+.policy p { margin-top: 14px }

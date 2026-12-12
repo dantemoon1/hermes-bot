@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 570" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="mist" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".52" stop-color="#f3faff"/>
+      <stop offset="1" stop-color="#b4d9ff"/>
+    </linearGradient>
+    <linearGradient id="foreground" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".48" stop-color="#e7f3ff"/>
+      <stop offset=".9" stop-color="#fff"/>
+    </linearGradient>
+    <linearGradient id="shade" x2="0" y2="1">
+      <stop stop-color="#aed2fc"/>
+      <stop offset="1" stop-color="#edf7ff"/>
+    </linearGradient>
+  </defs>
+  <g fill="white" opacity=".55">
+    <path d="M0 31Q57 14 88 58Q119 47 142 73Q167 69 195 88L0 92Z"/>
+    <path d="M1440 7Q1383 4 1363 49Q1347 42 1338 57Q1312 58 1300 68L1440 65Z"/>
+    <path d="M192 195Q218 182 241 185Q270 140 318 170Q350 155 376 184Q411 181 439 194Z"/>
+    <path d="M990 217Q1010 204 1047 202Q1064 173 1096 188Q1137 135 1177 182Q1206 172 1224 199L1292 211Z"/>
+  </g>
+  <path fill="url(#mist)" d="M0 118C69 111 106 153 119 204C141 190 184 204 202 243Q245 237 267 274C317 253 356 269 372 304Q416 302 433 334Q495 322 519 460L941 460Q942 347 992 346Q1005 293 1066 304Q1084 277 1118 276Q1149 246 1190 260C1199 202 1241 178 1281 186Q1310 151 1354 166C1366 130 1402 109 1440 103V500H0Z"/>
+  <path fill="url(#shade)" opacity=".64" d="M0 183Q79 159 106 226Q164 220 181 260Q224 251 241 290Q295 275 340 315Q407 310 425 470H1020Q1047 334 1080 330Q1126 275 1200 292Q1215 225 1268 232Q1296 173 1367 201Q1390 150 1440 152V481H0Z"/>
+  <path fill="url(#foreground)" d="M0 240Q39 224 78 260Q92 252 112 259C150 260 167 283 179 315Q227 292 272 336Q358 321 382 420Q476 406 511 530H993Q992 430 1080 408Q1108 353 1165 354C1196 294 1256 287 1295 312C1305 279 1337 258 1377 260Q1396 227 1440 223V570H0Z"/>
+  <path fill="white" d="M0 395Q20 360 66 365Q94 325 144 346Q114 348 106 368Q196 363 221 428Q293 403 335 485H1112Q1147 423 1212 436Q1238 370 1320 385Q1337 327 1383 331Q1363 337 1359 354Q1412 336 1440 370V570H0Z"/>
+</svg>

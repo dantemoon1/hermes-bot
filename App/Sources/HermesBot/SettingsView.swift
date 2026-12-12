@@ -1,3 +1,4 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -32,10 +33,19 @@ struct SettingsView: View {
     private let updates = Updates.shared
     let close: () -> Void
     @AppStorage(Appearance.key) private var appearance = Appearance.system
+    @AppStorage(AppIconChoice.key) private var appIcon = AppIconChoice.automatic
+    /// How tall the cards are, so the panel is no taller than they need.
+    @State private var cardsHeight: CGFloat = 0
+    @AppStorage(SentBubble.colorKey) private var takesBotColor = true
     @State private var isConfirmingSignOut = false
+    @State private var showsPairing = false
+    /// Read when Settings opens: the token comes from the Keychain.
+    @State private var pairing = RosterModel.Pairing.nothing
     @State private var isConfirmingNeverAsk = false
     @State private var isNaming = false
     @State private var name = ""
+    /// The name when its field opened.
+    @State private var nameAtOpen = ""
     @FocusState private var isNamingFocused: Bool
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var scheme
@@ -62,213 +72,208 @@ struct SettingsView: View {
                 .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Close")
             }
-
-            section("Gateway", theme)
-            card(theme) {
-                HStack(spacing: 12) {
-                    GatewayBadge(isOnCard: true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        if isNaming {
-                            TextField(roster.gatewayAddress ?? "Name", text: $name)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 14))
-                                .foregroundStyle(theme.text)
-                                .focused($isNamingFocused)
-                                .onSubmit(finishNaming)
-                                // Escape leaves the name as it was, and Settings open.
-                                .onExitCommand { isNaming = false }
-                                .accessibilityLabel("Gateway name")
-                        } else {
-                            HStack(spacing: 6) {
-                                Text(roster.gatewayName ?? "Not connected")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(theme.text)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                if roster.gatewayAddress != nil, !roster.gatewayIsFixed {
-                                    // A name of the person's own in place of a long address.
-                                    WhenHovered { isHovered in
-                                        Button {
-                                            name = roster.gatewayNickname ?? ""
-                                            isNaming = true
-                                            isNamingFocused = true
-                                        } label: {
-                                            Image(systemName: "pencil")
-                                                .font(.system(size: 11, weight: .medium))
-                                                .foregroundStyle(isHovered ? theme.text : theme.secondaryText)
-                                                .frame(width: 20, height: 20)
-                                                .background(theme.hover.opacity(isHovered ? 1 : 0), in: Circle())
-                                                .contentShape(Circle())
+            // The cards scroll under the title when the window is too short for them all,
+            // and the panel is as tall as they are when it is not.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    section("Gateway", theme)
+                    card(theme) {
+                        HStack(spacing: 12) {
+                            GatewayBadge(isOnCard: true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                if isNaming {
+                                    TextField(roster.gatewayAddress ?? "Name", text: $name)
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(theme.text)
+                                        .focused($isNamingFocused)
+                                        .onSubmit(finishNaming)
+                                        // Escape leaves the name as it was, and Settings open.
+                                        .onExitCommand { isNaming = false }
+                                        .accessibilityLabel("Gateway name")
+                                } else {
+                                    HStack(spacing: 6) {
+                                        Text(roster.gatewayName ?? "Not connected")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(theme.text)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if roster.gatewayAddress != nil, !roster.gatewayIsFixed {
+                                            // A name of the person's own in place of a long address.
+                                            WhenHovered { isHovered in
+                                                Button {
+                                                    name = roster.gatewayNickname ?? ""
+                                                    nameAtOpen = name
+                                                    isNaming = true
+                                                    isNamingFocused = true
+                                                } label: {
+                                                    Image(systemName: "pencil")
+                                                        .font(.system(size: 11, weight: .medium))
+                                                        .foregroundStyle(isHovered ? theme.text : theme.secondaryText)
+                                                        .frame(width: 20, height: 20)
+                                                        .background(theme.hover.opacity(isHovered ? 1 : 0), in: Circle())
+                                                        .contentShape(Circle())
+                                                }
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Rename")
+                                            .accessibilityLabel("Rename gateway")
                                         }
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("Rename")
-                                    .accessibilityLabel("Rename gateway")
                                 }
+                                Text(status)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(theme.secondaryText)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            if !roster.gatewayIsFixed {
+                                pill("Disconnect", theme) { isConfirmingSignOut = true }
                             }
                         }
-                        Text(status)
-                            .font(.system(size: 12))
-                            .foregroundStyle(theme.secondaryText)
-                            .lineLimit(2)
-                    }
-                    Spacer()
-                    if !roster.gatewayIsFixed {
-                        pill("Disconnect", theme) { isConfirmingSignOut = true }
-                    }
-                }
-                .padding(14)
-                if roster.canAddProvider, roster.phase == .loaded {
-                    theme.hairline.frame(height: 1)
-                        .padding(.horizontal, 14)
-                    HStack {
-                        Text("Model providers")
-                            .font(.system(size: 14))
-                            .foregroundStyle(theme.text)
-                        Spacer(minLength: 12)
-                        pill("Add a Provider…", theme) {
-                            close()
-                            roster.addProvider()
+                        .padding(14)
+                        if roster.canAddProvider, roster.phase == .loaded {
+                            theme.hairline.frame(height: 1)
+                                .padding(.horizontal, 14)
+                            HStack {
+                                Text("Model providers")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(theme.text)
+                                Spacer(minLength: 12)
+                                pill("Add a Provider…", theme) {
+                                    close()
+                                    roster.addProvider()
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 46)
+                        }
+                        // A code the iPhone app scans: the address and, for a token gateway, the token.
+                        if roster.phase == .loaded, pairing != .nothing {
+                            theme.hairline.frame(height: 1)
+                                .padding(.horizontal, 14)
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Pair with iPhone")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(theme.text)
+                                    if pairing == .onlyThisMac {
+                                        Text("Hermes on this Mac can't be reached from an iPhone.")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(theme.secondaryText)
+                                    }
+                                }
+                                Spacer(minLength: 12)
+                                if case .code(let code) = pairing {
+                                    pill("Show Code", theme) { showsPairing = true }
+                                        .popover(isPresented: $showsPairing, arrowEdge: .trailing) { PairingCodeView(code: code) }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 46)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 46)
-                }
-            }
 
-            // Only where the gateway scopes settings per bot and knows approvals.mode.
-            if roster.approvals != .unknown, roster.approvals != .unavailable {
-                section("Permissions", theme)
-                card(theme) {
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Approvals")
+                    // Only where the gateway scopes settings per bot and knows approvals.mode.
+                    if roster.approvals != .unknown, roster.approvals != .unavailable {
+                        section("Permissions", theme)
+                        card(theme) {
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Approvals")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(theme.text)
+                                    Text(roster.approvalsProblem ?? approvalsNote)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(theme.secondaryText)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if roster.approvals == .unconfirmed {
+                                        pill("Try Again", theme) { Task { await roster.tryApprovalsAgain() } }
+                                            .padding(.top, 6)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Menu {
+                                    ForEach(ApprovalMode.allCases, id: \.self) { mode in
+                                        Toggle(isOn: Binding(
+                                            get: { roster.approvals == .every(mode) },
+                                            set: { _ in
+                                                guard roster.approvals != .every(mode) else { return }
+                                                if mode == .off { isConfirmingNeverAsk = true } else { Task { await roster.setApprovals(mode) } }
+                                            }
+                                        )) {
+                                            Text(Self.name(of: mode))
+                                            Text(Self.summary(of: mode))
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(approvalsLabel)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(theme.secondaryText)
+                                    }
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(theme.text)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .background(theme.raised, in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.hairline))
+                                }
+                                .menuStyle(.button)
+                                .buttonStyle(.plain)
+                                .fixedSize()
+                                .accessibilityLabel("Approvals")
+                                // One change at a time, as it goes to every bot in turn.
+                                .disabled(roster.isSettingApprovals || roster.approvals == .checking)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                        }
+                    }
+
+                    section("Appearance", theme)
+                    card(theme) {
+                        HStack {
+                            Text("Theme")
                                 .font(.system(size: 14))
                                 .foregroundStyle(theme.text)
-                            Text(roster.approvalsProblem ?? approvalsNote)
-                                .font(.system(size: 12))
-                                .foregroundStyle(theme.secondaryText)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if roster.approvals == .unconfirmed {
-                                pill("Try Again", theme) { Task { await roster.tryApprovalsAgain() } }
-                                    .padding(.top, 6)
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        Menu {
-                            ForEach(ApprovalMode.allCases, id: \.self) { mode in
-                                Toggle(isOn: Binding(
-                                    get: { roster.approvals == .every(mode) },
-                                    set: { _ in
-                                        guard roster.approvals != .every(mode) else { return }
-                                        if mode == .off { isConfirmingNeverAsk = true } else { Task { await roster.setApprovals(mode) } }
-                                    }
-                                )) {
-                                    Text(Self.name(of: mode))
-                                    Text(Self.summary(of: mode))
+                            Spacer()
+                            Menu {
+                                Picker("Theme", selection: $appearance) {
+                                    ForEach(Appearance.allCases) { Text($0.name).tag($0) }
                                 }
+                                .pickerStyle(.inline)
+                                .labelsHidden()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(appearance.name)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(theme.secondaryText)
+                                }
+                                .font(.system(size: 13))
+                                .foregroundStyle(theme.text)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(theme.raised, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.hairline))
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(approvalsLabel)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(theme.secondaryText)
-                            }
-                            .font(.system(size: 13))
-                            .foregroundStyle(theme.text)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(theme.raised, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.hairline))
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .accessibilityLabel("Theme")
                         }
-                        .menuStyle(.button)
-                        .buttonStyle(.plain)
-                        .fixedSize()
-                        .accessibilityLabel("Approvals")
-                        // One change at a time, as it goes to every bot in turn.
-                        .disabled(roster.isSettingApprovals || roster.approvals == .checking)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                }
-            }
-
-            section("Appearance", theme)
-            card(theme) {
-                HStack {
-                    Text("Theme")
-                        .font(.system(size: 14))
-                        .foregroundStyle(theme.text)
-                    Spacer()
-                    Menu {
-                        Picker("Theme", selection: $appearance) {
-                            ForEach(Appearance.allCases) { Text($0.name).tag($0) }
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(appearance.name)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(theme.secondaryText)
-                        }
-                        .font(.system(size: 13))
-                        .foregroundStyle(theme.text)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(theme.raised, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.hairline))
-                    }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .accessibilityLabel("Theme")
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 46)
-            }
-
-            // Out of the way, for anyone who wants to say thanks.
-            section("About", theme)
-            card(theme) {
-                HStack {
-                    Text("Hermes Bot is free. If it's useful to you, you can buy me a coffee.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(theme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 12)
-                    pill("Ko-fi", theme) {
-                        if let link = URL(string: "https://ko-fi.com/dantemoony") { openURL(link) }
-                    }
-                    .help("Opens ko-fi.com/dantemoony in your browser")
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                if let current = updates.current {
-                    theme.hairline.frame(height: 1)
                         .padding(.horizontal, 14)
-                    HStack {
-                        Text("Version \(current)")
-                            .font(.system(size: 14))
-                            .foregroundStyle(theme.text)
-                        Spacer(minLength: 12)
-                        if updates.isOn {
-                            pill("Check for Updates", theme, isEnabled: updates.canCheck) { updates.check() }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 46)
-                    if updates.isOn {
+                        .frame(height: 46)
                         theme.hairline.frame(height: 1)
                             .padding(.horizontal, 14)
                         HStack {
-                            Text("Check for updates automatically")
+                            Text(SentBubble.colorLabel)
                                 .font(.system(size: 14))
                                 .foregroundStyle(theme.text)
                             Spacer(minLength: 12)
-                            Toggle("Check for updates automatically", isOn: Bindable(updates).checksAutomatically)
+                            Toggle(SentBubble.colorLabel, isOn: $takesBotColor)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
@@ -277,9 +282,66 @@ struct SettingsView: View {
                         }
                         .padding(.horizontal, 14)
                         .frame(minHeight: 46)
+                        theme.hairline.frame(height: 1)
+                            .padding(.horizontal, 14)
+                        appIconRow(theme)
+                    }
+
+                    // Out of the way, for anyone who wants to say thanks.
+                    section("About", theme)
+                    card(theme) {
+                        HStack {
+                            Text("Hermie is free. If it's useful to you, you can buy me a coffee.")
+                                .font(.system(size: 13))
+                                .foregroundStyle(theme.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 12)
+                            pill("Ko-fi", theme) {
+                                if let link = URL(string: "https://ko-fi.com/dantemoony") { openURL(link) }
+                            }
+                            .help("Opens ko-fi.com/dantemoony in your browser")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        if let current = updates.current {
+                            theme.hairline.frame(height: 1)
+                                .padding(.horizontal, 14)
+                            HStack {
+                                Text("Version \(current)")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(theme.text)
+                                Spacer(minLength: 12)
+                                if updates.isOn {
+                                    pill("Check for Updates", theme, isEnabled: updates.canCheck) { updates.check() }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 46)
+                            if updates.isOn {
+                                theme.hairline.frame(height: 1)
+                                    .padding(.horizontal, 14)
+                                HStack {
+                                    Text("Check for updates automatically")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(theme.text)
+                                    Spacer(minLength: 12)
+                                    Toggle("Check for updates automatically", isOn: Bindable(updates).checksAutomatically)
+                                        .labelsHidden()
+                                        .toggleStyle(.switch)
+                                        .controlSize(.small)
+                                        // An on switch is a selection.
+                                        .tint(theme.unread)
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 46)
+                            }
+                        }
                     }
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardsHeight = $0 }
             }
+            .frame(maxHeight: cardsHeight)
+            .scrollBounceBehavior(.basedOnSize)
         }
         .padding(22)
         .frame(width: 460)
@@ -288,6 +350,8 @@ struct SettingsView: View {
         // One shadow, under the panel as a whole, not one under every card inside it.
         .compositingGroup()
         .shadow(color: .black.opacity(0.25), radius: 30, y: 10)
+        // Clear of the window's edges, however tall the cards are.
+        .padding(.vertical, 28)
         // Reads when Settings opens, again once the roster finishes loading, and quietly rechecks
         // while Settings stays visible so remote bot or mode changes cannot leave a stale claim.
         .task(id: roster.phase) {
@@ -307,6 +371,8 @@ struct SettingsView: View {
         } message: {
             Text("Every bot on \(roster.gatewayName ?? "this gateway") will stop asking before running commands, including ones that delete files.")
         }
+        .onAppear { pairing = roster.pairing() }
+        .onChange(of: roster.phase) { pairing = roster.pairing() }
         .confirmationDialog(roster.isThisMac ? "Disconnect from Hermes on this Mac?" : "Disconnect from this gateway?", isPresented: $isConfirmingSignOut) {
             Button("Disconnect", role: .destructive) {
                 close()
@@ -314,6 +380,7 @@ struct SettingsView: View {
             }
         } message: {
             Text(roster.isThisMac ? "Your bots and their chats stay in Hermes."
+                : roster.isSynced ? "Only this Mac will disconnect. The server stays in iCloud, and your bots and their chats stay on the gateway."
                 : roster.isSignedIn ? "Its address and your sign-in are removed from this Mac. Your bots and their chats stay on the gateway."
                 : "Its address and token are removed from this Mac. Your bots and their chats stay on the gateway.")
         }
@@ -376,8 +443,57 @@ struct SettingsView: View {
     }
 
     private func finishNaming() {
-        roster.nameGateway(name)
+        // Only what the person typed: another device may have named it since this was opened.
+        if name != nameAtOpen { roster.nameGateway(name) }
         isNaming = false
+    }
+
+    /// The icon in the Dock: the system's, or one of the three whatever the system's style.
+    /// macOS reads an app's icon from its signed bundle, so the choice shows only while the
+    /// app is open (`DockIcon`), and the caption says so.
+    private func appIconRow(_ theme: Theme) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(AppIconChoice.label)
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.text)
+                Text("Changes the Dock icon while open.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            HStack(spacing: 8) {
+                ForEach(AppIconChoice.allCases) { choice in
+                    let isChosen = appIcon == choice
+                    WhenHovered { isHovered in
+                        Button { appIcon = choice } label: {
+                            VStack(spacing: 4) {
+                                AppIconChoiceArt(choice, side: 36, cornerRadius: 8)
+                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.hairline, lineWidth: 1))
+                                    .padding(3)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(
+                                            isChosen ? theme.unread : isHovered ? theme.secondaryText.opacity(0.35) : .clear,
+                                            lineWidth: 2))
+                                Text(choice.name)
+                                    .font(.system(size: 11, weight: isChosen ? .medium : .regular))
+                                    .foregroundStyle(isChosen ? theme.text : theme.secondaryText)
+                                    .frame(minWidth: 42)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(choice.spokenName)
+                    .accessibilityAddTraits(isChosen ? .isSelected : [])
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(AppIconChoice.label)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private func section(_ title: String, _ theme: Theme) -> some View {
@@ -413,21 +529,5 @@ struct SettingsView: View {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .fixedSize()
-    }
-}
-
-/// The gateway, wherever it is shown: the same mark in the sidebar's footer and in Settings.
-struct GatewayBadge: View {
-    /// On a card the disc is a step off the card, as it is a step off the sidebar there.
-    var isOnCard = false
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let theme = Theme(scheme)
-        Image(systemName: "server.rack")
-            .font(.system(size: 13))
-            .foregroundStyle(theme.secondaryText)
-            .frame(width: 34, height: 34)
-            .background(isOnCard ? theme.raised : theme.surface, in: Circle())
     }
 }

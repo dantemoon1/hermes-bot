@@ -71,6 +71,72 @@ struct BotCreationTests {
         }
     }
 
+    /// A gateway that counts its saves of our notes says so on every bot, also one never saved.
+    @Test func theRevisionOfOurNotesIsReadWhereTheGatewayCountsThem() throws {
+        func revision(_ rest: String) throws -> Int? {
+            try JSONDecoder().decode(Bot.self, from: Data(#"{"name":"garden"\#(rest)}"#.utf8)).notesRevision
+        }
+        #expect(try revision(#","ui_meta_revisions":{"hermes-bot":7,"hermes-bots":2}"#) == 7)
+        #expect(try revision(#","ui_meta_revisions":{"hermes-bots":2}"#) == 0)
+        #expect(try revision(#","ui_meta_revisions":{}"#) == 0)
+        // From before it counted: the field is not to be sent.
+        #expect(try revision("") == nil)
+        #expect(try revision(#","ui_meta_revisions":null"#) == nil)
+        #expect(try revision(#","ui_meta_revisions":"x""#) == nil)
+    }
+
+    @Test func aSaveNamesTheRevisionItWasReadAtForOurKeyOnly() async throws {
+        let (gateway, endpoint) = try await FakeGateway.start { id, _ in
+            [#"{"jsonrpc":"2.0","id":\#(id),"result":{"ok":true,"applied":{"ui_meta":true}}}"#]
+        }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "t")
+        await client.connect()
+        try await client.saveMeta(.object([:]), forBot: "garden", at: 3)
+        try await client.saveMeta(.object([:]), forBot: "garden", at: nil)
+        let saves = gateway.params(of: "profiles.configure")
+        #expect(saves[0]["ui_meta_expected_revisions"] as? [String: Int] == ["hermes-bot": 3])
+        #expect(saves[1].keys.sorted() == ["name", "ui_meta"])
+    }
+
+    /// Refused because the notes moved on is not the gateway keeping none of them.
+    @Test func aSaveOvertakenIsToldFromOneNotKept() async throws {
+        let (gateway, endpoint) = try await FakeGateway.start { id, _ in
+            [#"{"jsonrpc":"2.0","id":\#(id),"result":{"ok":false,"applied":{"ui_meta":false,"ui_meta_conflicts":{"hermes-bot":{"expected":3,"actual":4}},"ui_meta_revisions":{"hermes-bot":4}}}}"#]
+        }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "t")
+        await client.connect()
+        await #expect(throws: GatewayClient.NotesOvertaken()) {
+            try await client.saveMeta(.object([:]), forBot: "garden", at: 3)
+        }
+    }
+
+    /// The gateway's own id comes with its bots; only a plain one is taken, and one it stops giving is let go of.
+    @Test func theGatewaysIdComesWithItsBots() async throws {
+        let replies = Replies([#","install_id":"0123456789abcdef0123456789abcdef""#, #","install_id":"../x y""#, ""])
+        let (gateway, endpoint) = try await FakeGateway.start { id, _ in
+            [#"{"jsonrpc":"2.0","id":\#(id),"result":{"profiles":[{"name":"default","is_default":true}]\#(replies.next())}}"#]
+        }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "t")
+        await client.connect()
+        #expect(await client.installID == nil)
+        _ = try await client.listBots()
+        #expect(await client.installID == "0123456789abcdef0123456789abcdef")
+        _ = try await client.listBots()
+        #expect(await client.installID == nil)
+        _ = try await client.listBots()
+        #expect(await client.installID == nil)
+    }
+
+    private final class Replies: @unchecked Sendable {
+        private let lock = NSLock()
+        private var left: [String]
+        init(_ replies: [String]) { left = replies }
+        func next() -> String { lock.withLock { left.isEmpty ? "" : left.removeFirst() } }
+    }
+
     @Test func aFirstChatIsStartedUnderTheOneTitleAndTitledAtOnce() async throws {
         let seen = Seen()
         let (gateway, endpoint) = try await FakeGateway.start { id, method in

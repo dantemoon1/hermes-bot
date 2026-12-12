@@ -2,19 +2,21 @@ import Foundation
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// Choosing a bot's model and how hard it thinks, against the pretend gateway.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct ModelTests {
-    private func open(_ pretend: SendingTests.Pretend) async -> RosterModel {
+    private func open(_ pretend: Pretend) async -> RosterModel {
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         return roster
     }
 
     @Test func onlySignedInProvidersAreOfferedWithWhatEachModelCanDo() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let options = try #require(await roster.modelOptions(for: garden))
@@ -30,7 +32,7 @@ struct ModelTests {
     }
 
     @Test func aModelIsSavedOnTheBotAndShownFromTheGateway() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await roster.setModel(ModelChoice(provider: "lumen", model: "lumen-6"), for: garden) == .saved)
@@ -44,7 +46,7 @@ struct ModelTests {
     /// Changed on another device, or in Hermes's own app, while this app's roster still holds
     /// the old model: the pane goes by what the gateway says when it opens.
     @Test func aModelChangedElsewhereIsShownAndTheOldOneCanBeChosenAgain() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let elsewhere = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
@@ -77,7 +79,7 @@ struct ModelTests {
     }
 
     @Test func aCostlyModelWaitsForThePersonToAgree() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let costly = ModelChoice(provider: "northwind", model: "orbit-max")
@@ -93,7 +95,7 @@ struct ModelTests {
     }
 
     @Test func aModelTheGatewayDidNotSaveIsAFailure() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         // A provider the gateway is not signed in to: it answers, and says it saved nothing.
@@ -103,7 +105,7 @@ struct ModelTests {
     }
 
     @Test func reasoningIsReadAndSavedOnTheBot() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let main = try #require(roster.mainBot)
@@ -116,7 +118,7 @@ struct ModelTests {
     }
 
     @Test func reasoningFixedByAnAdministratorSaysSoPlainly() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let books = try #require(roster.bots.first { $0.name == "books" })
         let trouble = try #require(await roster.setReasoning(.high, for: books))
@@ -125,7 +127,7 @@ struct ModelTests {
     }
 
     @Test func aGatewayWithoutModelsHidesTheControlsAndStopsAsking() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-models")
+        let pretend = try await Pretend(whenBusy: "no-models")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await roster.modelOptions(for: garden) == nil)
@@ -138,7 +140,7 @@ struct ModelTests {
 
     /// Hermes before 0.21.6 reads and writes the main bot's settings whichever is named.
     @Test func reasoningIsNotOfferedWhereItWouldChangeTheMainBot() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "unscoped")
+        let pretend = try await Pretend(whenBusy: "unscoped")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await roster.reasoning(of: garden) == nil)
@@ -150,7 +152,7 @@ struct ModelTests {
     }
 
     @Test func reasoningIsNotOfferedWhereTheSessionAuthorityHandlesChats() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "authority")
+        let pretend = try await Pretend(whenBusy: "authority")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await roster.reasoning(of: garden) == nil)
@@ -158,7 +160,7 @@ struct ModelTests {
     }
 
     @Test func aPaneOpenedDuringASaveReadsWhatItSaved() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let saving = Task { await roster.setReasoning(.high, for: garden) }

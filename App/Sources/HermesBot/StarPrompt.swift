@@ -2,7 +2,7 @@ import AppKit
 import HermesBotUI
 import SwiftUI
 
-/// Asks, once, for a star on GitHub (after T3 Code's own prompt). After more than five
+/// Asks, once, for a star on GitHub. After more than five
 /// messages sent, at most once per run of the app, and only once the person has left the
 /// app alone for 30 seconds while it is in front, so it never comes up mid-typing. Answered
 /// either way, it never comes back. Kept on this Mac only: it is about the app, not a bot.
@@ -136,7 +136,7 @@ struct StarPromptCard: View {
                     .padding(.top, 1)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Enjoying Hermes Bot?")
+                    Text("Enjoying Hermie?")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(theme.text)
                     Text("Give it a star on GitHub to let us know!")

@@ -6,6 +6,8 @@ import SwiftUI
 import Testing
 import WebKit
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// Pages a bot places in its chat, shown in a real web view.
 @MainActor
@@ -65,7 +67,7 @@ struct PageTests {
     }
 
     @Test func aPageFromTheGatewayIsShownAsTallAsItIsInTheAppsColours() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         let bot = try #require(roster.bots.first { $0.name == "garden" })
@@ -542,7 +544,7 @@ struct PageTests {
     /// Scripts and stylesheets a bot saved beside its page are fetched from the gateway
     /// and the page is drawn with them, whatever words they hold.
     @Test func aPageIsDrawnWithTheFilesBesideIt() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         let bot = try #require(roster.bots.first { $0.name == "garden" })

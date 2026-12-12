@@ -1,4 +1,5 @@
 import AppKit
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -109,8 +110,8 @@ struct HandedFile: View {
         }
     }
 
-    /// The most a picture may weigh to be fetched for showing. Anything larger is a file.
-    nonisolated static let pictureLimit = 15_000_000
+    /// The most a picture may weigh to be fetched for showing (`PickedFile.pictureLimit`).
+    nonisolated static let pictureLimit = PickedFile.pictureLimit
 
     /// A picture made from what the gateway sent, drawn no larger than a chat needs.
     /// What it is is read from the bytes, not the name, and it is turned away before any
@@ -226,7 +227,7 @@ struct HandedFile: View {
         do {
             try data.write(to: staged, options: .withoutOverwriting)
             var values = URLResourceValues()
-            values.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload, kLSQuarantineAgentNameKey as String: "Hermes Bot"]
+            values.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload, kLSQuarantineAgentNameKey as String: "Hermie"]
             try staged.setResourceValues(values)
             // Read back from the file itself, not from what was just set on this value.
             staged.removeAllCachedResourceValues()

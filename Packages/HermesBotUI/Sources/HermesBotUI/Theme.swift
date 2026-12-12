@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The app's colours. Mostly neutral greys: avatars carry the colour, with a few small accents.
+/// The app's colours. Mostly neutral greys: avatars carry the colour, with a few small
+/// accents, Hermes Cobalt for unread and selection among them.
 public struct Theme: Sendable {
     public let sidebar: Color
     public let canvas: Color
@@ -15,8 +16,6 @@ public struct Theme: Sendable {
     public let bubbleEdge: Color
     /// A block of code inside a bot's bubble: set into it.
     public let codeBlock: Color
-    /// The bubble around what the person sent: a clear step away from `bubble`.
-    public let sentBubble: Color
     /// Round buttons and pills that float over content.
     public let control: Color
     /// A button sitting on a card: a step lighter than the card in dark, white in light.
@@ -27,8 +26,7 @@ public struct Theme: Sendable {
     /// Under the pointer, for a button that has no fill of its own.
     public let hover: Color
     public let hairline: Color
-    /// The dot on a bot that has said something not yet read: the one colour outside the
-    /// avatars, as in the reference.
+    /// The dot on a bot that has said something not yet read, and selection: Hermes Cobalt.
     public let unread: Color
     /// The star on the card asking for a star on GitHub.
     public let star: Color
@@ -59,7 +57,6 @@ public struct Theme: Sendable {
         bubble = Color(hex: dark ? 0x1F1F1F : 0xF2F2F2)
         bubbleEdge = dark ? .white.opacity(0.08) : .black.opacity(0.05)
         codeBlock = Color(hex: dark ? 0x151515 : 0xFAFAFA)
-        sentBubble = Color(hex: dark ? 0x3C3C3C : 0xE5E5E5)
         control = Color(hex: dark ? 0x1C1C1C : 0xFFFFFF)
         raised = Color(hex: dark ? 0x2C2C2C : 0xFFFFFF)
         controlHover = Color(hex: dark ? 0x2A2A2A : 0xF1F1F1)
@@ -67,14 +64,14 @@ public struct Theme: Sendable {
         // clear step darker than the card instead.
         raisedHover = Color(hex: dark ? 0x3A3A3A : 0xE6E6E6)
         hover = dark ? .white.opacity(0.07) : .black.opacity(0.05)
-        unread = Color(hex: dark ? 0x4C8DF6 : 0x2F7BF5)
+        unread = Color(hex: dark ? 0x4D7EFF : 0x2457F5)
         star = Color(hex: dark ? 0xF5C542 : 0xE8A800)
         hairline = dark ? .white.opacity(0.08) : .black.opacity(0.08)
         text = Color(hex: dark ? 0xF2F2F2 : 0x141414)
         secondaryText = Color(hex: dark ? 0x8C8C8C : 0x6E6E6E)
         findMatch = dark ? .white.opacity(0.16) : .black.opacity(0.1)
-        // The reference's selection, sampled from its screenshots in light and dark.
-        findCurrent = Color(hex: dark ? 0x35557E : 0xB4D0F4)
+        // A selection, tinted cobalt as the dot is.
+        findCurrent = Color(hex: dark ? 0x2A4582 : 0xBACDFC)
         // Dark already had a clear step; light needed a deeper one to answer the pointer.
         reactionHover = dark ? raisedHover : Color(hex: 0xDCDCDC)
         reactionHoverEdge = text.opacity(dark ? 0.16 : 0.24)

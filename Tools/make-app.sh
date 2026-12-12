@@ -18,11 +18,22 @@
 #                                         required with a SIGN_IDENTITY.
 #   SPARKLE_FEED_URL=https://...          where the app looks for updates (default: the
 #                                         appcast.xml of the latest GitHub release)
+#   PROVISIONING_PROFILE=path             a provisioning profile for this app's id, with
+#                                         Keychain sharing: for a Developer ID, a Developer
+#                                         ID one. It lets the app keep the gateway in the
+#                                         person's iCloud Keychain, so their other devices
+#                                         connect by themselves. Required with a
+#                                         SIGN_IDENTITY; "none" makes a copy without it.
 #   ARCHS="arm64"                         one architecture only (default: both)
+#
+# Needs Xcode 26 or later, whose actool compiles the app's icon.
 set -eu
 cd "$(dirname "$0")/.."
 
+# The bundle's file keeps its name: Sparkle installs an update in place of the copy there,
+# and the release's disk image and feed are named after it. What a person reads is Hermie.
 NAME="Hermes Bot"
+SHOWN="Hermie"
 BUNDLE_ID="${BUNDLE_ID:-com.dantemoon1.hermes-bot}"
 VERSION="${VERSION:-0.2.0}"
 IDENTITY="${SIGN_IDENTITY:--}"
@@ -73,6 +84,71 @@ if [ -n "$KEY" ]; then
     <key>SUEnableAutomaticChecks</key><true/>"
 fi
 
+# What lets the app share the gateway with the person's other devices: the Keychain group it
+# and the iPhone app both name (iOS/project.yml). macOS gives an app a Keychain group only
+# where a provisioning profile inside the app allows it, and kills at launch one that claims
+# a group without, so everything about the profile is looked at before anything is built.
+PROFILE="${PROVISIONING_PROFILE:-}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+SYNCING=""
+if [ "$IDENTITY" != "-" ] && [ -z "$PROFILE" ]; then
+    fail "SIGN_IDENTITY needs PROVISIONING_PROFILE, so the app can use iCloud Keychain (or PROVISIONING_PROFILE=none for a copy that can't)."
+fi
+if [ "$PROFILE" = none ]; then PROFILE=""; fi
+if [ -n "$PROFILE" ]; then
+    [ "$IDENTITY" != "-" ] || fail "PROVISIONING_PROFILE needs SIGN_IDENTITY: macOS won't open an ad hoc copy that has one."
+    [ -f "$PROFILE" ] || fail "No provisioning profile at $PROFILE."
+    security cms -D -i "$PROFILE" -o "$WORK/profile.plist" 2>/dev/null && plutil -lint -s "$WORK/profile.plist" >/dev/null 2>&1 \
+        || fail "PROVISIONING_PROFILE is not a provisioning profile."
+    of() { /usr/libexec/PlistBuddy -c "Print :$1" "$WORK/profile.plist" 2>/dev/null || true; }
+    case "$IDENTITY" in "Developer ID"*)
+        [ "$(of ProvisionsAllDevices)" = true ] || fail "PROVISIONING_PROFILE is not a Developer ID one: other people's Macs would not open the app." ;;
+    esac
+    # Once it has run out macOS no longer opens the app, so never one that is about to.
+    ENDS="$(plutil -extract ExpirationDate raw "$WORK/profile.plist" 2>/dev/null || true)"
+    [ -n "$ENDS" ] && [ "$(printf '%s\n%s\n' "$ENDS" "$(date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)" | sort | head -1)" != "$ENDS" ] \
+        || fail "PROVISIONING_PROFILE has run out, or is about to ($ENDS)."
+    APP_ID="$(of Entitlements:com.apple.application-identifier)"
+    PREFIX="${APP_ID%%.*}"
+    whole '^[A-Z0-9]{10}$' "$PREFIX" && { [ "$APP_ID" = "$PREFIX.$BUNDLE_ID" ] || [ "$APP_ID" = "$PREFIX.*" ]; } \
+        || fail "PROVISIONING_PROFILE is for another app ($APP_ID), not $BUNDLE_ID."
+    GROUP="$PREFIX.com.dantemoon1.hermes-bot.gateway"
+    of Entitlements:keychain-access-groups | sed 's/^ *//' | grep -Fxq -e "$PREFIX.*" -e "$GROUP" \
+        || fail "PROVISIONING_PROFILE doesn't allow the Keychain group $GROUP: turn on Keychain Sharing for the app's id and make it again."
+    TEAM="$(of Entitlements:com.apple.developer.team-identifier)"
+    whole '^[A-Z0-9]{10}$' "$TEAM" || fail "PROVISIONING_PROFILE names no team."
+    # The app's own group first, so nothing it keeps lands in the shared one unless it says so.
+    cat > "$WORK/entitlements.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.application-identifier</key><string>$PREFIX.$BUNDLE_ID</string>
+    <key>com.apple.developer.team-identifier</key><string>$TEAM</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>$PREFIX.$BUNDLE_ID</string>
+        <string>$GROUP</string>
+    </array>
+</dict>
+</plist>
+PLIST
+    SYNCING="
+    <!-- The Keychain group shared with the iPhone app, through iCloud. Not there in a copy
+         whose signature could not use it. -->
+    <key>GatewayKeychainGroup</key><string>$GROUP</string>"
+fi
+
+# The icon in today's macOS styles (light, dark, tinted) is an Icon Composer document that
+# Xcode's actool compiles; one from before Xcode 26 doesn't know the format. Without it the
+# app would have the light icon only, so it is refused rather than made.
+ACTOOL="$(xcrun --find actool 2>/dev/null || true)"
+[ -n "$ACTOOL" ] || fail "No actool: the app's icon needs Xcode 26 or later (xcode-select -s /Applications/Xcode.app)."
+"$ACTOOL" --version >"$WORK/actool-version.plist" 2>/dev/null || true
+ACTOOL_VERSION="$(/usr/libexec/PlistBuddy -c "Print :com.apple.actool.version:short-bundle-version" "$WORK/actool-version.plist" 2>/dev/null || true)"
+[ "${ACTOOL_VERSION%%.*}" -ge 26 ] 2>/dev/null || fail "actool ${ACTOOL_VERSION:-of unknown version} can't make the app's icon: it needs Xcode 26 or later."
+
 flags=""
 for arch in $ARCHS; do flags="$flags --arch $arch"; done
 # shellcheck disable=SC2086
@@ -82,7 +158,8 @@ PRODUCTS="$(swift build -c release --package-path App --product HermesBot $flags
 BIN="$PRODUCTS/HermesBot"
 
 APP="build/$NAME.app"
-rm -rf build
+# Only what this script makes is cleared: build/ holds other things too.
+rm -rf "$APP" "build/$NAME.dmg" "build/$NAME.dmg.sha256" "build/$NAME.zip" build/appcast.xml build/AppIcon.iconset
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/HermesBot"
 
@@ -100,21 +177,44 @@ otool -l "$EXE" | sed -n 's/^ *path \(.*\) (offset [0-9]*)$/\1/p' | sort -u | wh
 done
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$EXE"
 
-# The app draws its own icon; see App/Sources/HermesBot/AppIcon.swift.
-"$BIN" --write-icon build/AppIcon.iconset
-iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf build/AppIcon.iconset
+# The app draws its own icons; see App/Sources/HermesBot/AppIcon.swift. macOS 26 and later
+# show the layered one, compiled into Assets.car (CFBundleIconName) with its light, dark
+# and tinted forms. macOS 15 may show the flat light icon actool also puts in Assets.car
+# rather than AppIcon.icns (CFBundleIconFile), the classic tile, which stays for whatever
+# reads that key. actool writes an .icns of its own from the layered icon, which ours replaces.
+"$BIN" --write-layered-icon "$WORK/AppIcon.icon"
+mkdir "$WORK/icons"
+"$ACTOOL" "$WORK/AppIcon.icon" --compile "$WORK/icons" --platform macosx --minimum-deployment-target 15.0 \
+    --app-icon AppIcon --output-partial-info-plist "$WORK/icons.plist" --errors --warnings >"$WORK/actool.log" 2>&1 \
+    || { cat "$WORK/actool.log" >&2; fail "actool couldn't compile the app's icon."; }
+# actool can finish having written nothing, so what it made is looked at.
+xcrun assetutil --info "$WORK/icons/Assets.car" >"$WORK/icons.json" 2>/dev/null || { cat "$WORK/actool.log" >&2; fail "actool made no asset catalog for the app's icon."; }
+# Each form must be there and drawn apart: a document that lost its dark and tinted forms
+# still compiles to all three, each the light one.
+python3 -I - "$WORK/icons.json" <<'PY' || fail "The app's compiled icon doesn't have its own light, dark and tinted forms."
+import json, sys
+forms = {}
+for entry in json.load(open(sys.argv[1]))[1:]:
+    if entry.get("AssetType") == "IconGroup":
+        forms.setdefault(entry.get("Appearance"), []).append(entry.get("SHA1Digest") or "")
+each = [tuple(sorted(forms.get(a, []))) for a in ("NSAppearanceNameAqua", "NSAppearanceNameDarkAqua", "ISAppearanceTintable")]
+sys.exit(0 if all(each) and len(set(each)) == 3 else 1)
+PY
+cp "$WORK/icons/Assets.car" "$APP/Contents/Resources/Assets.car"
+"$BIN" --write-icon "$WORK/AppIcon.iconset"
+iconutil -c icns "$WORK/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>$NAME</string>
-    <key>CFBundleDisplayName</key><string>$NAME</string>
+    <key>CFBundleName</key><string>$SHOWN</string>
+    <key>CFBundleDisplayName</key><string>$SHOWN</string>
     <key>CFBundleExecutable</key><string>HermesBot</string>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD</string>
@@ -130,7 +230,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
         <key>NSAllowsArbitraryLoads</key><true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Hermes Bot connects to your Hermes gateway, which may be on your local network.</string>$UPDATES
+    <string>Hermie connects to your Hermes gateway, which may be on your local network.</string>$UPDATES$SYNCING
 </dict>
 </plist>
 PLIST
@@ -146,8 +246,19 @@ sign() { codesign --force $RUNTIME "$STAMP" --sign "$IDENTITY" "$1"; }
 sign "$FRAMEWORK/Versions/B/Autoupdate"
 sign "$FRAMEWORK/Versions/B/Updater.app"
 sign "$FRAMEWORK"
-sign "$APP"
+if [ -n "$PROFILE" ]; then
+    cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+    codesign --force $RUNTIME "$STAMP" --entitlements "$WORK/entitlements.plist" --sign "$IDENTITY" "$APP"
+else
+    sign "$APP"
+fi
 codesign --verify --deep --strict "$APP"
+# Run once before it goes anywhere: macOS kills an app whose profile does not match its
+# signature (another certificate, another team), which nothing above can tell. It says
+# whether the shared group is its to use, reads nothing else and opens no window.
+if [ -n "$PROFILE" ]; then
+    "$EXE" --check-sync || fail "The app can't use iCloud Keychain with this profile (or macOS won't open it). Was the profile made for the certificate in SIGN_IDENTITY?"
+fi
 
 if [ -n "${NOTARY_PROFILE:-}" ]; then
     ditto -c -k --keepParent "$APP" "build/$NAME.zip"
@@ -161,7 +272,7 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
     STAGE="$(mktemp -d)"
     ditto "$APP" "$STAGE/$NAME.app"
     ln -s /Applications "$STAGE/Applications"
-    hdiutil create -quiet -volname "$NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+    hdiutil create -quiet -volname "$SHOWN" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
     rm -rf "$STAGE"
     codesign --force --timestamp --sign "$IDENTITY" "$DMG"
     xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
@@ -174,4 +285,5 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
 fi
 
 if [ -n "$KEY" ]; then UPDATING="updates from $FEED"; else UPDATING="updates off"; fi
-echo "Made $APP ($VERSION, build $BUILD, signed as: $IDENTITY, $UPDATING)"
+if [ -n "$PROFILE" ]; then SYNC="iCloud Keychain on"; else SYNC="iCloud Keychain off"; fi
+echo "Made $APP ($VERSION, build $BUILD, signed as: $IDENTITY, $UPDATING, $SYNC)"

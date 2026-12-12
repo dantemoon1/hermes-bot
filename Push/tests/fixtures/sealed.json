@@ -1,0 +1,114 @@
+{
+  "opens": [
+    {
+      "name": "a bot's reply",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "nonce": "ZGVmZ2hpamtsbW5v",
+      "words": {
+        "v": 1,
+        "title": "Trips",
+        "body": "The 9:40 is cheaper, but it lands after the museum shuts.",
+        "to": "bot:trips"
+      },
+      "sealed": "ZGVmZ2hpamtsbW5vMzmoREPYerxKCyuEv0dQ3xawb3r4Tt9Qxb7IMdmZhxz8jGD5diarJJSAWFyVJ6u/fim0x0I/NQiThYy6ju/B+SjtvXqzORtx4wrNLmT5VJMJWGxc0rH+6P3dFLAUMXRz7B7mRB8/0Q7A2KN86bc2z7qawChbF2jRBkyC"
+    },
+    {
+      "name": "a bot waiting",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "nonce": "AAAAAAAAAAAAAAAA",
+      "words": {
+        "v": 1,
+        "title": "Garden",
+        "body": "Waiting for approval",
+        "to": "bot:garden"
+      },
+      "sealed": "AAAAAAAAAAAAAAAAdZ7D/I8dr598wd1ZfQ6ru5UiJDdN70IDovzc57zdZ3QZPo/IQ5zfJlWsA9Wgvhk8xnEgiltdZNE/lAUEKA863o4OTG70v3Kflj9el3r0rITnXfma9EsujA=="
+    },
+    {
+      "name": "a group waiting",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "nonce": "ZGVmZ2hpamtsbW5v",
+      "words": {
+        "v": 1,
+        "title": "Weekend",
+        "body": "Waiting for approval",
+        "to": "group:room-7"
+      },
+      "sealed": "ZGVmZ2hpamtsbW5vMzmoREPYerxKCyuEv0dQ3xWnY2HuApdQi/POJ5/ah3K2viGpOHv1Y92VF03dI7q/aTTuhkxobQqOno7szebX5X384Xy5JFYovE2QoWs56TxTrDmbqZhxCSr1tQ=="
+    },
+    {
+      "name": "a regular chat gone on in a new session",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "nonce": "ZGVmZ2hpamtsbW5v",
+      "words": {
+        "v": 1,
+        "title": "Tram times",
+        "body": "Every ten minutes.",
+        "to": "chat:20261209_0915_b",
+        "root": "20261201_1820_a"
+      },
+      "sealed": "ZGVmZ2hpamtsbW5vMzmoREPYerxKCyuEv0dQ3xawZ2erGJofwqKOZNnByizty3riCWT+doTTDFqTYqemdS7sglNkYwTYhcP01aPG4mn44TzmeQ00uV/UHCGzANM7Gj0YhbfiqavTDOZJI3xnv0OiTzR8gEyDpb/n3wS19LUMauWhYfY29VyaIHo="
+    },
+    {
+      "name": "more than English",
+      "install_key": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "preview_key": "yMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5uc=",
+      "nonce": "ZGVmZ2hpamtsbW5v",
+      "words": {
+        "v": 1,
+        "title": "Café 🌿",
+        "body": "«Bonjour» — 你好, \"مرحبا\" 👩‍👩‍👧",
+        "to": "bot:cafe"
+      },
+      "sealed": "ZGVmZ2hpamtsbW5vI+zXBEYy2POo+zqjY5zHoC/G6xVKbugbDmQPTXEI1IPtmfJxo7NgMvhydIXdiI/KKUzabkWxEwIilSyMl0597NgzeLe8lckh9AXYbuaZBx+6O2pwcL3kO2LnZBALFWqlJblrFEtHdtZy9pS3DHb/BMYZ4cKweg3wG3Kh78NQ4A=="
+    }
+  ],
+  "refuses": [
+    {
+      "name": "another phone's key",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "sealed": "ZGVmZ2hpamtsbW5vMzmoREPYerxKCyuEv0dQ3xawb3r4Tt9Qxb7IMdmZhxz8jGD5diarJJSAWFyVJ6u/fim0x0I/NQiThYy6ju/B+SjtvXqzORtx4wrNLmT5VJMJWGxc0rH+6P3dFLAUMXRz7B7mRB8/0Q7A2KN86bc2z7qawChbF2jRBkyC"
+    },
+    {
+      "name": "another host's words",
+      "install_key": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sealed": "ZGVmZ2hpamtsbW5vMzmoREPYerxKCyuEv0dQ3xawb3r4Tt9Qxb7IMdmZhxz8jGD5diarJJSAWFyVJ6u/fim0x0I/NQiThYy6ju/B+SjtvXqzORtx4wrNLmT5VJMJWGxc0rH+6P3dFLAUMXRz7B7mRB8/0Q7A2KN86bc2z7qawChbF2jRBkyC"
+    },
+    {
+      "name": "a changed byte",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sealed": "ZGVmZ2hpamtsbW5vMzmoREPYerxLCyuEv0dQ3xawb3r4Tt9Qxb7IMdmZhxz8jGD5diarJJSAWFyVJ6u/fim0x0I/NQiThYy6ju/B+SjtvXqzORtx4wrNLmT5VJMJWGxc0rH+6P3dFLAUMXRz7B7mRB8/0Q7A2KN86bc2z7qawChbF2jRBkyC"
+    },
+    {
+      "name": "cut short",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sealed": "ZGVmZ2hpamtsbW5vMzmoREPYerxKCyuEv0dQ3xawb3r4Tt9Qxb7IMdmZhxz8jGD5diarJJSAWFyVJ6u/fim0x0I/NQiThYy6ju/B+SjtvXqzORtx4wrNLmT5VJMJWGxc0rH+6P3dFLAUMXRz7B7mRB8/0Q7A2KN86bc2z7qawChbF2jRBkw="
+    },
+    {
+      "name": "nothing but a nonce",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sealed": "ZGVmZ2hpamtsbW5v"
+    },
+    {
+      "name": "empty",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sealed": ""
+    },
+    {
+      "name": "not base64",
+      "install_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "preview_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sealed": "!!!"
+    }
+  ]
+}

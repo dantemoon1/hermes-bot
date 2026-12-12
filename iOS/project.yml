@@ -1,0 +1,175 @@
+# The iPhone and iPad app. `xcodegen generate` writes HermesBot.xcodeproj from this,
+# which is not kept in git.
+name: HermesBot
+options:
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+packages:
+  HermesKit:
+    path: ../Packages/HermesKit
+  HermesBotUI:
+    path: ../Packages/HermesBotUI
+  HermesBotCore:
+    path: ../Packages/HermesBotCore
+targets:
+  HermesBot:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Assets.xcassets
+      # What the app reads that Apple asks a reason for, and what leaves the phone for a
+      # server of ours (only the push relay).
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+    scheme:
+      testTargets: [HermesBotTests]
+    dependencies:
+      - package: HermesKit
+      - package: HermesBotUI
+      - package: HermesBotCore
+        product: HermesBotCore
+      - target: HermesBotNotifications
+    info:
+      path: Info.plist
+      properties:
+        # Where a gateway gets the plugin that notifies this phone, and the Keychain group
+        # this app and its notification extension share: see Config.xcconfig.
+        PushPlugin: $(PUSH_PLUGIN)
+        PushPluginReference: $(PUSH_PLUGIN_REFERENCE)
+        PushPluginVersion: $(PUSH_PLUGIN_VERSION)
+        PushKeychainGroup: $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.notifications
+        # The Keychain group this app and the Mac app share, through iCloud: the gateway,
+        # with what opens it.
+        GatewayKeychainGroup: $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.gateway
+        CFBundleDisplayName: Hermie
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # A gateway is the person's own server: https anywhere, plain http on the local
+        # network and over Tailscale.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+            # Tailscale's own addresses, which iOS does not count as the local network.
+            100.64.0.0/10:
+              NSExceptionAllowsInsecureHTTPLoads: true
+        NSLocalNetworkUsageDescription: Hermie connects to your Hermes server on your network.
+        NSCameraUsageDescription: Hermie uses the camera to scan the pairing code on your Mac and to take photos to send in a chat.
+        # The share sheet of a picture a bot handed over offers Save Image, which asks this.
+        NSPhotoLibraryAddUsageDescription: Hermie saves pictures from your chats to your photo library when you ask it to.
+        # Only the encryption in Apple's own systems (TLS, the Keychain, CryptoKit).
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.productivity
+    entitlements:
+      path: HermesBot.entitlements
+      properties:
+        # Stays "development" in Release too: an archive is signed for development (automatic
+        # signing), and a profile and its entitlements must agree. Exporting for App Store
+        # Connect signs again with the App Store profile, which makes it "production";
+        # iOS/release.sh checks that it did before anything is uploaded.
+        aps-environment: development
+        com.apple.developer.usernotifications.time-sensitive: true
+        # The app's own first, where the gateway's token is and the extension cannot see;
+        # nor can it see the one shared with the Mac app (Tools/make-app.sh).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios
+          - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.notifications
+          - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.gateway
+    configFiles:
+      Debug: Config.xcconfig
+      Release: Config.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dantemoon1.hermes-bot.ios
+        # The name under the icon is CFBundleDisplayName; the module keeps its old name.
+        PRODUCT_NAME: Hermie
+        PRODUCT_MODULE_NAME: Hermes_Bot
+        # The App Store Connect record's version. The build number is release.sh's BUILD.
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 1
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # The icons a person may choose instead in Settings (AppIconChoice), written with
+        # the Mac app's `HermesBot --write-ios-icons iOS/Assets.xcassets`.
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-Light AppIcon-Dark AppIcon-Tinted
+  # Opens a notification's sealed words before it is shown.
+  HermesBotNotifications:
+    type: app-extension
+    platform: iOS
+    sources: [Notifications]
+    dependencies:
+      - package: HermesKit
+    info:
+      path: Notifications-Info.plist
+      properties:
+        CFBundleDisplayName: Hermie
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        PushKeychainGroup: $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.notifications
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    entitlements:
+      path: HermesBotNotifications.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.notifications
+    configFiles:
+      Debug: Config.xcconfig
+      Release: Config.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dantemoon1.hermes-bot.ios.notifications
+        # The App Store Connect record's version. The build number is release.sh's BUILD.
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 1
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+  # Tests that need the phone's own web view and windows, run in the app:
+  # `xcodebuild test -scheme HermesBot -destination 'platform=iOS Simulator,name=…'`.
+  # The packages come from the app, which the tests are loaded into, so there is one copy.
+  HermesBotTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - Notifications/NotificationService.swift
+      # HermesKit's own stand-in for a gateway: the pretend one is a script, for the Mac.
+      - ../Packages/HermesKit/Tests/HermesKitTests/FakeGateway.swift
+    dependencies:
+      - target: HermesBot
+      - package: HermesKit
+        link: false
+      - package: HermesBotUI
+        link: false
+      - package: HermesBotCore
+        product: HermesBotCore
+        link: false
+    configFiles:
+      Debug: Config.xcconfig
+      Release: Config.xcconfig
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        PRODUCT_BUNDLE_IDENTIFIER: com.dantemoon1.hermes-bot.ios.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Hermie.app/Hermie"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Automatic

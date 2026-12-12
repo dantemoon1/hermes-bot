@@ -2,7 +2,7 @@ import HermesBotUI
 import SwiftUI
 
 /// Every keyboard shortcut the app has, grouped, in two columns: ⌘/ and Help → Keyboard
-/// Shortcuts, as in the reference. Only shortcuts that do something here are listed.
+/// Shortcuts. Only shortcuts that do something here are listed.
 enum ShortcutList {
     struct Shortcut: Identifiable {
         let title: String

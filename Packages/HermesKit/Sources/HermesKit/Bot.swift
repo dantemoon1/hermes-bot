@@ -13,6 +13,10 @@ public struct Bot: Sendable, Identifiable, Equatable, Decodable {
     public let chat: BotChat?
     /// Per-app display metadata the gateway stores with the bot, keyed by app.
     public private(set) var uiMeta: [String: JSONValue]
+    /// How many times our notes on this bot have been saved, as the gateway counts (0 for
+    /// never), so they can be saved only if nobody else has since. Nil on a gateway from
+    /// before it counted.
+    public let notesRevision: Int?
 
     public var id: String { name }
 
@@ -22,7 +26,7 @@ public struct Bot: Sendable, Identifiable, Equatable, Decodable {
         if let title = uiMeta["hermes-bot"]?["title"]?.stringValue, !title.isEmpty { return title }
         if let title = uiMeta["hermes-bots"]?["title"]?.stringValue, !title.isEmpty { return title }
         if !displayName.isEmpty { return displayName }
-        return isDefault ? "Hermes" : name
+        return isDefault ? "Hermie" : name
     }
 
     /// The bot as it is once the gateway has taken new notes from this app, so a change
@@ -55,6 +59,7 @@ public struct Bot: Sendable, Identifiable, Equatable, Decodable {
         case displayName = "display_name"
         case chat = "canonical_session"
         case uiMeta = "ui_meta"
+        case revisions = "ui_meta_revisions"
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,6 +73,9 @@ public struct Bot: Sendable, Identifiable, Equatable, Decodable {
         // Display extras from another Hermes version must not cost us the bot.
         chat = (try? container.decodeIfPresent(BotChat.self, forKey: .chat)) ?? nil
         uiMeta = (try? container.decodeIfPresent([String: JSONValue].self, forKey: .uiMeta)) ?? [:]
+        // There at all, even empty, it says the gateway takes a revision with a save.
+        let revisions = (try? container.decodeIfPresent([String: JSONValue].self, forKey: .revisions)) ?? nil
+        notesRevision = revisions.map { $0["hermes-bot"]?.numberValue.flatMap { Int(exactly: $0) } ?? 0 }
     }
 }
 
@@ -110,7 +118,24 @@ public struct BotChat: Sendable, Equatable, Decodable {
     }
 }
 
+/// The id Hermes gives an install when it first runs (`hermes_cli/install_identity.py`): the
+/// same however the gateway is reached, where its address is not.
+enum InstallID {
+    /// Short and plain, whatever a gateway sends: it names a setting kept on this device.
+    static func isOne(_ text: String) -> Bool {
+        (8...128).contains(text.utf8.count) && text.utf8.allSatisfy {
+            (0x30...0x39).contains($0) || (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || $0 == 0x2D || $0 == 0x5F
+        }
+    }
+}
+
 extension GatewayClient {
+    /// The gateway's own id for its install, asked for if this client has not heard yet.
+    public func install() async throws -> String? {
+        if !installIsKnown { _ = try await listBots() }
+        return installID
+    }
+
     /// Every bot on the gateway, the main bot first. A bot this app cannot read is left out
     /// rather than failing the whole list.
     public func listBots() async throws -> [Bot] {
@@ -119,6 +144,8 @@ extension GatewayClient {
             throw GatewayError.unexpectedReply(method: "profiles.list")
         }
         noteListing(profiles)
+        installID = result["install_id"]?.stringValue.flatMap { InstallID.isOne($0) ? $0 : nil }
+        installIsKnown = true
         let bots = profiles.compactMap { try? $0.decode(Bot.self) }
         // None readable means the gateway's shape changed, not that there are no bots.
         guard profiles.isEmpty || !bots.isEmpty else {

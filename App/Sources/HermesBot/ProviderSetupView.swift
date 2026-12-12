@@ -1,3 +1,4 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -28,6 +29,8 @@ struct ProviderSetupView: View {
     @State private var copied = 0
     @State private var showsCopied = false
     @State private var presence = Presence()
+    /// Counts moves between steps, so something answered late knows the step moved on.
+    @State private var moves = 0
     @FocusState private var focus: Field?
     @Environment(\.colorScheme) private var scheme
 
@@ -603,20 +606,14 @@ struct ProviderSetupView: View {
             guard case .signIn(let now) = step, now == active else { return }
             clearSecrets()
             go(to: .connected(active.provider, checked: true))
-        case .failed(let message):
+        case .failed, .expired, .cancelled:
+            // Over on the gateway's side, a cancel or a sign-in let go of included: polling
+            // has stopped, so the step says so rather than sitting on waiting.
             roster.forgetProviderSignIn(session: active.start.session)
             var finished = active
             finished.failed = true
             step = .signIn(finished)
-            notice = Notice(text: sanitized(message ?? "That sign-in didn't finish. Try again."))
-        case .expired:
-            roster.forgetProviderSignIn(session: active.start.session)
-            var finished = active
-            finished.failed = true
-            step = .signIn(finished)
-            notice = Notice(text: "That sign-in ran out. Try again.")
-        case .cancelled:
-            break
+            if let said = status.unfinished { notice = Notice(text: sanitized(said)) }
         }
     }
 
@@ -651,14 +648,25 @@ struct ProviderSetupView: View {
 
     private func backToProviders(_ active: ActiveSignIn) {
         code = ""
-        Task { await roster.cancelProviderSignIn(session: active.start.session) }
+        // Asked once more first, so an approval already given in the browser is taken up,
+        // and said as connected if nothing else was chosen meanwhile.
         go(to: .list)
+        chosen = active.provider.id
+        let left = moves
+        Task {
+            guard await roster.leaveProviderSignIn(provider: active.provider.id, session: active.start.session),
+                  moves == left, chosen == active.provider.id, !isBusy
+            else { return }
+            clearSecrets()
+            go(to: .connected(active.provider, checked: true))
+        }
     }
 
     private func go(to next: Step) {
         if case .key = step, case .key = next {} else if case .key = step { key = "" }
         if case .signIn = step, case .signIn = next {} else if case .signIn = step { code = "" }
         step = next
+        moves += 1
         notice = nil
         switch next {
         case .list: focus = .search

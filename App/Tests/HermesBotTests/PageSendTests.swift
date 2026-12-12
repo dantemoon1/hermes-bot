@@ -5,6 +5,8 @@ import HermesKit
 import SwiftUI
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// What a page in a chat sends its bot, against the pretend gateway: sent as no one's
 /// bubble, shown on the line under the page, and the page read again afterwards.
@@ -13,7 +15,7 @@ import Testing
 struct PageSendTests {
     private static let page = "/demo/yield.html"
 
-    private func open(_ pretend: SendingTests.Pretend) async throws -> (RosterModel, Bot, ChatModel, String) {
+    private func open(_ pretend: Pretend) async throws -> (RosterModel, Bot, ChatModel, String) {
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         let bot = try #require(roster.bots.first { $0.name == "garden" })
@@ -71,7 +73,7 @@ struct PageSendTests {
     /// A hidden message in the stored chat is no one's bubble; it is the line under the
     /// page above it.
     @Test func aHiddenMessageInTheChatIsTheLineUnderThePageAndNoBubble() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (_, _, chat, key) = try await open(pretend)
         #expect(!bubbles(chat).contains("Sort the beds by yield"))
         #expect(bubbles(chat).contains("how did each bed do last year?"))
@@ -106,7 +108,7 @@ struct PageSendTests {
     /// kept of it; and after the chat is opened again, the line is still there.
     @Test(.tags(.onScreen), .enabled(if: OnScreenTesting.enabled, OnScreenTesting.whySkipped))
     func aPagesMessageGoesHiddenAndThePageIsReadAgain() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         let before = try #require(String(data: try await roster.file(at: Self.page, from: bot).data, encoding: .utf8))
         #expect(before.contains("Kilograms by bed"))
@@ -150,7 +152,7 @@ struct PageSendTests {
     /// A page's message still waiting its turn when a change to approvals is asked for is
     /// held back: sent then, it would run under the approvals being left.
     @Test func aPagesMessageWaitingItsTurnIsHeldWhileApprovalsChange() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         let words = "Show the yields in pounds"
         let took = Task { await chat.send(fromPage: words, at: key, showing: Self.page, to: bot, through: roster, seen: { true }) }
@@ -172,7 +174,7 @@ struct PageSendTests {
     /// Words a page sends while the bot is answering join the answer, as typed ones do,
     /// and are no bubble either.
     @Test func aPagesMessageMidAnswerJoinsItHidden() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         chat.draft = "slow one"
         chat.send(to: bot, through: roster)
@@ -194,7 +196,7 @@ struct PageSendTests {
 
     /// Words typed are the person's, even the same words a page sent.
     @Test func theSameWordsTypedAreABubble() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         let words = "Refresh quick"
         #expect(await chat.send(fromPage: words, at: key, showing: Self.page, to: bot, through: roster, seen: { true }))
@@ -209,7 +211,7 @@ struct PageSendTests {
     /// Each page keeps its own line, whatever another sent; one refused gives way to the
     /// one before it.
     @Test func linesAreEachPagesOwn() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         #expect(await chat.send(fromPage: "Refresh quick", at: key, showing: Self.page, to: bot, through: roster, seen: { true }))
         for _ in 0..<400 where chat.isWorking { try await Task.sleep(for: .milliseconds(25)) }
@@ -233,7 +235,7 @@ struct PageSendTests {
     /// Refused by the gateway: the page is told so, the line goes back to what it was, and
     /// nothing lands in the composer.
     @Test func aRefusedPagesMessageLeavesNoLineAndNothingTyped() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         let was = chat.pageLines
         #expect(!(await chat.send(fromPage: "refuse this message", at: key, showing: Self.page, to: bot, through: roster, seen: { true })))
@@ -250,7 +252,7 @@ struct PageSendTests {
         let inFront = PageFrame.Keeper.inFront
         PageFrame.Keeper.inFront = { $0.isVisible }
         defer { PageFrame.Keeper.inFront = inFront }
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         /// The page in a window of `height`, in a chat whose clear part is `clear` of it.
         func show(height: CGFloat, clear: CGFloat) -> NSPanel {
@@ -315,7 +317,7 @@ struct PageSendTests {
     /// changing its height; the height it asked for is given once the message has gone.
     @Test(.tags(.onScreen), .enabled(if: OnScreenTesting.enabled, OnScreenTesting.whySkipped))
     func pagesKeepTheirHeightWhileAMessageIsOnItsWay() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         let screen = OnScreen(bot, roster)
         defer { screen.close() }
@@ -349,7 +351,7 @@ struct PageSendTests {
     /// the page runs the new one, not what was kept of the old.
     @Test(.tags(.onScreen), .enabled(if: OnScreenTesting.enabled, OnScreenTesting.whySkipped))
     func aScriptBesideThePageWrittenAgainIsRunAfterwards() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, _) = try await open(pretend)
         let reply = try #require(chat.items.first { if case .bot(_, let text) = $0 { text.contains("water.html") } else { false } })
         let block = try #require(chat.styled[reply.id]?.first { if case .page = $0.kind { $0.raw == "/demo/charts/water.html" } else { false } })
@@ -384,7 +386,7 @@ struct PageSendTests {
     /// without starting the app again.
     @Test(.tags(.onScreen), .enabled(if: OnScreenTesting.enabled, OnScreenTesting.whySkipped))
     func aPageWrittenAgainInAnOrdinaryReplyIsShownFresh() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, _) = try await open(pretend)
         let screen = OnScreen(bot, roster, height: 1800)
         defer { screen.close() }
@@ -412,7 +414,7 @@ struct PageSendTests {
     /// has the page showing it read it again.
     @Test(.tags(.onScreen), .enabled(if: OnScreenTesting.enabled, OnScreenTesting.whySkipped))
     func aPageWhoseFileANewReplyHandsOverIsShownFresh() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, _) = try await open(pretend)
         let screen = OnScreen(bot, roster, height: 1800)
         defer { screen.close() }
@@ -427,7 +429,7 @@ struct PageSendTests {
     /// Asked again just before the message goes: a page that went out of sight meanwhile
     /// sends nothing, and leaves no line.
     @Test func aPageOutOfSightByTheTimeItsMessageGoesSendsNothing() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, key) = try await open(pretend)
         var seen = true
         let took = Task { await chat.send(fromPage: "Gone by then", at: key, showing: Self.page, to: bot, through: roster, seen: { seen }) }
@@ -446,7 +448,7 @@ struct PageSendTests {
     /// written it again, with the line under it.
     @Test(.tags(.onScreen), .enabled(if: OnScreenTesting.enabled, OnScreenTesting.whySkipped))
     func thePageIsShownAgainWhenItsFileChanges() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (roster, bot, chat, _) = try await open(pretend)
         let inFront = PageFrame.Keeper.inFront
         PageFrame.Keeper.inFront = { $0.isVisible }

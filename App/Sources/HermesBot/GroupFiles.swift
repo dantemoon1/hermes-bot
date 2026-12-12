@@ -1,4 +1,5 @@
 import AppKit
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI

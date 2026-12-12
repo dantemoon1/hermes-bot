@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
 
 /// The card asking for a star on GitHub: when it comes, and that it never comes back.
 @MainActor
