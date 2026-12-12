@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
 
 /// When the app turns Sparkle on, and what it says its version is.
 @MainActor

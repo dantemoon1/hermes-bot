@@ -49,14 +49,26 @@ extension GatewayClient {
     /// that did not get through.
     public struct NotKept: Error, Sendable, Equatable {}
 
+    /// Our notes on a bot have been saved by someone else (another device, or the other app)
+    /// since they were read: nothing was saved. Read them again and put the change on those.
+    public struct NotesOvertaken: Error, Sendable, Equatable {
+        public init() {}
+    }
+
     /// Saves what this app keeps about a bot (its shown name and face), under this app's key
-    /// and no other. Throws `NotKept` if the gateway said it did not save it, which it can
-    /// report in a reply that is otherwise a success.
-    public func saveMeta(_ uiMeta: JSONValue, forBot id: String) async throws {
-        let result = try await request("profiles.configure", .object([
-            "name": .string(id),
-            "ui_meta": .object(["hermes-bot": uiMeta]),
-        ]))
+    /// and no other. `revision` is the one the notes stood at when they were read
+    /// (`Bot.notesRevision`): the gateway saves them only if they still stand there, and this
+    /// throws `NotesOvertaken` if they do not. Nil, for a gateway from before revisions, saves
+    /// whatever is there now. Throws `NotKept` if the gateway said it did not save it, which it
+    /// can report in a reply that is otherwise a success.
+    public func saveMeta(_ uiMeta: JSONValue, forBot id: String, at revision: Int? = nil) async throws {
+        var params: [String: JSONValue] = ["name": .string(id), "ui_meta": .object(["hermes-bot": uiMeta])]
+        if let revision { params["ui_meta_expected_revisions"] = .object(["hermes-bot": .number(Double(revision))]) }
+        let result = try await request("profiles.configure", .object(params))
+        // Refused for its revision: the reply names each key that had moved on.
+        if revision != nil, result["applied"]?["ui_meta"] != .bool(true), result["applied"]?["ui_meta_conflicts"]?["hermes-bot"] != nil {
+            throw NotesOvertaken()
+        }
         if result["ok"] == .bool(false) || result["applied"]?["ui_meta"] == .bool(false) {
             throw NotKept()
         }

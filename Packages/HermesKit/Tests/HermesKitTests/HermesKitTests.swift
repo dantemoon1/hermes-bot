@@ -46,7 +46,7 @@ import Testing
 
 @Test func unnamedMainBotIsCalledHermes() throws {
     let bot = try JSONDecoder().decode(Bot.self, from: Data(#"{"name": "default", "is_default": true}"#.utf8))
-    #expect(bot.title == "Hermes")
+    #expect(bot.title == "Hermie")
 }
 
 @Test func requestBeforeConnectFails() async {

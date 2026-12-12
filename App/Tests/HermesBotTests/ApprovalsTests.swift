@@ -4,14 +4,15 @@ import HermesKit
 import SwiftUI
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
-/// The approval mode in Settings (issue 43): proved against the gateway's own `profiles.list`,
+/// The approval mode in Settings: proved against the gateway's own `profiles.list`,
 /// per-bot scoped only, stopping at the first transport failure or cancel, and invalidated on
 /// any roster or connection change.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(3)))
 struct ApprovalsTests {
-    typealias Pretend = SendingTests.Pretend
 
     private func open(_ pretend: Pretend) async -> RosterModel {
         let roster = RosterModel(gateway: (pretend.address, "demo"))

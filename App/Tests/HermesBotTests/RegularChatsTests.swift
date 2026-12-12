@@ -2,6 +2,8 @@ import Foundation
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(2)))
@@ -78,7 +80,7 @@ struct RegularChatsTests {
     }
 
     @Test func appModePersistsAndTargetsKeepDisjointKeys() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -108,7 +110,7 @@ struct RegularChatsTests {
     }
 
     @Test func attentionAndUnreadNavigationWorkPerMode() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -143,7 +145,7 @@ struct RegularChatsTests {
     }
 
     @Test func draftNewChatPromotesInPlaceAndAvoidsDuplicates() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -166,6 +168,7 @@ struct RegularChatsTests {
         await draftChat.load(.draft(), from: roster)
         #expect(draftChat.phase == .loaded)
         let originalViewID = draftChat.viewID
+        #expect(roster.regularChat(holding: draftChat) == nil)
 
         draftChat.draft = "quick hello draft"
         #expect(draftChat.send(to: .draft(), through: roster))
@@ -183,10 +186,19 @@ struct RegularChatsTests {
         let promotedTarget = try #require(roster.currentTarget)
         let promotedChat = roster.chat(for: promotedTarget)
         #expect(promotedChat.viewID == originalViewID)
+        // The phone keeps the draft's screen by its model, and finds the chat it became by it.
+        #expect(roster.regularChat(holding: draftChat)?.id == promotedID)
 
         try await settled(promotedChat)
         #expect(texts(promotedChat).contains("quick hello draft"))
         #expect(texts(promotedChat).last?.contains("everything arrived") == true)
+        // What is new in an unread chat begins with the answer to the person's last message,
+        // and the tool line that leads to it.
+        await promotedChat.load(promotedTarget, from: roster)
+        let lastTurn = try #require(promotedChat.items.lastIndex { if case .user = $0 { true } else { false } })
+        let answer = try #require(promotedChat.items[lastTurn...].firstIndex { if case .bot = $0 { true } else { false } })
+        #expect(answer == lastTurn + 2)
+        #expect(promotedChat.firstSaidSinceLastTurn() == promotedChat.items[lastTurn + 1].id)
 
         _ = await roster.refreshRegularChats()
         #expect(roster.regularChats.count == countBefore + 1)
@@ -194,7 +206,7 @@ struct RegularChatsTests {
     }
 
     @Test func sidebarMutationsRenamePinUnreadBranchArchiveDelete() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -266,7 +278,7 @@ struct RegularChatsTests {
     }
 
     @Test func aChatMarkedUnreadWhileShowingKeepsItsMarkUntilTurnedToAgain() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -292,8 +304,41 @@ struct RegularChatsTests {
         #expect(roster.regularState.keptUnread.isEmpty)
     }
 
+    /// An unread chat counts as read the moment it is turned to, and its NEW line still shows.
+    @Test func anUnreadChatsNewLineOutlastsItsBeingRead() async throws {
+        let pretend = try await Pretend()
+        let (suite, defaults) = ephemeralDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
+        await roster.load()
+        _ = await roster.refreshRegularChats()
+        roster.appMode = .chats
+        roster.chatSelection = .chat("reg-older")
+        let today = ChatTarget(try #require(roster.regularChats.first { $0.id == "reg-today" }))
+        #expect(today.regular?.isUnread == true)
+        // Not yet open here, it says for itself.
+        #expect(roster.readMarkWhenShown(today) == .lastTurn)
+        let chat = roster.chat(for: today)
+        roster.chatSelection = .chat("reg-today")
+        #expect(roster.readMarkWhenShown(today) == .lastTurn)
+        await chat.load(today, from: roster)
+        #expect(chat.firstSaid(since: roster.readMarkWhenShown(today)) == chat.firstSaidSinceLastTurn())
+        #expect(chat.firstSaidSinceLastTurn() != nil)
+        let deadline = Date.now.addingTimeInterval(10)
+        while roster.regularChats.first(where: { $0.id == "reg-today" })?.isUnread == true {
+            try #require(Date.now < deadline, "Still unread")
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(roster.readMarkWhenShown(today) == .lastTurn)
+        // Left and turned to again, nothing in it is new.
+        chat.leave()
+        roster.chatSelection = .chat("reg-older")
+        roster.chatSelection = .chat("reg-today")
+        #expect(roster.readMarkWhenShown(today) == .all)
+    }
+
     @Test func aChatsModelKeepsTheProviderItWasSavedOn() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -308,7 +353,7 @@ struct RegularChatsTests {
     }
 
     @Test func perChatSettingsLeaveDefaultBotUnchanged() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -335,7 +380,7 @@ struct RegularChatsTests {
     }
 
     @Test func unsupportedGatewayLeavesBotsWorking() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-sessions")
+        let pretend = try await Pretend(whenBusy: "no-sessions")
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -350,7 +395,7 @@ struct RegularChatsTests {
     }
 
     @Test func aSearchHitTheSidebarDoesNotListStillOpens() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
@@ -378,7 +423,7 @@ struct RegularChatsTests {
     }
 
     @Test func aGatewayThatWillNotWriteABotsModelStillOffersAChats() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-edits")
+        let pretend = try await Pretend(whenBusy: "no-edits")
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
@@ -394,7 +439,7 @@ struct RegularChatsTests {
     }
 
     @Test func aRegularChatCannotTakeTheBotChatName() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
@@ -409,7 +454,7 @@ struct RegularChatsTests {
     }
 
     @Test func turningAwayWhileADraftIsMadeStaysAway() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
@@ -427,7 +472,7 @@ struct RegularChatsTests {
     }
 
     @Test func aQuestionWaitingInARegularChatIsShownWhenItIsOpened() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
@@ -452,7 +497,7 @@ struct RegularChatsTests {
     }
 
     @Test func aQuestionAskedInARegularChatNotOpenedHereIsFoundAndNeverDeclined() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
@@ -481,7 +526,7 @@ struct RegularChatsTests {
     }
 
     @Test func aQuestionAskedWhileTheConnectionWasAwayIsFoundOnTheNext() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (suite, defaults) = ephemeralDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)

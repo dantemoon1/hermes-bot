@@ -300,6 +300,25 @@ extension GatewayClient {
         return (all, pages > 1)
     }
 
+    /// The groups that have been deleted, as long as the gateway remembers them.
+    public func endedGroups() async throws -> Set<String> {
+        var ended: Set<String> = []
+        var offset = 0
+        while true {
+            let place = Double(offset)
+            let result = try await outOfSync("groups.list") {
+                try await request("groups.list", .object(["limit": .number(100), "offset": .number(place), "include_disbanded": .bool(true)]))
+            }
+            guard case .array(let rows)? = result["rooms"] else { throw GatewayError.unexpectedReply(method: "groups.list") }
+            for row in rows where row["disbanded_at"]?.numberValue != nil {
+                if let id = row["room_id"]?.stringValue { ended.insert(id) }
+            }
+            guard let next = result["next_offset"]?.numberValue.flatMap({ Int(exactly: $0) }) else { return ended }
+            guard next > offset else { throw GatewayError.unexpectedReply(method: "groups.list") }
+            offset = next
+        }
+    }
+
     /// A group as it now is, with what its bots are doing.
     public func groupState(_ id: String) async throws -> (group: GroupChat?, status: GroupStatus) {
         let result = try await request("groups.state", .object(["room_id": .string(id)]))

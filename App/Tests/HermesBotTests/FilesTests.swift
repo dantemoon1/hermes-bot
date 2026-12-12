@@ -2,13 +2,15 @@ import Foundation
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// Files a bot hands over in its chat, against the pretend gateway.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct FilesTests {
     @Test func aFileABotHandedOverIsReadFromTheGateway() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         let bot = try #require(roster.bots.first { $0.name == "garden" })
@@ -46,7 +48,7 @@ struct FilesTests {
     /// Two at a time, and one that is no longer wanted gives up its place without ever
     /// being fetched.
     @Test func aFetchNoLongerWantedGivesUpItsPlace() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         let bot = try #require(roster.bots.first { $0.name == "garden" })
@@ -66,7 +68,7 @@ struct FilesTests {
     /// Called off before it has begun, or as it begins, a fetch ends at once: it is not
     /// left waiting on a download that is already over, holding one of the two places.
     @Test func aFetchCalledOffAsItStartsDoesNotHang() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let client = GatewayClient(endpoint: GatewayEndpoint(pretend.address)!, token: "demo")
         for wait in [0, 0, 1, 2, 5, 0, 1, 3, 0, 2] {
             let fetch = Task { try await client.file(at: "/demo/endless.bin", forBot: "garden") }
@@ -83,7 +85,7 @@ struct FilesTests {
     }
 
     @Test func aFileLargerThanTheLimitIsNotTaken() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let client = GatewayClient(endpoint: GatewayEndpoint(pretend.address)!, token: "demo")
         await #expect(throws: GatewayError.rejected(code: 413, message: "This file is too large to show here.")) {
             try await client.file(at: "/demo/beds.png", forBot: "garden", limit: 100)
@@ -104,7 +106,7 @@ struct FilesTests {
     /// What is drawn is what the bytes are, not what the name says, and no larger than a
     /// chat needs however large the picture.
     @Test func aPictureIsKnownByItsBytesAndDrawnSmall() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let client = GatewayClient(endpoint: GatewayEndpoint(pretend.address)!, token: "demo")
         let real = try await client.file(at: "/demo/beds.png", forBot: "garden")
         let drawn = try #require(HandedFile.picture(from: real.data))
@@ -120,7 +122,7 @@ struct FilesTests {
 
     /// The route is asked for the bot and the chat the file was handed over in.
     @Test func aFileIsAskedForByBotAndByChat() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let client = GatewayClient(endpoint: GatewayEndpoint(pretend.address)!, token: "demo")
         #expect(try await !client.file(at: "/demo/beds.png", forBot: "garden", inChat: "chat-garden").data.isEmpty)
         await #expect(throws: GatewayError.rejected(code: 404, message: "This file is no longer on the gateway.")) {
@@ -158,6 +160,6 @@ struct FilesTests {
         let long = HandedFile.plainName(String(repeating: "x", count: 400) + ".pdf")
         #expect(long.utf8.count <= 200 && long.hasSuffix(".pdf"))
         let marked = try first.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties
-        #expect(marked?[kLSQuarantineAgentNameKey as String] as? String == "Hermes Bot")
+        #expect(marked?[kLSQuarantineAgentNameKey as String] as? String == "Hermie")
     }
 }

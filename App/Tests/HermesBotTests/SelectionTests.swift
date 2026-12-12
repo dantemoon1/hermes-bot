@@ -3,6 +3,7 @@ import HermesBotUI
 import SwiftUI
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
 
 /// A reply's paragraphs, headings and list items are one piece of text, so that a drag
 /// selects across them.

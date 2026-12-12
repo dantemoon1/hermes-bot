@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hermes-bot-push",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-18",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [{ "name": "INSTALLS", "class_name": "Install" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Install"] }],
+  // How often one address may ask, in requests a minute. The id is any number this account
+  // uses for nothing else.
+  "ratelimits": [{ "name": "ASKING", "namespace_id": "9184", "simple": { "limit": 120, "period": 60 } }],
+  // Placeholders, to be filled in by whoever deploys this (see README.md). The key itself is
+  // a secret, APNS_PRIVATE_KEY, and is never in this file.
+  "vars": {
+    "APNS_KEY_ID": "",
+    "APNS_TEAM_ID": "",
+    // The apps this relay may push to, by bundle id, with commas between.
+    "APNS_BUNDLE_IDS": ""
+  },
+  // The address of every request holds an install key: no request logs are kept.
+  "observability": { "enabled": false }
+}

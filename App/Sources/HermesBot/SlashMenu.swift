@@ -1,8 +1,9 @@
+import HermesBotCore
 import HermesBotUI
 import SwiftUI
 
 /// The menu above the message box while a slash command is being typed, in the look of the
-/// reference's @-mention menu: a floating card of rows, grouped, the chosen one lit.
+/// 116mention menu: a floating card of rows, grouped, the chosen one lit.
 struct SlashMenu: View {
     let commands: [SlashCommand]
     let lit: SlashCommand?
@@ -81,7 +82,7 @@ struct SlashMenu: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
-            // As the approved mock-up has it: Tab takes the lit one.
+            // Tab takes the lit one.
             if isLit {
                 Text("Tab")
                     .font(.system(size: 11))

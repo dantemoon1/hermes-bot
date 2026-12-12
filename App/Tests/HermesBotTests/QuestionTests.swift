@@ -2,13 +2,14 @@ import Foundation
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// A bot's questions mid-answer, against the pretend gateway, which asks them when a message
 /// says "ask me" and names them.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(2)))
 struct QuestionTests {
-    typealias Pretend = SendingTests.Pretend
 
     /// Answers are given straight away here; the guard against keys pressed as a question
     /// arrives has a test of its own.
@@ -60,6 +61,9 @@ struct QuestionTests {
 
         chat.questions.answer(asked.instance, with: .approval(.once), for: bot)
         try await until("the answer") { !chat.questions.isWaiting }
+        // A look at the chat from before the answer does not bring its card back.
+        roster.chatOpened(LiveChat(sessionID: asked.question.sessionID, waiting: [asked.question]), of: bot, on: try await roster.liveClient())
+        #expect(!chat.questions.isWaiting)
         try await until("the turn to end", within: 20) { !chat.isWorking }
         let heard = try await answers(pretend)
         #expect((heard.last?["result"] as? [String: Any])?["choice"] as? String == "once")

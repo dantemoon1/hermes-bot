@@ -2,13 +2,14 @@ import Foundation
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// A bot waiting on the person is visible from the sidebar, from outside the app while in the
 /// background, and even in a chat not yet opened this run.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(2)))
 struct WaitingTests {
-    typealias Pretend = SendingTests.Pretend
 
     init() { ChatQuestions.arrivalGuard = 0 }
 
@@ -131,7 +132,7 @@ struct WaitingTests {
         #expect(roster.waitingText(for: main) == nil)
     }
 
-    // MARK: Chats not opened this run (and #49)
+    // MARK: Chats not opened this run
 
     @Test func aRoutineApprovalInAnUnopenedChatIsDiscoveredAndNeverDeclined() async throws {
         let pretend = try await Pretend()
@@ -173,7 +174,7 @@ struct WaitingTests {
     }
 
     @Test func anUnclaimedConnectionCardOpensItsBotsChatInsteadOfBeingDropped() async throws {
-        // Covers #49: a connection card pushed for a chat not yet opened is claimed by opening
+        // A connection card pushed for a chat not yet opened is claimed by opening
         // that bot's chat in the background and shown in the sidebar rather than dropped at 10 s.
         let pretend = try await Pretend()
         let (roster, _, _) = try await open(pretend)

@@ -1,3 +1,4 @@
+reference/
 .DS_Store
 .build/
 DerivedData/
@@ -6,3 +7,9 @@ xcuserdata/
 .env
 build/
 __pycache__/
+iOS/HermesBot.xcodeproj/
+iOS/Info.plist
+iOS/Notifications-Info.plist
+iOS/*.entitlements
+iOS/Local.xcconfig
+*.provisionprofile

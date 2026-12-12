@@ -229,16 +229,16 @@ enum IncomingRequest: Equatable {
             // Nothing open: an empty answer, as Hermes's app gives with no preview or terminal.
             return .reply(.result(.object(["value": .string("")])))
         case "preview.act":
-            return refusal("This chat is in Hermes Bot, which has no browser preview.")
+            return refusal("This chat is in Hermie, which has no browser preview.")
         case "window.read":
             return .reply(.result(.object(["value": .string(encode(.object([
-                "error": .string("read_window_below needs the Hermes desktop app: this chat is in Hermes Bot, which cannot see the windows around it."),
+                "error": .string("read_window_below needs the Hermes desktop app: this chat is in Hermie, which cannot see the windows around it."),
                 "platform": .string("hermes-bot"),
             ])))])))
         case "tour":
-            return refusal("This chat is in Hermes Bot, which has no guided tours. Do not retry tour in this session.")
+            return refusal("This chat is in Hermie, which has no guided tours. Do not retry tour in this session.")
         case "theme.apply":
-            return refusal("This chat is in Hermes Bot, whose look cannot be changed by a bot.")
+            return refusal("This chat is in Hermie, whose look cannot be changed by a bot.")
         case "theme.pick":
             return .reply(.result(.object(["cancelled": .bool(true)])))
         case "setup_beat":
@@ -248,7 +248,7 @@ enum IncomingRequest: Equatable {
             // Empty is skipped or declined.
             return .reply(.result(.object(["value": .string("")])))
         default:
-            return .reply(.error(code: -32601, message: "Hermes Bot does not answer \(method)"))
+            return .reply(.error(code: -32601, message: "Hermie does not answer \(method)"))
         }
     }
 

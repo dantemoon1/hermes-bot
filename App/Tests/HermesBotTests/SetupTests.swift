@@ -3,6 +3,8 @@ import Security
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// Setting up, remembering and forgetting a gateway, against the pretend gateway.
 @MainActor
@@ -24,7 +26,7 @@ struct SetupTests {
     }
 
     @Test func aWrongTokenOrAddressIsExplainedAndNothingIsSaved() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -33,14 +35,14 @@ struct SetupTests {
         #expect(await roster.setUp(address: pretend.address, token: "wrong") == "The gateway refused the token.")
         #expect(await roster.setUp(address: "not an address", token: "demo")?.contains("address") == true)
         #expect(await roster.setUp(address: pretend.address, token: " \n") == "Enter the gateway's token.")
-        #expect(await roster.setUp(address: "127.0.0.1:9", token: "demo") == "Couldn't reach the gateway.")
+        #expect(await roster.setUp(address: "127.0.0.1:9", token: "demo") == "Hermes isn't answering.")
         #expect(roster.phase == .needsSetup)
         #expect(store.read() == .nothing)
     }
 
     /// The gateway just set up is listened to from that moment, not from the next launch.
     @Test func aGatewayJustSetUpIsHeardWhenABotSpeaksUnasked() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -67,7 +69,7 @@ struct SetupTests {
     /// What Hermes's own app on this Mac connects to is offered, and connecting to one
     /// saves it as this app's own, as typing it in would.
     @Test func aServerSavedByHermesItselfIsOfferedAndConnectsWithNothingTyped() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("connections-\(UUID().uuidString).json")
@@ -91,7 +93,7 @@ struct SetupTests {
 
     /// The address alone is enough to learn what a server is and what it asks for.
     @Test func anAddressIsAskedWhatIsThereBeforeAnythingIsSignedInTo() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         guard case .found(let found) = await GatewayProbe.look(at: pretend.address) else {
             Issue.record("The pretend gateway was not found")
             return
@@ -105,16 +107,16 @@ struct SetupTests {
 
     /// What answers must be the address itself and must be Hermes: that is where a token goes.
     @Test func anAddressThatSendsOnOrOnlyLooksLikeHermesIsNotTakenForIt() async throws {
-        let real = try await SendingTests.Pretend()
+        let real = try await Pretend()
         // Sends every asker on to the real one: it is not itself a gateway.
-        let onward = try await SendingTests.Pretend(whenBusy: "redirects", extra: String(real.port))
+        let onward = try await Pretend(whenBusy: "redirects", extra: String(real.port))
         guard case .notHermes(let endpoint, _) = await GatewayProbe.look(at: onward.address) else {
             Issue.record("A redirecting address was taken for Hermes")
             return
         }
         #expect(endpoint.label == onward.address)
         for mode in ["not-hermes", "lookalike"] {
-            let other = try await SendingTests.Pretend(whenBusy: mode)
+            let other = try await Pretend(whenBusy: mode)
             if case .notHermes = await GatewayProbe.look(at: other.address) {} else { Issue.record("\(mode) was taken for Hermes") }
         }
     }
@@ -122,8 +124,8 @@ struct SetupTests {
     /// The token rides in the address of the connection, so a server that answers "go
     /// elsewhere" is not followed there with it.
     @Test func aConnectionCarryingTheTokenIsNeverSentOnToAnotherAddress() async throws {
-        let real = try await SendingTests.Pretend()
-        let onward = try await SendingTests.Pretend(whenBusy: "redirects", extra: String(real.port))
+        let real = try await Pretend()
+        let onward = try await Pretend(whenBusy: "redirects", extra: String(real.port))
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -133,7 +135,7 @@ struct SetupTests {
     }
 
     @Test func aServerSaysWhetherATokenIsOneOfItsWaysIn() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "password-only")
+        let pretend = try await Pretend(whenBusy: "password-only")
         guard case .found(let found) = await GatewayProbe.look(at: pretend.address) else {
             Issue.record("The pretend gateway was not found")
             return
@@ -144,7 +146,7 @@ struct SetupTests {
     }
 
     @Test func aRefusedTokenIsToldApartFromOtherTrouble() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -156,7 +158,7 @@ struct SetupTests {
     /// A link pasted from a browser can carry the token in its query. Only the gateway's
     /// own address may be kept in preferences.
     @Test func aPastedLinkIsSavedWithoutItsQuery() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -169,7 +171,7 @@ struct SetupTests {
     /// The address is saved but its token has gone from the Keychain. The person is told,
     /// can still see which gateway it was, and can disconnect from it.
     @Test func aSavedGatewayWhoseTokenIsGoneCanStillBeDisconnected() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, service, cleanUp) = namedStore()
         defer { cleanUp() }
         try store.save(SavedGateway(address: "http://\(pretend.address)", token: "demo"))
@@ -198,7 +200,7 @@ struct SetupTests {
         try store.save(SavedGateway(address: "http://127.0.0.1:9", token: "demo"))
         let roster = RosterModel(store: store, readsEnvironment: false)
         await roster.load()
-        #expect(roster.phase == .failed("Couldn't reach the gateway."))
+        #expect(roster.phase == .failed("Hermes isn't answering."))
         #expect(roster.gatewayAddress == "127.0.0.1:9")
         await roster.signOut()
         #expect(roster.phase == .needsSetup)
@@ -207,7 +209,7 @@ struct SetupTests {
     /// Leaving a gateway mid-answer: the chat that was answering must not go on to read
     /// from the gateway connected next.
     @Test func disconnectingMidAnswerLeavesNothingRunning() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -232,7 +234,7 @@ struct SetupTests {
     /// Disconnecting and connecting again at once: the disconnect's clearing of the Keychain
     /// must not take the newly saved gateway's token with it.
     @Test func connectingStraightAfterDisconnectingKeepsTheNewGateway() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -272,7 +274,7 @@ struct SetupTests {
     }
 
     @Test func aGatewayThatWorksIsSavedUsedAndRememberedUntilDisconnected() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let roster = RosterModel(store: store, readsEnvironment: false)
@@ -314,7 +316,7 @@ struct SetupTests {
     }
 
     @Test func hermesOnThisMacIsOfferedWhetherItIsRunningOrOnlyInstalled() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "tickets")
+        let pretend = try await Pretend(whenBusy: "tickets")
         let (command, remove) = try hermesCommand(sayingGatewayIsAt: "http://\(pretend.address)")
         defer { remove() }
         let (store, cleanUp) = store()
@@ -339,7 +341,7 @@ struct SetupTests {
     }
 
     @Test func thisMacConnectsWithNoTokenAndStaysConnectedAcrossLaunches() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "tickets")
+        let pretend = try await Pretend(whenBusy: "tickets")
         let (command, remove) = try hermesCommand(sayingGatewayIsAt: "http://\(pretend.address)")
         defer { remove() }
         let (store, cleanUp) = store()
@@ -380,7 +382,7 @@ struct SetupTests {
         #expect(store.read() == .nothing)
 
         // A gateway that knows nothing of passes refuses them; nothing is saved.
-        let plain = try await SendingTests.Pretend()
+        let plain = try await Pretend()
         let (command, remove) = try hermesCommand(sayingGatewayIsAt: "http://\(plain.address)")
         defer { remove() }
         let refused = RosterModel(store: store, readsEnvironment: false, hermesCommand: command)
@@ -476,8 +478,8 @@ struct SetupTests {
     }
 
     @Test func aServerAndThisMacTakeEachOthersPlace() async throws {
-        let local = try await SendingTests.Pretend(whenBusy: "tickets")
-        let remote = try await SendingTests.Pretend()
+        let local = try await Pretend(whenBusy: "tickets")
+        let remote = try await Pretend()
         let (command, remove) = try hermesCommand(sayingGatewayIsAt: "http://\(local.address)")
         defer { remove() }
         let (store, service, cleanUp) = namedStore()
@@ -505,7 +507,7 @@ struct SetupTests {
     /// Disconnecting while a connection to this Mac is being made calls it off, even when
     /// Hermes had already let it in.
     @Test func disconnectingCallsOffAConnectionToThisMacStillBeingMade() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "tickets")
+        let pretend = try await Pretend(whenBusy: "tickets")
         let (command, remove) = try hermesCommand(sayingGatewayIsAt: "http://\(pretend.address)")
         defer { remove() }
         let (store, cleanUp) = store()
@@ -525,7 +527,7 @@ struct SetupTests {
 
     // MARK: A username and password
 
-    private func found(at pretend: SendingTests.Pretend) async throws -> GatewayProbe.Found {
+    private func found(at pretend: Pretend) async throws -> GatewayProbe.Found {
         guard case .found(let found) = await GatewayProbe.look(at: pretend.address) else {
             throw CocoaError(.fileNoSuchFile)
         }
@@ -533,7 +535,7 @@ struct SetupTests {
     }
 
     @Test func signingInConnectsAndKeepsNoPassword() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "password-only")
+        let pretend = try await Pretend(whenBusy: "password-only")
         let found = try await found(at: pretend)
         #expect(found.passwordProvider == "basic")
         let (store, service, cleanUp) = namedStore()
@@ -587,7 +589,7 @@ struct SetupTests {
 
     /// A session that lasts no time at all is renewed for every use, and each renewal is kept.
     @Test func aSessionRunningOutIsRenewedAsItGoes() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "password-only", extra: "1")
+        let pretend = try await Pretend(whenBusy: "password-only", extra: "1")
         let found = try await found(at: pretend)
         let (store, cleanUp) = store()
         defer { cleanUp() }
@@ -612,7 +614,7 @@ struct SetupTests {
     /// anything. What is saved must be what the session then holds: the token first given
     /// has been used, and a launch with it would be turned away.
     @Test func whatIsSavedAtSignInIsWhatTheSessionHoldsThen() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "password-only", extra: "1")
+        let pretend = try await Pretend(whenBusy: "password-only", extra: "1")
         let found = try await found(at: pretend)
         let (store, cleanUp) = store()
         defer { cleanUp() }
@@ -627,7 +629,7 @@ struct SetupTests {
     /// A gateway whose clock is ahead turns away a token this Mac thinks is good. It is
     /// renewed and the read made again, not taken for the end of the sign-in.
     @Test func aTokenTurnedAwayEarlyIsRenewedAndNotTakenForTheEnd() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "password-only", extra: "-1")
+        let pretend = try await Pretend(whenBusy: "password-only", extra: "-1")
         let found = try await found(at: pretend)
         let (store, cleanUp) = store()
         defer { cleanUp() }
@@ -652,7 +654,7 @@ struct SetupTests {
         try store.save(saved)
         let roster = RosterModel(store: store, readsEnvironment: false)
         await roster.load()
-        #expect(roster.phase == .failed("Couldn't reach the gateway."))
+        #expect(roster.phase == .failed("Hermes isn't answering."))
         #expect(store.read() == .signedIn(saved))
     }
 
@@ -664,7 +666,7 @@ struct SetupTests {
         let keeper = SavedGatewayKeeper(store: store)
         let first = SavedSignIn(address: "https://one.example.com", provider: "basic", username: "sam", refreshToken: "one")
         let renewed = SavedSignIn(address: "https://one.example.com", provider: "basic", username: "sam", refreshToken: "two")
-        let generation = try await keeper.save(first, plainHTTPChosen: false)
+        let generation = try await keeper.save(first, password: "hunter2", plainHTTPChosen: false)
         #expect(try await keeper.keep(renewed, for: generation))
         #expect(store.read() == .signedIn(renewed))
         // Left.
@@ -680,7 +682,7 @@ struct SetupTests {
     }
 
     @Test func aSignInThatHasEndedIsSaidToBeThat() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "password-only")
+        let pretend = try await Pretend(whenBusy: "password-only")
         let (store, cleanUp) = store()
         defer { cleanUp() }
         try store.save(SavedSignIn(address: "http://\(pretend.address)", provider: "basic", username: "tester", refreshToken: "long-gone"))
@@ -692,7 +694,7 @@ struct SetupTests {
     }
 
     @Test func aTokenAndASignInTakeEachOthersPlace() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "password")
+        let pretend = try await Pretend(whenBusy: "password")
         let found = try await found(at: pretend)
         #expect(found.takesToken == true)
         let (store, cleanUp) = store()
@@ -705,5 +707,12 @@ struct SetupTests {
         #expect(await roster.connect(address: pretend.address, token: "demo") == nil)
         #expect(!roster.isSignedIn)
         #expect(store.read() == .gateway(SavedGateway(address: "http://\(pretend.address)", token: "demo")))
+    }
+
+    @Test func cancelAfterHermesIsInstalledReturnsToTheListNotTheInstallStep() {
+        #expect(SetupView.placeAfterCancel(canInstall: true, hasOffers: false) == .install)
+        #expect(SetupView.placeAfterCancel(canInstall: true, hasOffers: true) == .install)
+        #expect(SetupView.placeAfterCancel(canInstall: false, hasOffers: true) == .saved)
+        #expect(SetupView.placeAfterCancel(canInstall: false, hasOffers: false) == .address)
     }
 }

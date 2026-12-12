@@ -1,167 +1,7 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
-
-/// What the search palette can find and do.
-enum PaletteItem: Equatable, Identifiable {
-    case bot(Bot.ID)
-    case chat(String)
-    /// A group chat, listed with the bots.
-    case group(String)
-    case newBot
-    case newChat
-    case rename
-    case details
-    case switchMode(AppMode)
-    case settings
-
-    var id: String {
-        switch self {
-        case .bot(let id): "bot-\(id)"
-        case .chat(let id): "chat-\(id)"
-        case .group(let id): "group-\(id)"
-        case .newBot: "new-bot"
-        case .newChat: "new-chat"
-        case .rename: "rename"
-        case .details: "details"
-        case .switchMode(let mode): "mode-\(mode.rawValue)"
-        case .settings: "settings"
-        }
-    }
-}
-
-enum Palette {
-    /// A bot or regular chat as the palette knows it: title, preview, and searchable extras.
-    struct Entry: Equatable {
-        let id: String
-        let title: String
-        let preview: String
-        var also = ""
-    }
-
-    /// What the window is able to do just now, which decides the actions on offer.
-    struct Offer: Equatable {
-        var canMakeBots = true
-        /// A bot is showing, so there is one to rename and to see the details of.
-        var hasBot = true
-        var canRename = true
-        var showsDetails = false
-        var mode: AppMode = .bots
-        var hasRegularChat = false
-        var canMutateChat = true
-        var canUseChats = true
-        /// A group chat shows in place of the bot's, so Rename and Details are the group's.
-        var showsGroup = false
-    }
-
-    private static func words(in query: String) -> [String] {
-        query.split(whereSeparator: \.isWhitespace).map(String.init)
-    }
-
-    private static func answers(_ text: String, words: [String]) -> Bool {
-        words.allSatisfy { text.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
-    }
-
-    /// The bots and the actions that answer to what was typed, bots first. Nothing typed
-    /// gives everything. Capitals and accents make no difference.
-    static func items(for query: String, bots: [Entry], offer: Offer = Offer()) -> (bots: [PaletteItem], actions: [PaletteItem]) {
-        let words = words(in: query)
-        // A bot whose name answers comes before one found by anything else about it.
-        let named = bots.filter { answers($0.title, words: words) }
-        let otherwise = bots.filter { !answers($0.title, words: words) && !words.isEmpty && answers("\($0.title) \($0.also) \($0.preview)", words: words) }
-        var actions: [PaletteItem] = []
-        if offer.canMakeBots { actions.append(.newBot) }
-        if offer.hasBot, offer.canRename { actions.append(.rename) }
-        if offer.hasBot { actions.append(.details) }
-        actions.append(.settings)
-        return ((named + otherwise).map { .bot($0.id) }, actions.filter { answers(title(of: $0, offer: offer), words: words) })
-    }
-
-    static let emptyChatLimit = 5
-    static let queryChatLimit = 10
-
-    /// Unified search across bots, regular chats (local + server FTS5), and mode-aware actions.
-    static func search(
-        for query: String,
-        bots: [Entry],
-        chats: [Entry],
-        serverHits: [ChatSearchResult],
-        mode: AppMode,
-        offer: Offer,
-        groups: [Entry] = []
-    ) -> (bots: [PaletteItem], chats: [PaletteItem], actions: [PaletteItem]) {
-        let words = words(in: query)
-        // Group chats come after the bots they are made of, found by name and then by their
-        // bots' names or the last thing said.
-        let namedGroups = groups.filter { answers($0.title, words: words) }
-        let otherGroups = groups.filter { !answers($0.title, words: words) && !words.isEmpty && answers("\($0.also) \($0.preview)", words: words) }
-        let namedBots = bots.filter { answers($0.title, words: words) }
-        let otherBots = bots.filter { !answers($0.title, words: words) && !words.isEmpty && answers("\($0.title) \($0.also) \($0.preview)", words: words) }
-
-        let namedChats = chats.filter { answers($0.title, words: words) }
-        let otherChats = chats.filter { !answers($0.title, words: words) && !words.isEmpty && answers("\($0.title) \($0.also) \($0.preview)", words: words) }
-        let localMatched = (namedChats + otherChats).map(\.id)
-        let localSet = Set(localMatched)
-        let remoteMatched = words.isEmpty ? [] : serverHits.map(\.id).filter { !localSet.contains($0) }
-        let shownChats = words.isEmpty
-            ? Array(localMatched.prefix(emptyChatLimit))
-            : Array((localMatched + remoteMatched).prefix(queryChatLimit))
-
-        var actions: [PaletteItem] = []
-        switch mode {
-        case .chats:
-            if offer.canUseChats { actions.append(.newChat) }
-            if offer.hasRegularChat, offer.canMutateChat { actions.append(.rename) }
-            if offer.hasRegularChat { actions.append(.details) }
-            if offer.canMakeBots { actions.append(.newBot) }
-            actions.append(.switchMode(.bots))
-            actions.append(.settings)
-        case .bots:
-            if offer.canMakeBots { actions.append(.newBot) }
-            if offer.hasBot, offer.canRename { actions.append(.rename) }
-            if offer.hasBot { actions.append(.details) }
-            if offer.canUseChats {
-                actions.append(.newChat)
-                actions.append(.switchMode(.chats))
-            }
-            actions.append(.settings)
-        }
-
-        return (
-            (namedBots + otherBots).map { .bot($0.id) } + (namedGroups + otherGroups).map { .group($0.id) },
-            shownChats.map { .chat($0) },
-            actions.filter { answers(title(of: $0, offer: offer), words: words) }
-        )
-    }
-
-    static func title(of action: PaletteItem, offer: Offer = Offer()) -> String {
-        switch action {
-        case .newBot: return "New Bot"
-        case .newChat: return "New Chat"
-        case .rename: return offer.mode == .chats ? "Rename Chat" : offer.showsGroup ? "Rename Group" : "Rename Bot"
-        case .details:
-            let what = offer.mode == .chats ? "Chat" : offer.showsGroup ? "Group" : "Bot"
-            return offer.showsDetails ? "Hide \(what) Details" : "\(what) Details"
-        case .switchMode(let targetMode):
-            return targetMode == .chats ? "Switch to Chats" : "Switch to Bots"
-        case .settings: return "Settings"
-        case .bot, .chat, .group: return ""
-        }
-    }
-
-    /// The item to light and to do on Return: the one chosen if it is still on offer,
-    /// otherwise the first. Chosen by what it is and not by its place, so the list changing
-    /// under an open palette never moves the choice to something else.
-    static func chosen(_ id: PaletteItem.ID?, in all: [PaletteItem]) -> PaletteItem? {
-        all.first { $0.id == id } ?? all.first
-    }
-
-    /// The item a step up or down from the one lit, going round at the ends.
-    static func step(_ by: Int, from id: PaletteItem.ID?, in all: [PaletteItem]) -> PaletteItem? {
-        guard let lit = chosen(id, in: all), let at = all.firstIndex(of: lit) else { return nil }
-        return all[(at + by + all.count) % all.count]
-    }
-}
 
 /// The search palette: bots, regular chats (local and server FTS5), and the app's actions.
 struct SearchView: View {
@@ -189,26 +29,7 @@ struct SearchView: View {
     }
 
     private var found: (bots: [PaletteItem], chats: [PaletteItem], actions: [PaletteItem]) {
-        Palette.search(
-            for: query,
-            bots: roster.bots.filter { !roster.deleting.contains($0.id) }.map {
-                Palette.Entry(
-                    id: $0.id, title: $0.title, preview: roster.rowPreview(for: $0),
-                    also: "\($0.name) \($0.description) \(roster.previews[$0.id] ?? "")"
-                )
-            },
-            chats: roster.regularOrder.compactMap { id in
-                roster.regularChats.first { $0.id == id }.map {
-                    Palette.Entry(id: $0.id, title: roster.rowTitle(for: $0), preview: roster.rowPreview(for: $0))
-                }
-            },
-            serverHits: roster.regularChatSearchResults,
-            mode: roster.appMode,
-            offer: offer,
-            groups: roster.groups.map {
-                Palette.Entry(id: $0.id, title: $0.name, preview: roster.rowPreview(for: $0), also: roster.memberNames(of: $0))
-            }
-        )
+        roster.found(for: query, offer: offer)
     }
 
     private func ordered(_ found: (bots: [PaletteItem], chats: [PaletteItem], actions: [PaletteItem])) -> [PaletteItem] {
@@ -267,7 +88,7 @@ struct SearchView: View {
         // One shadow, under the palette as a whole, not one under every row inside it.
         .compositingGroup()
         .shadow(color: .black.opacity(0.25), radius: 30, y: 10)
-        // Near the top of the window, where the reference puts it, not the middle.
+        // Near the top of the window, not the middle.
         .padding(.top, 120)
         .padding(.bottom, 24)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -354,7 +175,7 @@ struct SearchView: View {
                 switch item {
                 case .bot(let id):
                     if let bot = roster.bots.first(where: { $0.id == id }) {
-                        BotAvatar(roster.look(for: bot), size: 28, isWorking: roster.isWorking(bot))
+                        BotAvatar(roster.look(for: bot), size: 28)
                             .frame(width: 30)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(bot.title)

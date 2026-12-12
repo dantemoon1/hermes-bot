@@ -1,65 +1,54 @@
 import SwiftUI
 
-/// What stands at the end of a chat while a bot is working, as in the reference: the bot's
-/// face comes in, becomes three dots with a larger one travelling across them while there
-/// is nothing yet to say about what it is doing, and comes back with a few grey words
-/// beside it once there is, a lighter band passing over them.
+/// What stands at the end of a chat while a bot is working: the bot's
+/// face comes in and keeps itself busy, with a few grey words beside it once there is
+/// something to say about what it is doing, a lighter band passing over them. Until there
+/// is, the face is three dots with a larger one travelling across them (`FaceWork`).
 public struct WorkingMark: View {
     private let look: AvatarLook?
     private let status: String?
+    private let work: FaceWork?
     @State private var hasArrived = false
+    @State private var ownWork = FaceWork(of: "mark", stage: .working)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
     /// `status` says what the bot is doing, such as "Thinking…". Nil while that is not known.
-    /// When `look` is nil (regular Chats mode), neutral travelling dots show without a bot face.
-    public init(_ look: AvatarLook?, status: String?) {
+    /// `work` is that for its face, shared with everywhere else the bot's face is, so that
+    /// they move in step. When `look` is nil (regular Chats mode), neutral travelling dots
+    /// show without a bot face.
+    public init(_ look: AvatarLook?, status: String?, work: FaceWork? = nil) {
         self.look = look
         self.status = status
-    }
-
-    /// The face shows at first and whenever there is something to say; the dots between.
-    private var showsDots: Bool {
-        guard look != nil else { return true }
-        return hasArrived && status == nil && !reduceMotion
+        self.work = work
     }
 
     public var body: some View {
         let theme = Theme(scheme)
-        HStack(spacing: 8) {
-            if let look {
-                ZStack {
-                    // Whichever is hidden is also still: nothing ticks behind the other.
-                    BotAvatar(look, size: 22, isWorking: !showsDots)
-                        .scaleEffect(showsDots ? 0.3 : 1)
-                        .opacity(showsDots ? 0 : 1)
-                    TravellingDots(theme: theme, isMoving: showsDots)
-                        .scaleEffect(showsDots ? 1 : 0.5)
-                        .opacity(showsDots ? 1 : 0)
+        FaceAttention { mayMove in
+            HStack(spacing: 8) {
+                Group {
+                    if let look {
+                        BotAvatar(look, size: 22, work: work ?? ownWork)
+                            .scaleEffect(hasArrived || reduceMotion ? 1 : 0.7)
+                            .opacity(hasArrived || reduceMotion ? 1 : 0)
+                    } else {
+                        TravellingDots(theme: theme, isMoving: mayMove && !reduceMotion)
+                    }
                 }
                 .frame(width: 28, height: 22)
-            } else {
-                TravellingDots(theme: theme, isMoving: !reduceMotion)
-                    .frame(width: 28, height: 22)
-            }
-            if let status {
-                // The words change in place, at once: eased, the old ones would fade
-                // where the mark was while the new ones fade in where it has moved to.
-                SweptText(status, theme: theme, isMoving: !reduceMotion)
-                    .transition(.opacity)
+                if let status {
+                    // The words change in place, at once: eased, the old ones would fade
+                    // where the mark was while the new ones fade in where it has moved to.
+                    SweptText(status, theme: theme, isMoving: mayMove && !reduceMotion)
+                        .transition(.opacity)
+                }
             }
         }
-        .animation(reduceMotion ? nil : .spring(duration: 0.32), value: showsDots)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: status != nil)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(status ?? "Working…")
-        .task {
-            guard look != nil else { return }
-            // Long enough for the face to be seen before it turns into the dots.
-            try? await Task.sleep(for: .milliseconds(420))
-            guard !Task.isCancelled else { return }
-            hasArrived = true
-        }
+        .onAppear { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { hasArrived = true } }
     }
 }
 
@@ -108,7 +97,8 @@ public struct SweptText: View {
             .foregroundStyle(theme.secondaryText)
             .overlay {
                 if isMoving {
-                    TimelineView(.animation) { timeline in
+                    // A soft edge passing over: half as often looks the same and costs half.
+                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
                         // From before the first letter to past the last, then a short rest.
                         let turn = (timeline.date.timeIntervalSinceReferenceDate / 1.7).truncatingRemainder(dividingBy: 1)
                         let along = min(turn / 0.75, 1)

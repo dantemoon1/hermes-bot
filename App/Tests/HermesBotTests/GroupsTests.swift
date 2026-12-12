@@ -1,7 +1,10 @@
 import Foundation
+import HermesBotUI
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(2)))
@@ -14,8 +17,8 @@ struct GroupsTests {
         Issue.record("Timed out waiting for \(what)")
     }
 
-    private func loaded(_ mode: String = "groups", alerts: WaitingAlerts = .silent()) async throws -> (SendingTests.Pretend, RosterModel, UserDefaults, String) {
-        let pretend = try await SendingTests.Pretend(whenBusy: mode)
+    private func loaded(_ mode: String = "groups", alerts: WaitingAlerts = .silent()) async throws -> (Pretend, RosterModel, UserDefaults, String) {
+        let pretend = try await Pretend(whenBusy: mode)
         let suite = "GroupsTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         let roster = RosterModel(gateway: (pretend.address, "demo"), alerts: alerts, modeDefaults: defaults)
@@ -95,6 +98,64 @@ struct GroupsTests {
         await until("the dot to go") { roster.groups.first { $0.id == "room-weekend" }.map(roster.showsDot(for:)) == false }
     }
 
+    /// A group's NEW line goes by how far it was read when turned to, or when its screen went.
+    @Test func whatIsNewInAGroupIsWhatCameSinceItWasLastOnScreen() async throws {
+        let (pretend, roster, defaults, suite) = try await loaded()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        _ = pretend
+        await until("the groups") { roster.groups.count == 2 }
+        let weekend = try #require(roster.groups.first { $0.id == "room-weekend" })
+        roster.show(weekend)
+        let room = roster.room(for: weekend)
+        await until("its log") { room.phase == .loaded }
+        let read = try #require(roster.readMarkWhenShown(weekend))
+        #expect(room.firstSaid(after: read) == nil)
+        room.draft = "@garden what needs doing before we go?"
+        roster.send(in: weekend)
+        await until("Garden's answer") { room.firstSaid(after: read) != nil && !room.status.isWorking }
+        // Read as it came, and gone from the screen: none of it is new when it is back.
+        roster.leftScreen(weekend)
+        let now = try #require(roster.readMarkWhenShown(weekend))
+        #expect(now > read)
+        #expect(room.firstSaid(after: now) == nil)
+
+        func isUnread() throws -> Bool { try roster.isUnread(#require(roster.groups.first { $0.id == "room-weekend" })) }
+        // Said while Chats were showing: new when the group is back, and read by being so.
+        roster.appMode = .chats
+        room.draft = "@garden and after that?"
+        roster.send(in: weekend)
+        await until("Garden's second answer") { room.firstSaid(after: now) != nil && !room.status.isWorking }
+        await until("it is unread") { roster.groups.first { $0.id == "room-weekend" }.map(roster.isUnread) == true }
+        // Passed over on the way to a bot, it is not seen.
+        roster.appMode = .bots
+        roster.selectedID = roster.bots.last?.id
+        #expect(try isUnread())
+        roster.show(weekend)
+        #expect(roster.readMarkWhenShown(weekend) == now)
+        roster.selectedID = roster.bots.first?.id
+        #expect(roster.showingGroup == nil)
+        #expect(try !isUnread())
+
+        // Turned to from Chats: how far it was read is noted before it counts as read.
+        roster.appMode = .chats
+        let third = room.lastSeq
+        room.draft = "@garden and last of all?"
+        roster.send(in: weekend)
+        await until("Garden's third answer") { room.firstSaid(after: third) != nil && !room.status.isWorking }
+        roster.show(weekend)
+        #expect(roster.readMarkWhenShown(weekend) == third)
+
+        // Marked unread while it shows, then come back to from Chats: looked past.
+        roster.mark(weekend, unread: true)
+        #expect(try isUnread())
+        roster.appMode = .chats
+        #expect(try isUnread())
+        roster.appMode = .bots
+        roster.groupBackInSight()
+        roster.selectedID = roster.bots.first?.id
+        #expect(try !isUnread())
+    }
+
     @Test func aBotAskingLeaveInAGroupIsAnsweredAndToldOfOnce() async throws {
         var posted: [WaitingAlerts.Notice] = []
         var removed: [String] = []
@@ -153,7 +214,7 @@ struct GroupsTests {
     }
 
     @Test func aGroupAlreadyWaitingWhenTheAppStartsIsFound() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "groups")
+        let pretend = try await Pretend(whenBusy: "groups")
         // Asked before this app connects, by another.
         let other = GatewayClient(endpoint: try #require(GatewayEndpoint(pretend.address)), token: "demo")
         await other.connect()
@@ -206,7 +267,7 @@ struct GroupsTests {
     }
 
     @Test func aLogThatComesInPagesIsReadToItsEnd() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "groups-pages")
+        let pretend = try await Pretend(whenBusy: "groups-pages")
         // Something more is said first, so the log is longer than a few pages: one entry a page.
         let other = GatewayClient(endpoint: try #require(GatewayEndpoint(pretend.address)), token: "demo")
         await other.connect()
@@ -517,7 +578,7 @@ struct GroupsTests {
         roster.show(weekend)
         #expect(!roster.showsDot(for: weekend))
 
-        // A mark outlasts the app: another run on this Mac finds it, until the group is turned to.
+        // A mark outlasts the app: another run, here or on another device, finds it, until the group is turned to.
         roster.selectedID = roster.mainBot?.id
         roster.mark(weekend, unread: true)
         let again = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
@@ -527,7 +588,10 @@ struct GroupsTests {
         #expect(again.showsDot(for: found))
         again.show(found)
         #expect(!again.showsDot(for: found))
-        #expect(defaults.stringArray(forKey: "groups.unread.\(again.gatewayAddress ?? "")") == [])
+        // Once the gateway has it, nothing of it is kept on this Mac.
+        await until("the marks to be saved") { again.groupState.unsaved.isEmpty }
+        #expect(again.mainBot?.groupNotes.unread == [:])
+        #expect(!defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("groups.") })
     }
 
     @Test func searchFindsAGroupByItsNameAndItsBots() {

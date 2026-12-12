@@ -16,8 +16,9 @@ public struct SavedGateway: Sendable, Equatable, CustomStringConvertible, Custom
     public var debugDescription: String { description }
 }
 
-/// A gateway the person signed in to with a username and password. The password is never
-/// kept: what is kept is the token that renews the session.
+/// A gateway the person signed in to with a username and password. The password is not
+/// kept with it (only in iCloud Keychain, where the app may: see `SyncedGateway`): what is
+/// kept is the token that renews the session, which is this device's alone.
 public struct SavedSignIn: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public let address: String
     /// The gateway's name for the way of signing in, such as "basic".
@@ -62,8 +63,11 @@ public struct GatewayStore: Sendable {
     private static let plainHTTPKey = "gateway.plainHTTPChosen"
     private static let thisMacKey = "gateway.thisMac"
     private static let nicknameKey = "gateway.nickname"
+    private static let nicknameStandingKey = "gateway.nicknameStanding"
     private static let providerKey = "gateway.signIn.provider"
     private static let usernameKey = "gateway.signIn.username"
+    private static let leftKey = "gateway.leftSynced"
+    private static let sharedKey = "gateway.sharedAddress"
     private static let lateKey = "pictures.mayLandLate"
 
     /// `suite` and `service` are for tests, so they don't touch the real saved gateway.
@@ -77,17 +81,59 @@ public struct GatewayStore: Sendable {
     /// Whether Hermes on this Mac is what was connected to.
     public var isThisMac: Bool { defaults.bool(forKey: Self.thisMacKey) }
 
-    /// The person's own name for the saved gateway, shown in place of its address. It
-    /// stays on this Mac and goes when another gateway takes this one's place.
+    /// The person's own name for the saved gateway, shown in place of its address. It is
+    /// kept on the gateway, so every device has it; this is this device's copy, for showing
+    /// before the gateway answers and for a gateway that will not keep it. It goes when
+    /// another gateway takes this one's place.
     public var nickname: String? {
         defaults.string(forKey: Self.nicknameKey).flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    /// How this device's copy of the name stands beside the gateway's.
+    public enum NicknameStanding: String, Sendable {
+        /// Given on this device when names were kept on each: the gateway's is taken over it,
+        /// and where the gateway has none, it is given this one.
+        case own
+        /// Just given, or taken away, by the person here: the gateway is still to be told.
+        case asked
+        /// What the gateway last said.
+        case gateways
+    }
+
+    public var nicknameStanding: NicknameStanding {
+        defaults.string(forKey: Self.nicknameStandingKey).flatMap(NicknameStanding.init) ?? .own
+    }
+
     /// Names the saved gateway, or with nil or nothing but spaces takes its name away.
-    public func setNickname(_ name: String?) {
+    public func setNickname(_ name: String?, standing: NicknameStanding = .own) {
         let name = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if name.isEmpty { defaults.removeObject(forKey: Self.nicknameKey) } else { defaults.set(String(name.prefix(60)), forKey: Self.nicknameKey) }
+        defaults.set(standing.rawValue, forKey: Self.nicknameStandingKey)
     }
+
+    private func forgetNickname() {
+        defaults.removeObject(forKey: Self.nicknameKey)
+        defaults.removeObject(forKey: Self.nicknameStandingKey)
+    }
+
+    /// The person disconnected on this device, so it connects to none of their synced gateways
+    /// by itself until one is picked here. It is this device's alone, and never synced.
+    public var leftSynced: Bool { defaults.bool(forKey: Self.leftKey) }
+
+    public func setLeftSynced(_ left: Bool) {
+        if left { defaults.set(true, forKey: Self.leftKey) } else { defaults.removeObject(forKey: Self.leftKey) }
+    }
+
+    /// The saved gateway's address, once it has been put in iCloud Keychain from here: it is
+    /// put there once, so one the person has since taken out is not put back.
+    public var sharedAddress: String? { defaults.string(forKey: Self.sharedKey) }
+
+    public func setSharedAddress(_ address: String?) {
+        if let address { defaults.set(address, forKey: Self.sharedKey) } else { defaults.removeObject(forKey: Self.sharedKey) }
+    }
+
+    /// Who signed in to the saved gateway.
+    public var username: String? { isSignIn ? defaults.string(forKey: Self.usernameKey) : nil }
 
     /// Open chats, by live session id, where a picture went to the gateway and no answer
     /// has come back: it may still be queued there. Kept over a quit, and whatever gateway
@@ -112,7 +158,7 @@ public struct GatewayStore: Sendable {
             let status = SecItemDelete(item(for: previous) as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure.keychain(status) }
         }
-        if !isThisMac { defaults.removeObject(forKey: Self.nicknameKey) }
+        if !isThisMac { forgetNickname() }
         defaults.set(true, forKey: Self.thisMacKey)
         defaults.removeObject(forKey: Self.addressKey)
         defaults.removeObject(forKey: Self.plainHTTPKey)
@@ -172,7 +218,7 @@ public struct GatewayStore: Sendable {
         let gateway = SavedGateway(address: address, token: secret)
         let previous = self.address
         // A name was given to the gateway it named, not to whatever comes after it.
-        if previous != address || isThisMac { defaults.removeObject(forKey: Self.nicknameKey) }
+        if previous != address || isThisMac { forgetNickname() }
         let token = Data(gateway.token.utf8)
         // An item may already be there for this address: the same gateway saved again, or one
         // left behind when preferences were cleared.
@@ -197,7 +243,7 @@ public struct GatewayStore: Sendable {
         defaults.removeObject(forKey: Self.thisMacKey)
         defaults.removeObject(forKey: Self.providerKey)
         defaults.removeObject(forKey: Self.usernameKey)
-        defaults.removeObject(forKey: Self.nicknameKey)
+        forgetNickname()
         // Every token this store ever saved, not only the current address's.
         let all: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service]
         // On the Mac's file keychain one call removes one item, so go on until none is left.

@@ -1,3 +1,4 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -221,7 +222,7 @@ struct ChatDetailsPanel: View {
                                     archive()
                                 }
                                 theme.hairline.frame(height: 1).padding(.leading, 14)
-                                actionRow("Delete chat", symbol: "trash", disabled: false, theme) {
+                                actionRow("Delete chat", symbol: "trash", disabled: false, isDestructive: true, theme) {
                                     requestDelete(chat)
                                 }
                             }
@@ -446,7 +447,8 @@ struct ChatDetailsPanel: View {
         Task {
             // Once the pane has slid in; a popover asked for sooner is not shown.
             try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled else { return }
+            // Not over a chat whose delete began, or a gateway that refused, meanwhile.
+            guard !Task.isCancelled, models != nil, !roster.regularState.cannotPickModel, !isGoing else { return }
             isPickingModel = true
         }
     }
@@ -551,16 +553,16 @@ struct ChatDetailsPanel: View {
         }
     }
 
-    private func actionRow(_ label: String, symbol: String, disabled: Bool, _ theme: Theme, action: @escaping () -> Void) -> some View {
+    private func actionRow(_ label: String, symbol: String, disabled: Bool, isDestructive: Bool = false, _ theme: Theme, action: @escaping () -> Void) -> some View {
         WhenHovered { isHovered in
             Button(action: action) {
                 HStack(spacing: 10) {
                     Image(systemName: symbol)
                         .font(.system(size: 12.5))
-                        .foregroundStyle(theme.secondaryText)
+                        .foregroundStyle(isDestructive ? .red : theme.secondaryText)
                         .frame(width: 16)
                     Text(label)
-                        .foregroundStyle(theme.text)
+                        .foregroundStyle(isDestructive ? .red : theme.text)
                     Spacer(minLength: 0)
                 }
                 .font(.system(size: 13))

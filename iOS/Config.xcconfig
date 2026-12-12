@@ -1,0 +1,15 @@
+// Where a gateway gets the plugin that notifies the phone (Push/plugin), as Hermes installs
+// one: a git address, with the plugin's folder in it. Without both, Settings has no
+// Notifications. Two slashes begin a comment here, so an address
+// is written https:/$()/github.com/… . The second is the one commit of it to take, all 40
+// characters: it runs on people's own machines, so only what was looked at is installed.
+// The third is the version that commit's plugin.yaml says: a gateway with an older one is
+// brought up to it, one with a newer one is left alone. Change all three together.
+PUSH_PLUGIN = https:/$()/github.com/dantemoon1/hermes-bot-push
+PUSH_PLUGIN_REFERENCE = faaf34441e1f06424666da75df6b54743e363840
+PUSH_PLUGIN_VERSION = 0.2.1
+
+// Settings of this Mac's own (the developer team to sign with, for a build that goes
+// on a phone) go in Local.xcconfig beside this file, which is not kept in git:
+//   DEVELOPMENT_TEAM = <team id>
+#include? "Local.xcconfig"

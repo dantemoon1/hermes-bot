@@ -8,6 +8,25 @@ import SwiftUI
 public struct FlowingText: NSViewRepresentable {
     private let text: NSAttributedString
     private let grey: NSRange?
+    private let selection: Selection?
+
+    /// How what is selected looks, where the system's own would not be readable: on a
+    /// bubble of colour, whose light words vanish into the system's pale blue.
+    public struct Selection {
+        let ground: NSColor
+        let words: NSColor
+
+        public init(ground: Color, words: Color) {
+            self.ground = NSColor(ground)
+            self.words = NSColor(words)
+        }
+
+        @MainActor func apply(to view: NSTextView) {
+            let wanted: [NSAttributedString.Key: Any] = [.backgroundColor: ground, .foregroundColor: words]
+            guard !(view.selectedTextAttributes as NSDictionary).isEqual(to: wanted) else { return }
+            view.selectedTextAttributes = wanted
+        }
+    }
 
     /// What a click on a link of the app's own does (one that leads within the app, such as
     /// to a bot named in the text): true when it was taken. Any other link opens as usual.
@@ -15,9 +34,10 @@ public struct FlowingText: NSViewRepresentable {
 
     /// `grey` is drawn in grey for a moment: the words that have only just arrived. It is
     /// drawn over the text as it stands, so turning it to full colour lays nothing out again.
-    public init(_ text: NSAttributedString, grey: NSRange? = nil) {
+    public init(_ text: NSAttributedString, grey: NSRange? = nil, selection: Selection? = nil) {
         self.text = text
         self.grey = grey
+        self.selection = selection
     }
 
     public func makeNSView(context: Context) -> NSTextView {
@@ -25,6 +45,7 @@ public struct FlowingText: NSViewRepresentable {
         context.coordinator.shown = text
         Self.paint(grey, in: view, was: nil)
         context.coordinator.grey = grey
+        selection?.apply(to: view)
         return view
     }
 
@@ -53,6 +74,7 @@ public struct FlowingText: NSViewRepresentable {
 
     public func updateNSView(_ view: NSTextView, context: Context) {
         Self.update(view, to: text, grey: grey, keeping: context.coordinator)
+        selection?.apply(to: view)
     }
 
     static func update(_ view: NSTextView, to text: NSAttributedString, grey: NSRange?, keeping coordinator: Measure) {

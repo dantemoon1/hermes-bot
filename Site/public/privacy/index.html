@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy in Hermie</title>
+  <meta name="description" content="Where your messages, gateway credentials and optional mobile notifications go when you use Hermie.">
+  <link rel="icon" href="../assets/icon.png">
+  <link rel="stylesheet" href="../site.css">
+</head>
+<body class="privacy-page">
+  <header class="nav wrap">
+    <a class="brand" href="../"><img src="../assets/wing.webp" width="40" height="40" alt="">Hermie</a>
+    <nav aria-label="Main">
+      <a href="../#mobile">iPhone &amp; iPad</a>
+      <a class="github" href="https://github.com/dantemoon1/hermes-bot">GitHub <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+    </nav>
+  </header>
+  <main class="wrap policy">
+    <h1>Privacy in Hermie</h1>
+    <p>Updated <time datetime="2026-12-11">December 11, 2026</time></p>
+
+    <h2>Your conversations</h2>
+    <p>Hermie connects directly to the Hermes gateway you choose. Messages, files, bot settings and sign-in details go to that gateway. Hermie has no account system or chat server. Your Hermes setup determines which model providers and tools receive your data and how long they keep it.</p>
+
+    <h2>On your devices</h2>
+    <p>Hermie keeps sign-in credentials in Apple’s Keychain. Builds that support iCloud Keychain can sync a remote gateway’s address, name and sign-in details between your devices when iCloud Keychain is enabled. Local connections to Hermes on the same Mac stay on that Mac.</p>
+    <p>Disconnecting in Settings disconnects that device. It doesn’t erase your chats on the gateway or remove a saved gateway from iCloud Keychain.</p>
+    <p>When you attach a photo or file, Hermie sends it to your gateway with your message. On iPhone and iPad, you can also grant camera access to take a photo or scan a pairing code, and allow Hermie to save an image to Photos.</p>
+
+    <h2>Optional mobile notifications</h2>
+    <p>When you enable notifications, a plugin running on your Hermes host encrypts the bot’s name, the preview and the destination chat. Hermie’s relay passes the notification to Apple, and your device decrypts it. Neither the relay nor Apple has the preview key. Both can see the time, type and size of the notification.</p>
+    <p>The relay stores your Apple push token, app identifier and push environment under a hash of the host’s installation key. It uses IP addresses to limit requests and records event identifiers with device tokens to avoid sending duplicates. Those records expire after ten minutes and are cleared on a later send. The relay doesn’t store the preview text.</p>
+    <p>Turn off notifications in Hermie or disconnect to unregister the device. If the relay is unreachable, Hermie retries when you next open the app.</p>
+
+    <h2>Updates and this website</h2>
+    <p>The released Mac app uses GitHub to check for and download updates. You can turn off automatic checks in Settings. Downloads and links to GitHub are subject to <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub’s privacy statement</a>.</p>
+    <p>Hermie doesn’t track you across apps or websites. This site uses no analytics, advertising scripts or cookies of its own. The web host receives ordinary request information such as your IP address to serve the pages.</p>
+
+    <h2>Questions</h2>
+    <p>You can ask a general question in the <a href="https://github.com/dantemoon1/hermes-bot/issues">public issue tracker</a>. Keep private information, gateway addresses and tokens out of public reports.</p>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="../"><img src="../assets/hermie.webp" width="34" height="34" alt="">Hermie</a>
+    <span>Not affiliated with Nous Research.</span>
+    <a href="../">Home</a>
+    <a href="https://github.com/dantemoon1/hermes-bot">GitHub</a>
+  </footer>
+</body>
+</html>

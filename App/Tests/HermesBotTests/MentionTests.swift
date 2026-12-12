@@ -3,6 +3,8 @@ import HermesBotUI
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 @MainActor
 struct MentionTests {
@@ -96,7 +98,7 @@ struct MentionTests {
     }
 
     @Test func aBotsChatOffersTheOtherBotsByHandleOrName() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         let main = try #require(roster.mainBot)
@@ -113,7 +115,7 @@ struct MentionTests {
     }
 
     @Test func aRequestsTermsAndADeliveryAreNotShownAsWords() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "botmessage")
+        let pretend = try await Pretend(whenBusy: "botmessage")
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         let main = try #require(roster.mainBot)

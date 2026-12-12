@@ -47,6 +47,40 @@ refuses "not base64" env SPARKLE_PUBLIC_ED_KEY='abc<def' Tools/make-app.sh
 refuses "not a 32-byte" env SPARKLE_PUBLIC_ED_KEY="$(printf 'short' | base64)" Tools/make-app.sh
 refuses "plain https" env SPARKLE_PUBLIC_ED_KEY="$PUBLIC" SPARKLE_FEED_URL=http://example.com/appcast.xml Tools/make-app.sh
 refuses "plain https" env SPARKLE_PUBLIC_ED_KEY="$PUBLIC" SPARKLE_FEED_URL='https://example.com/a"</string>' Tools/make-app.sh
+# The provisioning profile, for iCloud Keychain. Pretend ones, signed by nobody.
+SIGNED="Developer ID Application: Nobody (XXXXXXXXXX)"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$WORK/pretend.key" -out "$WORK/pretend.crt" -days 2 -subj /CN=Pretend 2>/dev/null
+# profile <file> <app id> <Keychain group> <when it ends> <for every Mac>
+profile() {
+    cat > "$WORK/profile.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>ExpirationDate</key><date>$4</date><key>ProvisionsAllDevices</key><$5/>
+<key>Entitlements</key><dict>
+<key>com.apple.application-identifier</key><string>$2</string>
+<key>com.apple.developer.team-identifier</key><string>XXXXXXXXXX</string>
+<key>keychain-access-groups</key><array><string>$3</string></array>
+</dict></dict></plist>
+PLIST
+    openssl smime -sign -nodetach -binary -outform DER -in "$WORK/profile.plist" -signer "$WORK/pretend.crt" -inkey "$WORK/pretend.key" -out "$1" 2>/dev/null
+}
+signed() { env SIGN_IDENTITY="$SIGNED" BUILD=4 SPARKLE_PUBLIC_ED_KEY="$PUBLIC" "$@" Tools/make-app.sh; }
+refuses "needs PROVISIONING_PROFILE" signed
+refuses "needs SIGN_IDENTITY" env PROVISIONING_PROFILE="$WORK/key" Tools/make-app.sh
+refuses "No provisioning profile" signed PROVISIONING_PROFILE="$WORK/none"
+refuses "not a provisioning profile" signed PROVISIONING_PROFILE="$WORK/key"
+profile "$WORK/good" "XXXXXXXXXX.$BUNDLE_ID" "XXXXXXXXXX.*" 2044-01-01T00:00:00Z true
+profile "$WORK/app" XXXXXXXXXX.com.example.other "XXXXXXXXXX.*" 2044-01-01T00:00:00Z true
+profile "$WORK/group" "XXXXXXXXXX.$BUNDLE_ID" XXXXXXXXXX.com.example.other 2044-01-01T00:00:00Z true
+profile "$WORK/ended" "XXXXXXXXXX.$BUNDLE_ID" "XXXXXXXXXX.*" 2020-01-01T00:00:00Z true
+profile "$WORK/some" "XXXXXXXXXX.$BUNDLE_ID" "XXXXXXXXXX.*" 2044-01-01T00:00:00Z false
+refuses "for another app" signed PROVISIONING_PROFILE="$WORK/app"
+refuses "doesn't allow the Keychain group" signed PROVISIONING_PROFILE="$WORK/group"
+refuses "has run out" signed PROVISIONING_PROFILE="$WORK/ended"
+refuses "not a Developer ID one" signed PROVISIONING_PROFILE="$WORK/some"
+# A good one gets past all that, to the first thing after it: a build for no such architecture.
+if out="$(signed PROVISIONING_PROFILE="$WORK/good" ARCHS=none 2>&1)"; then no "built for no architecture"; fi
+case "$out" in *PROVISIONING_PROFILE*|*Keychain*) no "a good profile refused: $out" ;; *) ok ;; esac
 refuses "needs SIGN_IDENTITY" env NOTARY_PROFILE=x Tools/make-app.sh
 # A value whose first line is good and whose next line is not.
 refuses "VERSION must be" env VERSION="1.2.3
@@ -66,6 +100,22 @@ plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"; }
 [ "$(plist SUVerifyUpdateBeforeExtraction)" = true ] && ok || no "SUVerifyUpdateBeforeExtraction"
 [ "$(plist SURequireSignedFeed)" = true ] && ok || no "SURequireSignedFeed"
 [ "$(plist SUSignedFeedFailureExpirationInterval)" = 0 ] && ok || no "SUSignedFeedFailureExpirationInterval"
+# The icon: the layered one for macOS 26 and later, with its dark and tinted forms each
+# drawn apart, and the classic .icns.
+[ "$(plist CFBundleIconName)" = AppIcon ] && ok || no "CFBundleIconName"
+[ "$(plist CFBundleIconFile)" = AppIcon ] && ok || no "CFBundleIconFile"
+xcrun assetutil --info "$APP/Contents/Resources/Assets.car" >"$WORK/icons.json" && ok || no "Assets.car"
+python3 -I - "$WORK/icons.json" <<'PY' && ok || no "the icon's own light, dark and tinted forms"
+import json, sys
+forms = {}
+for entry in json.load(open(sys.argv[1]))[1:]:
+    if entry.get("AssetType") == "IconGroup":
+        forms.setdefault(entry.get("Appearance"), []).append(entry.get("SHA1Digest") or "")
+each = [tuple(sorted(forms.get(a, []))) for a in ("NSAppearanceNameAqua", "NSAppearanceNameDarkAqua", "ISAppearanceTintable")]
+sys.exit(0 if all(each) and len(set(each)) == 3 else 1)
+PY
+grep -q '"IconImageStack"' "$WORK/icons.json" && ok || no "a layered icon in Assets.car"
+case "$(file -b "$APP/Contents/Resources/AppIcon.icns")" in "Mac OS X icon,"*) ok ;; *) no "AppIcon.icns" ;; esac
 [ -f "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" ] && ok || no "Sparkle.framework"
 [ -x "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" ] && ok || no "Autoupdate"
 [ ! -e "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices" ] && ok || no "XPC services left in"
@@ -73,6 +123,10 @@ plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"; }
 otool -l "$APP/Contents/MacOS/HermesBot" | grep -q "@executable_path/../Frameworks" && ok || no "rpath"
 otool -l "$APP/Contents/MacOS/HermesBot" | awk '$1 == "path" { print $2 }' | grep -Eqv '^(/usr/lib/|@)' && no "a build machine's rpath is left" || ok
 codesign --verify --deep --strict "$APP" && ok || no "signature"
+# An ad hoc copy claims nothing macOS would kill it for, and knows it has no iCloud Keychain.
+[ ! -e "$APP/Contents/embedded.provisionprofile" ] && ok || no "a profile in an ad hoc copy"
+[ -z "$(plist GatewayKeychainGroup 2>/dev/null)" ] && ok || no "a Keychain group in an ad hoc copy"
+"$APP/Contents/MacOS/HermesBot" --check-sync >/dev/null 2>&1 && no "an ad hoc copy says it can use iCloud Keychain" || ok
 # Sparkle loads: dyld stops a process at once if it cannot. Told not to check, so the
 # test asks nothing of GitHub.
 HERMES_URL=127.0.0.1:9 HERMES_TOKEN=x HERMES_BOT_STORE=test-release "$APP/Contents/MacOS/HermesBot" -SUEnableAutomaticChecks NO >"$WORK/run.log" 2>&1 &

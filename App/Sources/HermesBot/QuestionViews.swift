@@ -1,3 +1,4 @@
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -545,8 +546,7 @@ private struct SudoCard: View {
     }
 }
 
-/// App accounts to connect and MCP servers to install, one row each, as the connection card
-/// mock-up drew it. What each row will run or contact, and where its sign-in opens, is shown
+/// App accounts to connect and MCP servers to install, one row each. What each row will run or contact, and where its sign-in opens, is shown
 /// before anything is done; a sign-in opens in the browser only on a click, and only an https
 /// address (or one on this Mac). A value a row asks for goes only into the move that sends it.
 struct ConnectionCard: View {
@@ -583,7 +583,7 @@ struct ConnectionCard: View {
             RequestedBy(target: target, look: look, place: "On", gatewayName: gatewayName)
             if isDirectory {
                 // The directory card: every app the gateway can connect. This app has no such list.
-                CardParts.note("info.circle", "\(target.speakerTitle) wants to show the apps you can connect. Hermes Bot can't list them here yet; connect them in Hermes's own app, then press Continue.", theme)
+                CardParts.note("info.circle", "\(target.speakerTitle) wants to show the apps you can connect. Hermie can't list them here yet; connect them in Hermes's own app, then press Continue.", theme)
                 if let suggested = connection.suggested, !suggested.isEmpty {
                     CardParts.note("star", "Suggested: " + suggested.map { ShownText.visible($0, oneLine: true) }.joined(separator: ", "), theme)
                 }
@@ -638,13 +638,8 @@ struct ConnectionCard: View {
         return "Connect apps & add tools"
     }
 
-    /// A slug as a name: `google_drive` as "Google Drive". Hosted apps come with no name of
-    /// their own (only catalog rows do), as in Hermes's own card.
-    static func title(of slug: String) -> String {
-        let words = slug.split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == " " })
-            .map { $0.lowercased() == "mcp" ? "MCP" : $0.prefix(1).uppercased() + $0.dropFirst() }
-        return words.isEmpty ? slug : words.joined(separator: " ")
-    }
+    /// A slug as a name (`ChatQuestions.title(of:)`).
+    static func title(of slug: String) -> String { ChatQuestions.title(of: slug) }
 
     /// Every value the row has asked for while the card has been open.
     private func fields(of target: ConnectionTarget) -> [ConnectionTarget.Field] {
@@ -785,7 +780,7 @@ struct ConnectionCard: View {
                 CardParts.note("hourglass", "Waiting for you to finish in your browser…", theme)
             }
         } else if target.hasUnopenableLink, target.state == .pending || target.state == .initiated {
-            CardParts.note("exclamationmark.triangle", "Hermes Bot won't open this sign-in link: it isn't a secure web address.", theme)
+            CardParts.note("exclamationmark.triangle", "Hermie won't open this sign-in link: it isn't a secure web address.", theme)
         }
         if let detail = Self.shownDetail(of: target), target.state != .connected {
             CardParts.note(target.state == .failed || target.state == .expired ? "exclamationmark.triangle" : "info.circle", detail, theme)
@@ -1094,8 +1089,7 @@ struct QuestionLine: View {
     }
 }
 
-/// A bot's clarifying questions, one at a time, in a panel docked over the message box, as
-/// T3 Code asks its questions. A choice is picked by a
+/// A bot's clarifying questions, one at a time, in a panel docked over the message box. A choice is picked by a
 /// click or by its number while the message box is empty; words typed in the message box
 /// are the answer instead. Return answers the question showing and moves on, and the
 /// whole set goes once the last is answered.
@@ -1255,41 +1249,5 @@ struct ClarifyPanel: View {
         }
         .accessibilityLabel(title)
         .accessibilityAddTraits(isOn ? .isSelected : [])
-    }
-}
-
-/// Text a bot or the gateway gave, made safe to show: characters that turn the direction of
-/// what follows, or hide, are written out as their code (⟨U+202E⟩) rather than acted on, so
-/// a command or a name reads as it will act. Other control characters too; and where a thing
-/// is one line (a folder, a site, a name), a line break is shown as ⏎. What is sent to the
-/// gateway is never changed.
-enum ShownText {
-    /// `prose` is a person's or a bot's sentences, where the joiners and breaks that writing
-    /// systems and emoji need are kept; anywhere else (a command, a path, a name) they are
-    /// written out, since they hide.
-    static func visible(_ text: String, oneLine: Bool, prose: Bool = false) -> String {
-        var shown = ""
-        for scalar in text.unicodeScalars {
-            switch scalar.value {
-            case 0x09:
-                shown.unicodeScalars.append(scalar)
-            case 0x0A where !oneLine:
-                shown.unicodeScalars.append(scalar)
-            case 0x2028...0x2029 where !oneLine:
-                shown += "\n"
-            case 0x0A, 0x0D, 0x2028, 0x2029:
-                shown += "⏎"
-            case 0x200B...0x200D where prose:
-                // Joins the parts of an emoji, or letters in Persian and Indic scripts.
-                shown.unicodeScalars.append(scalar)
-            case 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x2069, 0x061C, 0xFEFF, 0x00AD:
-                shown += String(format: "⟨U+%04X⟩", scalar.value)
-            case 0x00...0x1F, 0x7F...0x9F:
-                shown += String(format: "⟨U+%04X⟩", scalar.value)
-            default:
-                shown.unicodeScalars.append(scalar)
-            }
-        }
-        return shown
     }
 }

@@ -3,19 +3,21 @@ import HermesBotUI
 import HermesKit
 import Testing
 @testable import HermesBot
+@testable import HermesBotCore
+import PretendGateway
 
 /// Renaming, changing a face, the description and soul, usage, routines and deleting, against the pretend gateway.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct DetailsTests {
-    private func open(_ pretend: SendingTests.Pretend) async -> RosterModel {
+    private func open(_ pretend: Pretend) async -> RosterModel {
         let roster = RosterModel(gateway: (pretend.address, "demo"))
         await roster.load()
         return roster
     }
 
     @Test func aNewNameAndFaceAreSavedTogetherAndSeenByTheNextLaunch() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         var garden = try #require(roster.bots.first { $0.name == "garden" })
         let face = roster.look(for: garden)
@@ -40,7 +42,7 @@ struct DetailsTests {
     }
 
     @Test func changesMadeAtOnceFromAnOldCopyOfTheBotAllLast() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         // The same copy of the bot for each, as a pane holds while its saves are on the way.
         let garden = try #require(roster.bots.first { $0.name == "garden" })
@@ -60,7 +62,7 @@ struct DetailsTests {
     }
 
     @Test func aNewFaceAloneDoesNotFixTheNameInPlace() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await roster.update(garden, look: AvatarLook(shape: .star, color: .teal)) == nil)
@@ -80,13 +82,13 @@ struct DetailsTests {
         #expect(chat.focusAsks == 2)
     }
 
-    private func status(_ pretend: SendingTests.Pretend, _ key: String) async throws -> [String] {
+    private func status(_ pretend: Pretend, _ key: String) async throws -> [String] {
         let (data, _) = try await URLSession.shared.data(from: URL(string: "http://\(pretend.address)/api/status")!)
         let status = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         return status[key] as? [String] ?? []
     }
 
-    private func refreshes(_ pretend: SendingTests.Pretend) async throws -> [String] {
+    private func refreshes(_ pretend: Pretend) async throws -> [String] {
         try await status(pretend, "refreshes")
     }
 
@@ -99,7 +101,7 @@ struct DetailsTests {
     }
 
     @Test func aMessageSentAsANewSoulIsSavedWaitsForTheChatToTakeItUp() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "slow-refresh")
+        let pretend = try await Pretend(whenBusy: "slow-refresh")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let chat = roster.chat(for: garden)
@@ -114,7 +116,7 @@ struct DetailsTests {
     }
 
     @Test func aMessageWaitsForEverySoulSavedWhileItWaits() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "slow-refresh")
+        let pretend = try await Pretend(whenBusy: "slow-refresh")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let chat = roster.chat(for: garden)
@@ -132,7 +134,7 @@ struct DetailsTests {
     }
 
     @Test func aSoulSavedWhileABotsFirstMessageGoesReachesTheChatItStarted() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "slow-attach")
+        let pretend = try await Pretend(whenBusy: "slow-attach")
         let roster = await open(pretend)
         // A bot with no chat yet: its first message starts one, which the roster has not read.
         let books = try #require(roster.bots.first { $0.name == "books" })
@@ -162,7 +164,7 @@ struct DetailsTests {
     }
 
     @Test func aSoulThatFailedToSaveIsKeptToOfferBackUntilTheBotGoes() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "unsaved")
+        let pretend = try await Pretend(whenBusy: "unsaved")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await !roster.update(garden, soul: "Talk like a seed catalogue.").value.saved)
@@ -176,7 +178,7 @@ struct DetailsTests {
     }
 
     @Test func aDescriptionAndSoulAreReadAndSavedAndTheChatTakesTheSoulUp() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(garden.description == "Beds, sowing and watering")
@@ -202,7 +204,7 @@ struct DetailsTests {
     }
 
     @Test func aSoulTheGatewayAnsweredAsNotSavedIsNotTakenForSaved() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "unsaved")
+        let pretend = try await Pretend(whenBusy: "unsaved")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let outcome = await roster.update(garden, description: "Vegetables only", soul: "Talk like a seed catalogue.").value
@@ -215,7 +217,7 @@ struct DetailsTests {
     }
 
     @Test func aSoulSavedOnAGatewayThatCannotRenewAChatSaysWhenItTakesEffect() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-refresh")
+        let pretend = try await Pretend(whenBusy: "no-refresh")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         let outcome = await roster.update(garden, soul: "Talk like a seed catalogue.").value
@@ -224,7 +226,7 @@ struct DetailsTests {
     }
 
     @Test func aGatewayThatCannotChangeBotsStillShowsWhoTheyAre() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-edits")
+        let pretend = try await Pretend(whenBusy: "no-edits")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await roster.personality(of: garden) != nil)
@@ -233,7 +235,7 @@ struct DetailsTests {
     }
 
     @Test func usageIsKnownOnceTheChatIsOpenAndHasBeenAnswered() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         // Not open on the gateway yet, and opening it only to ask would start the bot.
@@ -256,7 +258,7 @@ struct DetailsTests {
     }
 
     @Test func usageIsReadByTheSessionAuthoritysOwnName() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "authority")
+        let pretend = try await Pretend(whenBusy: "authority")
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         let chat = roster.chat(for: main)
@@ -271,7 +273,7 @@ struct DetailsTests {
     }
 
     @Test func aGatewayThatCannotTellUsageLeavesItOut() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-usage")
+        let pretend = try await Pretend(whenBusy: "no-usage")
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         let chat = roster.chat(for: main)
@@ -287,7 +289,7 @@ struct DetailsTests {
     }
 
     @Test func aBotsRoutinesAreListed() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         let routines = try #require(await roster.routines(of: main))
@@ -298,7 +300,7 @@ struct DetailsTests {
     }
 
     @Test func deletingRemovesTheBotAndMovesOnToTheMainOne() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         roster.selectedID = garden.id
@@ -316,7 +318,7 @@ struct DetailsTests {
     }
 
     @Test func aGatewayThatCannotChangeOrDeleteBotsStopsBeingAsked() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "no-edits")
+        let pretend = try await Pretend(whenBusy: "no-edits")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(!roster.cannotEditBots)
@@ -331,7 +333,7 @@ struct DetailsTests {
     }
 
     @Test func aBotTheGatewayTookAwayIsGoneEvenIfClearingUpFailed() async throws {
-        let pretend = try await SendingTests.Pretend(whenBusy: "untidy-delete")
+        let pretend = try await Pretend(whenBusy: "untidy-delete")
         let roster = await open(pretend)
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         #expect(await roster.delete(garden) == nil)
@@ -339,7 +341,7 @@ struct DetailsTests {
     }
 
     @Test func aRefusedDeleteSaysWhyInALine() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         // Asked of the gateway directly, as nothing in the app would: the main bot stays.
@@ -350,7 +352,7 @@ struct DetailsTests {
     }
 
     @Test func theMainBotIsNeverDeleted() async throws {
-        let pretend = try await SendingTests.Pretend()
+        let pretend = try await Pretend()
         let roster = await open(pretend)
         let main = try #require(roster.mainBot)
         #expect(await roster.delete(main) == "The main bot can't be deleted.")
