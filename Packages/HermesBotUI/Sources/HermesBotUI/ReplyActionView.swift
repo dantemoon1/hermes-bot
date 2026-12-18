@@ -246,6 +246,7 @@ public struct ReplyActionView: View {
                         let check = status?.canCheck == true
                         Button {
                             visit?.interact()
+                            Telemetry.shared.record(.replyCardTap(kind: format.telemetryKind))
                             if !check, let authorize = wallet?.authorize {
                                 // The host's grant is the only authority to order: spend it
                                 // before anything is handed on, and never on a status check.
@@ -360,6 +361,7 @@ public struct ReplyActionView: View {
     private func followThroughButton(_ title: String, symbol: String? = nil, action: (() -> Void)?) -> some View {
         Button {
             visit?.interact()
+            Telemetry.shared.record(.replyCardTap(kind: format.telemetryKind))
             action?()
         } label: {
             WhenHovered { hovered in

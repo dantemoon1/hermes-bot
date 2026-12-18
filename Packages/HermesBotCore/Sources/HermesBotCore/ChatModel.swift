@@ -2544,6 +2544,8 @@ public final class ChatModel {
                             if answer.hasAdditions { answer.carryOn() } else { answer = LiveTurn() }
                         case .trouble(let reason), .finished(_, .failed(let reason)):
                             // Ours could not begin. With nothing else on its way, that is the end.
+                            Telemetry.shared.record(.turnOutcome(.failed))
+                            DiagnosticLog.shared.record(.chat, "turn failed before start")
                             sendProblem = reason.isEmpty ? "The bot couldn't start on the message." : reason
                             if addedInFlight == 0 {
                                 finished = true
@@ -2562,6 +2564,18 @@ public final class ChatModel {
                         nudge()
                     }
                     guard !answer.isWorking else { continue }
+                    switch answer.outcome {
+                    case .complete:
+                        Telemetry.shared.record(.turnOutcome(.complete))
+                        DiagnosticLog.shared.record(.chat, "turn complete")
+                    case .stopped:
+                        Telemetry.shared.record(.turnOutcome(.stopped))
+                        DiagnosticLog.shared.record(.chat, "turn stopped")
+                    case .failed:
+                        Telemetry.shared.record(.turnOutcome(.failed))
+                        DiagnosticLog.shared.record(.chat, "turn failed")
+                    case nil: break
+                    }
                     var over = !(followsOn || addedInFlight > 0) || stopRequested
                     // A turn that failed is not followed by another: say why now.
                     if case .failed = answer.outcome, addedInFlight == 0 { over = true }

@@ -32,7 +32,7 @@ Not affiliated with Nous Research.
 
 ## iPhone and iPad
 
-The same bots and chats on a phone, with a wide layout on iPad. It is in private beta on TestFlight (request access at [hermiebot.com](https://hermiebot.com)); its source is in `iOS/`.
+The same bots and chats on a phone, with a wide layout on iPad. It is in public beta on TestFlight (join from [hermiebot.com](https://hermiebot.com)); its source is in `iOS/`.
 
 Notifications tell you when a bot answers or is waiting for you while the app is closed. Turning them on installs a small plugin on your Hermes (`Push/plugin`), which seals each notification's words with a key only your phone has and hands it to a relay (`Push/relay`) that passes it to Apple. The relay cannot read it. `Push/README.md` says exactly what is sent.
 
@@ -55,7 +55,9 @@ If you don't have Hermes yet, choose Install Hermes. The app downloads Hermes's 
 
 When the gateway has no model provider yet, the app offers to add one: paste an API key, or sign in through your browser for providers that work that way. The main bot is given a model from the first provider you add. You can skip this and add a provider later from Settings.
 
-Tokens and sign-ins are kept in your Keychain and, so your other devices can connect, in iCloud Keychain; nowhere else. The app talks only to your gateway, once a day to GitHub to see whether a newer version is out, and to Hermes's site for the installer if you ask it to install Hermes. Provider keys go to your gateway, which keeps them; the app does not.
+Tokens and sign-ins are kept in your Keychain and, so your other devices can connect, in iCloud Keychain; nowhere else. By default, the app talks only to your gateway, once a day to GitHub to see whether a newer version is out, and to Hermes's site for the installer if you ask it to install Hermes. Provider keys go to your gateway, which keeps them; the app does not.
+
+Anonymous usage telemetry is strictly opt-in and off by default: nothing is recorded or sent until you choose **Share** once or turn it on in **Settings → About → Privacy** (see `Packages/HermesKit/Sources/HermesKit/Telemetry.swift` and `Telemetry/`). You can also inspect and copy scrubbed app/gateway state transitions on demand via **Share Diagnostics…**—never uploaded automatically.
 
 ## Build from source
 

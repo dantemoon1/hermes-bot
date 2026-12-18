@@ -236,6 +236,7 @@ extension RosterModel {
               let file = try? await connection.file(at: path, forBot: bot.name, inChat: chat.id, limit: SpacePanel.byteLimit),
               current(), let panel = await Task.detached(operation: { proposed.validated(with: file) }).value,
               current(), await keepPanel(panel, adding: true, in: load, onlyIfNew: true) else { return nil }
+        Telemetry.shared.record(.spacesCreated(kind: .page))
         return panel
     }
 

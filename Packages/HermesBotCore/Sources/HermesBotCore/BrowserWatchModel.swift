@@ -81,6 +81,8 @@ public final class BrowserWatchModel {
     @ObservationIgnored private let viewerID: String
     @ObservationIgnored private let pauseRetryDuration: Duration
     @ObservationIgnored private var transport: (any BrowserWatchTransport)?
+    @ObservationIgnored private var watchStartedAt: Date?
+    @ObservationIgnored private var watchConsentGeneration: UInt64?
     @ObservationIgnored private var sessionID: String?
     @ObservationIgnored private var profile: String?
     @ObservationIgnored private var bindingKey: BindingKey?
@@ -142,6 +144,7 @@ public final class BrowserWatchModel {
         }
         lifecycle += 1
         actionGeneration += 1
+        endWatchTelemetryIfNeeded()
         cancelFrameLoop()
         cancelInputQueue()
         sceneResumeTask?.cancel()
@@ -151,6 +154,9 @@ public final class BrowserWatchModel {
         self.sessionID = next?.sessionID
         self.profile = next?.profile
         resetPublishedState(keepMode: true)
+        if next != nil, mode != .collapsed, isSceneActive {
+            beginWatchTelemetryIfNeeded()
+        }
     }
 
     /// Lightweight status poll. Starts frames only when the viewer is expanded.
@@ -190,9 +196,13 @@ public final class BrowserWatchModel {
         let expanding = mode == .collapsed && newMode != .collapsed
         mode = newMode
         if newMode == .collapsed {
+            endWatchTelemetryIfNeeded()
             cancelFrameLoop()
             clearFrame()
             return
+        }
+        if expanding {
+            beginWatchTelemetryIfNeeded()
         }
         if isSceneActive, expanding || frameTask == nil {
             startFrameLoop()
@@ -213,12 +223,16 @@ public final class BrowserWatchModel {
         if !active {
             sceneResumeTask?.cancel()
             sceneResumeTask = nil
+            endWatchTelemetryIfNeeded()
             cancelFrameLoop()
             clearFrame()
             return
         }
         guard transport != nil else { return }
-        if mode != .collapsed { startFrameLoop() }
+        if mode != .collapsed {
+            beginWatchTelemetryIfNeeded()
+            startFrameLoop()
+        }
         let token = lifecycle
         sceneResumeTask?.cancel()
         sceneResumeTask = Task { [weak self] in
@@ -243,7 +257,10 @@ public final class BrowserWatchModel {
             let update = try await transport.takeControl(sessionID: sessionID, profile: profile,
                                                          viewer: viewerID, force: force)
             guard !Task.isCancelled, token == lifecycle, gen == actionGeneration else { return }
-            if mode != .fullScreen { mode = .fullScreen }
+            if mode != .fullScreen {
+                mode = .fullScreen
+                beginWatchTelemetryIfNeeded()
+            }
             apply(update, isFramePoll: false)
             if update.state == .taking { controlling = true }
             isReconnecting = false
@@ -364,6 +381,7 @@ public final class BrowserWatchModel {
     public func teardown() {
         lifecycle += 1
         actionGeneration += 1
+        endWatchTelemetryIfNeeded()
         cancelFrameLoop()
         cancelInputQueue()
         sceneResumeTask?.cancel()
@@ -780,6 +798,28 @@ public final class BrowserWatchModel {
             isBusyAction: isBusyAction,
             inputError: inputError
         )
+    }
+
+    private func beginWatchTelemetryIfNeeded() {
+        guard watchStartedAt == nil else { return }
+        DiagnosticLog.shared.record(.browser, "watch started")
+        // Only start measuring duration if telemetry is already opted in, bound to this consent generation
+        // so pre-consent or across-opt-out watch time is never reported.
+        guard Telemetry.shared.isEnabled else { return }
+        watchStartedAt = Date()
+        watchConsentGeneration = Telemetry.shared.currentConsentGeneration
+        Telemetry.shared.record(.browserWatchStarted)
+    }
+
+    private func endWatchTelemetryIfNeeded() {
+        let started = watchStartedAt
+        let gen = watchConsentGeneration
+        watchStartedAt = nil
+        watchConsentGeneration = nil
+        guard let started, let gen else { return }
+        DiagnosticLog.shared.record(.browser, "watch ended")
+        let elapsed = max(0, Date().timeIntervalSince(started))
+        Telemetry.shared.record(.browserWatchEnded(duration: .init(seconds: elapsed)), ifConsentGeneration: gen)
     }
 
     /// Action bindings for `BrowserWatchView`.

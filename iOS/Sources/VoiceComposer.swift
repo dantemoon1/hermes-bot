@@ -1,6 +1,7 @@
 import AVFAudio
 import HermesBotCore
 import HermesBotUI
+import HermesKit
 import SwiftUI
 
 /// The regular composer always wins if a decision, a returning draft or a turn
@@ -213,6 +214,7 @@ struct VoiceComposer<Content: View>: View {
                     if voice.needsText, voice.message.isEmpty, let clip = voice.clip, canAttach {
                         action("Attach audio", theme) {
                             guard available() else { return }
+                            Telemetry.shared.record(.voiceSend(mode: .audio))
                             attach(clip)
                             voice.discard()
                         }
@@ -222,6 +224,7 @@ struct VoiceComposer<Content: View>: View {
                             guard available(), !voice.message.isEmpty, send(voice.message, {
                                 if suggest { offerAccess = true }
                             }) else { return }
+                            Telemetry.shared.record(.voiceSend(mode: .transcribed))
                             voice.discard()
                         }
                         .disabled(voice.message.isEmpty)

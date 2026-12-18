@@ -1176,6 +1176,7 @@ extension RosterModel {
                     guard thisLoad == loadCount, groupState.rooms[group.id] === room else { return }
                     submitting = true
                     said = try await client.say(message.text, with: files, inGroup: group.id, eventID: id)
+                    Telemetry.shared.record(.groupSend)
                     failure = nil
                     break
                 } catch is CancellationError {

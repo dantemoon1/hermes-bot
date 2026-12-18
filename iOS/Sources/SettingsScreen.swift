@@ -41,6 +41,8 @@ struct SettingsScreen: View {
     /// Kept while Settings is open, so a restart owed is still shown after going back.
     @State private var plugins: PluginsModel?
     @State private var isConfirmingNeverAsk = false
+    @State private var diagnosticsSnapshot: DiagnosticsSnapshot?
+    private let telemetry = TelemetryModel.shared
     @Environment(PushModel.self) private var push
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -111,6 +113,7 @@ struct SettingsScreen: View {
             Text("Every bot on \(roster.gatewayName ?? "this gateway") will stop asking before running commands, including ones that delete files.")
         }
         .sheet(isPresented: $tryingHermie) { TryHermie(fromSetup: false) }
+        .sheet(item: $diagnosticsSnapshot) { snapshot in DiagnosticsSheet(snapshot: snapshot) }
         .asksToInstallNotifications(on: roster, push: push)
         .confirmationDialog("Disconnect from this gateway?", isPresented: $isConfirmingSignOut, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) {
@@ -256,9 +259,26 @@ struct SettingsScreen: View {
     }
 
     private var aboutPage: some View {
-        Form {
+        let theme = Theme(scheme)
+        let telemetryEnabled = telemetry.isEnabled
+        return Form {
             if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
                 Section { LabeledContent("Version", value: version) }
+            }
+            Section {
+                Toggle(TelemetryCopy.settingsToggleTitle, isOn: Binding(
+                    get: { telemetryEnabled },
+                    set: { telemetry.setEnabled($0) }
+                ))
+                .tint(theme.unread)
+                Button(TelemetryCopy.shareDiagnosticsTitle) {
+                    diagnosticsSnapshot = telemetry.makeDiagnosticsSnapshot()
+                }
+                Link(TelemetryCopy.privacyPolicyLabel, destination: Telemetry.privacyPolicyURL)
+            } header: {
+                Text("Privacy")
+            } footer: {
+                Text(TelemetryCopy.settingsToggleSummary)
             }
             Section {
                 Button("Try Hermie") { tryingHermie = true }
@@ -266,7 +286,7 @@ struct SettingsScreen: View {
                 Link("Support Hermie on Ko-fi", destination: URL(string: "https://ko-fi.com/dantemoony")!)
             }
         }
-        .settingsPage(Theme(scheme))
+        .settingsPage(theme)
         .navigationTitle("About")
         .navigationBarTitleDisplayMode(.inline)
     }

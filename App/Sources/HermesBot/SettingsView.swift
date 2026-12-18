@@ -43,6 +43,8 @@ struct SettingsView: View {
     /// Read when Settings opens: the token comes from the Keychain.
     @State private var pairing = RosterModel.Pairing.nothing
     @State private var isConfirmingNeverAsk = false
+    @State private var diagnosticsSnapshot: DiagnosticsSnapshot?
+    private let telemetry = TelemetryModel.shared
     @State private var isNaming = false
     @State private var name = ""
     /// The name when its field opened.
@@ -135,6 +137,9 @@ struct SettingsView: View {
             Text("Every bot on \(roster.gatewayName ?? "this gateway") will stop asking before running commands, including ones that delete files.")
         }
         .onAppear { pairing = roster.pairing() }
+        .sheet(item: $diagnosticsSnapshot) { snapshot in
+            DiagnosticsSheet(snapshot: snapshot) { diagnosticsSnapshot = nil }
+        }
         .onChange(of: roster.phase) {
             showsPairing = false
             pairing = roster.pairing()
@@ -485,6 +490,63 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+        }
+        let telemetryEnabled = telemetry.isEnabled
+        section("Privacy", theme)
+        card(theme) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(TelemetryCopy.settingsToggleTitle)
+                        .font(.system(size: 14))
+                        .foregroundStyle(theme.text)
+                    Text(TelemetryCopy.settingsToggleSummary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Toggle(TelemetryCopy.settingsToggleTitle, isOn: Binding(
+                    get: { telemetryEnabled },
+                    set: { telemetry.setEnabled($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(theme.unread)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            theme.hairline.frame(height: 1)
+                .padding(.horizontal, 14)
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Diagnostics")
+                        .font(.system(size: 14))
+                        .foregroundStyle(theme.text)
+                    Text(TelemetryCopy.shareDiagnosticsSummary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                pill(TelemetryCopy.shareDiagnosticsTitle, theme) {
+                    diagnosticsSnapshot = telemetry.makeDiagnosticsSnapshot()
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            theme.hairline.frame(height: 1)
+                .padding(.horizontal, 14)
+            HStack {
+                Text(TelemetryCopy.privacyPolicyLabel)
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.text)
+                Spacer(minLength: 12)
+                pill("Open", theme) { openURL(Telemetry.privacyPolicyURL) }
+                    .help("Opens hermiebot.com/privacy in your browser")
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 46)
         }
     }
 

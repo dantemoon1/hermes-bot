@@ -187,12 +187,15 @@ import Security
             guard current(), generation == start, !Task.isCancelled else { return nil }
             switch result {
             case .toolOutput(let text):
+                Telemetry.shared.record(.macDeviceRead(outcome: .ok))
                 return text
             case .unshared:
+                Telemetry.shared.record(.macDeviceRead(outcome: .denied))
                 return request.requiresFullAccess
                     ? "Full access is off on this Mac. Turn on Full access in Hermie → Settings → Devices to run commands, edit files, or access direct paths."
                     : nil
             case .unreadable:
+                Telemetry.shared.record(.macDeviceRead(outcome: .error))
                 return request.command != nil ? "The command did not finish on your Mac." : nil
             }
         }
@@ -325,10 +328,13 @@ import Security
                     }
                     switch reply {
                     case .toolOutput(let text):
+                        Telemetry.shared.record(.macDeviceRead(outcome: .ok))
                         try? await host.reply(hostID: id, callID: callID, answer: text, unshared: false)
                     case .unshared:
+                        Telemetry.shared.record(.macDeviceRead(outcome: .denied))
                         try? await host.reply(hostID: id, callID: callID, answer: "", unshared: true)
                     case .unreadable:
+                        Telemetry.shared.record(.macDeviceRead(outcome: .error))
                         let message = query.command != nil
                             ? "The command did not finish on your Mac."
                             : "Couldn’t read that source on your Mac."

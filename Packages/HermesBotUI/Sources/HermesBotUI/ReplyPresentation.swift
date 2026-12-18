@@ -1,9 +1,25 @@
 import Foundation
+import HermesKit
 
 /// A display hint for a normal Markdown table. These are never gateway requests.
 /// In particular email content alone cannot request a send or report delivery.
 public enum ReplyPresentation: String, CaseIterable, Sendable {
     case compare, trend, metrics, timeline, places, products, email, schedule, reservation, purchase
+
+    public var telemetryKind: TelemetryEvent.ReplyCardKind {
+        switch self {
+        case .compare: .compare
+        case .trend: .trend
+        case .metrics: .metrics
+        case .timeline: .timeline
+        case .places: .places
+        case .products: .products
+        case .email: .email
+        case .schedule: .schedule
+        case .reservation: .reservation
+        case .purchase: .purchase
+        }
+    }
 
     public var isAction: Bool { self == .email || self == .schedule || self == .reservation || self == .purchase }
 

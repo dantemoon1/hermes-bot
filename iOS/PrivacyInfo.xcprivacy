@@ -11,9 +11,9 @@
 	<array/>
 	<key>NSPrivacyCollectedDataTypes</key>
 	<array>
-		<!-- The phone's APNs device token, kept by the push relay (Push/relay) under the hash
-		     of its Hermes host's install key, so notifications reach it. Only when the person
-		     turns notifications on. -->
+		<!-- The phone's APNs device token (AppFunctionality, only when notifications are on)
+		     and the strictly opt-in resettable local telemetry UUID (Analytics, kept in a
+		     backup-excluded local file and deleted on opt-out). Neither is linked or used for tracking. -->
 		<dict>
 			<key>NSPrivacyCollectedDataType</key>
 			<string>NSPrivacyCollectedDataTypeDeviceID</string>
@@ -24,6 +24,35 @@
 			<key>NSPrivacyCollectedDataTypePurposes</key>
 			<array>
 				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
+			</array>
+		</dict>
+		<!-- Strictly opt-in anonymous feature usage counts and setup outcomes (Telemetry.swift),
+		     kept under a resettable local UUID unlinked to any account or gateway. -->
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeProductInteraction</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
+			</array>
+		</dict>
+		<!-- Strictly opt-in anonymous app/gateway error codes and disconnect reasons (Telemetry.swift),
+		     never chat content, URLs, logs, or credentials. -->
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeOtherDiagnosticData</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
 			</array>
 		</dict>
 	</array>

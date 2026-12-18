@@ -219,6 +219,14 @@ public final class ChatGoals {
             }
             guard stillHere() else { throw CancellationError() }
             snapshot = after
+            switch change {
+            case .start:
+                Telemetry.shared.record(.goalEdited(action: .created))
+            case .control(.clear):
+                Telemetry.shared.record(.goalEdited(action: .deleted))
+            case .control(.pause), .control(.resume):
+                Telemetry.shared.record(.goalEdited(action: .statusChanged))
+            }
             if needsTurn {
                 let delivery = GoalDelivery(target: key, connection: client, session: session, saved: after,
                                             resuming: change == .control(.resume))

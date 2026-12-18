@@ -436,8 +436,12 @@ struct ChatView: View {
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    let asksForStar = StarPrompt.shared.isShowing && !isCovered
-                    let widest = max(isFinding ? FindBar.width : 0, asksForStar ? StarPromptCard.width : 0)
+                    let asksForTelemetry = TelemetryModel.shared.isShowingPrompt && !isCovered
+                    let asksForStar = !asksForTelemetry && StarPrompt.shared.isShowing && !isCovered
+                    let widest = max(
+                        isFinding ? FindBar.width : 0,
+                        max(asksForTelemetry ? TelemetryPromptCard.width : 0, asksForStar ? StarPromptCard.width : 0)
+                    )
                     VStack(alignment: .trailing, spacing: 8) {
                         if isFinding {
                             FindBar(
@@ -452,7 +456,10 @@ struct ChatView: View {
                             )
                             .transition(.opacity)
                         }
-                        if asksForStar {
+                        if asksForTelemetry {
+                            TelemetryPromptCard(model: TelemetryModel.shared)
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -6)))
+                        } else if asksForStar {
                             StarPromptCard(prompt: StarPrompt.shared)
                                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -6)))
                         }
@@ -462,6 +469,7 @@ struct ChatView: View {
                     .padding(.trailing, 16 + Self.scrollBarWidth)
                     // How far down what floats here reaches: a page's line must be below it.
                     .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(Self.pane)).maxY }) { floatsTo = widest > 0 ? $0 : 0 }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: asksForTelemetry)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: asksForStar)
                 }
                 }

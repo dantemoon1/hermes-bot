@@ -576,6 +576,8 @@ public final class ChatQuestions {
     @discardableResult
     public func answer(_ instance: UUID, with answer: QuestionAnswer, for target: ChatTarget) -> Bool {
         guard let asked = all.first(where: { $0.instance == instance }), asked.state == .open, isSettledIn(asked) else { return false }
+        let kind: TelemetryEvent.ReplyCardKind = if case .approval = asked.question.kind { .approval } else { .question }
+        Telemetry.shared.record(.replyCardTap(kind: kind))
         send(instance, answer, for: target)
         return true
     }
