@@ -3,99 +3,138 @@ import HermesBotUI
 import HermesKit
 import SwiftUI
 
-/// Making a bot: its face, a name, and Create.
 struct NewBotScreen: View {
     let roster: RosterModel
-    /// The bot was made: its chat is opened.
     let made: (Bot.ID) -> Void
-    @State private var name = ""
-    @State private var look = AvatarLook(seed: UUID().uuidString)
-    @State private var isCreating = false
-    @State private var problem: String?
-    /// A bot an earlier try made without saving its name and face.
-    @State private var unnamed: String?
-    @State private var isConfirmed = true
-    @FocusState private var isNaming: Bool
+    @State private var draft: NewBotDraft?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
-
-    private var canCreate: Bool {
-        !isCreating && !roster.cannotMakeBots && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
 
     var body: some View {
         let theme = Theme(scheme)
         NavigationStack {
             ScrollView {
-                VStack(spacing: 0) {
-                    BotAvatar(look, size: 104, isWorking: isCreating)
-                        .padding(.top, 20)
-                    TextField("Name", text: $name)
-                        .font(.system(size: 22, weight: .semibold))
-                        .multilineTextAlignment(.center)
-                        .submitLabel(.done)
-                        .focused($isNaming)
-                        .onSubmit(create)
-                        .disabled(isCreating || unnamed != nil)
-                        .padding(.top, 18)
-                    FacePicker(look: $look)
-                        .padding(.top, 24)
-                        .disabled(isCreating)
-                    if let problem = roster.cannotMakeBots ? "This gateway can't make bots." : problem {
-                        Text(problem)
-                            .font(.system(size: 14))
-                            .foregroundStyle(theme.secondaryText)
-                            .multilineTextAlignment(.center)
-                            .padding(.top, 16)
+                VStack(spacing: 6) {
+                    ForEach(BotStarter.allCases) { starter in
+                        Button { draft = NewBotDraft(starter, among: roster.bots) } label: {
+                            HStack(spacing: 16) {
+                                BotAvatar(starter.look, size: 52).accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(starter.title).font(.headline)
+                                    Text(starter.summary).font(.subheadline).foregroundStyle(theme.secondaryText)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(theme.secondaryText)
+                            }
+                            .multilineTextAlignment(.leading)
+                            .padding(.vertical, 10).contentShape(Rectangle())
+                        }
                     }
+                    Button { draft = NewBotDraft(nil, among: roster.bots) } label: {
+                        Label("Create your own", systemImage: "plus")
+                            .font(.headline).frame(minHeight: 44).padding(.horizontal, 18)
+                            .background(theme.bubble, in: Capsule())
+                    }.padding(.top, 22)
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 24)
+                .buttonStyle(.plain).foregroundStyle(theme.text)
+                .frame(maxWidth: 460).padding(.horizontal, 24).padding(.vertical, 20)
+                .frame(maxWidth: .infinity)
             }
-            .scrollDismissesKeyboard(.interactively)
             .background(theme.canvas)
-            .navigationTitle("New Bot")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("New Bot").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    // Not while the bot is being made: it would be made all the same.
-                    Button("Cancel") { dismiss() }.disabled(isCreating)
-                }
-                // In the bar, where the keyboard never covers it.
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isCreating ? (unnamed != nil && isConfirmed ? "Saving…" : "Creating…") : unnamed == nil ? "Create" : "Try Again", action: create)
-                        .disabled(!canCreate)
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+            .navigationDestination(isPresented: Binding(get: { draft != nil }, set: { if !$0 { draft = nil } })) {
+                if let draft {
+                    ReviewBot(roster: roster, draft: draft) { id in
+                        dismiss()
+                        if let id { made(id) }
+                    }
                 }
             }
         }
-        .interactiveDismissDisabled(isCreating)
-        .onAppear { isNaming = true }
+        .interactiveDismissDisabled(draft?.busy == true)
+    }
+}
+
+private struct ReviewBot: View {
+    let roster: RosterModel
+    @Bindable var draft: NewBotDraft
+    let finish: (Bot.ID?) -> Void
+    @State private var changing = false
+    @FocusState private var naming: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        ScrollView {
+            VStack(spacing: 0) {
+                if draft.starter == nil {
+                    BotAvatar(draft.look, size: 100, isWorking: draft.busy)
+                    TextField("Name", text: $draft.name)
+                        .font(.system(size: 22, weight: .semibold))
+                        .multilineTextAlignment(.center).submitLabel(.done).focused($naming)
+                        .onSubmit { create() }
+                        .disabled(draft.locked).padding(.top, 18)
+                        .accessibilityLabel("Bot name")
+                    FacePicker(look: $draft.look).padding(.top, 20).disabled(draft.locked)
+                } else {
+                    Button { naming = false; changing.toggle() } label: {
+                        VStack(spacing: 0) {
+                            BotAvatar(draft.look, size: 100, isWorking: draft.busy)
+                            Text(changing ? "Done" : "Change face").font(.subheadline.weight(.medium))
+                                .foregroundStyle(theme.secondaryText).frame(minHeight: 44)
+                        }
+                    }.buttonStyle(.plain).accessibilityLabel(changing ? "Done" : "Change face")
+                    if changing {
+                        FacePicker(look: $draft.look).padding(.vertical, 12).disabled(draft.locked)
+                    }
+                    VStack(alignment: .leading, spacing: 18) {
+                        field("Name", text: $draft.name, theme: theme, axis: .horizontal)
+                            .focused($naming).submitLabel(.done)
+                        field("About", text: $draft.about, theme: theme)
+                        field("Personality", text: $draft.personality, theme: theme)
+                    }
+                    .padding(.top, 12).disabled(draft.locked)
+                }
+                if let problem = draft.problem ?? (roster.cannotMakeBots ? "This gateway can't make bots." : nil) {
+                    Text(problem).font(.subheadline).foregroundStyle(theme.secondaryText)
+                        .multilineTextAlignment(.center).padding(.top, 16)
+                }
+            }
+            .disabled(draft.busy)
+            .frame(maxWidth: 460).padding(.horizontal, 24).padding(.vertical, 16)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(theme.canvas)
+        .navigationTitle("New Bot").navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(draft.locked)
+        .toolbar {
+            if draft.locked && !draft.busy {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { finish(nil) } }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(draft.button, action: create).disabled(!draft.canFinish(in: roster))
+            }
+        }
+        .onAppear { naming = draft.starter == nil }
+    }
+
+    private func field(_ title: String, text: Binding<String>, theme: Theme, axis: Axis = .vertical) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.subheadline.weight(.semibold)).padding(.leading, 4)
+            TextField(title, text: text, axis: axis)
+                .padding(15).frame(maxWidth: .infinity, alignment: .leading)
+                .background(theme.bubble, in: .rect(cornerRadius: 18))
+                .accessibilityLabel(title)
+        }
     }
 
     private func create() {
-        guard canCreate else { return }
-        isCreating = true
-        problem = nil
-        Task {
-            defer { isCreating = false }
-            switch await roster.createBot(named: name, look: look, finishing: unnamed, isConfirmed: isConfirmed) {
-            case .made:
-                dismiss()
-                if let id = roster.selectedID { made(id) }
-            case .failed(let why):
-                unnamed = nil
-                isConfirmed = true
-                problem = why.isEmpty ? nil : why
-            case .madeButUnnamed(let id, let why):
-                unnamed = id
-                isConfirmed = true
-                problem = why
-            case .unconfirmed(let id, let why):
-                unnamed = id
-                isConfirmed = false
-                problem = why
-            }
-        }
+        Task { if let id = await draft.finish(in: roster) { finish(id) } }
     }
 }
 

@@ -70,7 +70,14 @@ public struct ConnectionRequest: Sendable, Equatable {
     /// moves no row, unless it is the one that settles the card.
     public func updated(by update: ConnectionRequest) -> ConnectionRequest? {
         guard update.opID == opID, update.seq > seq || (update.isSettled && !isSettled && update.seq >= seq) else { return nil }
-        return ConnectionRequest(opID: opID, seq: update.seq, deadline: update.deadline ?? deadline, targets: update.targets,
+        // A logo an earlier snapshot gave stays when a later one leaves it out.
+        let targets = update.targets.map { target in
+            guard let before = self.targets.first(where: { $0.name == target.name }) else { return target }
+            var target = target
+            target.iconSources = ConnectionIcons.merged(target, keeping: before)
+            return target
+        }
+        return ConnectionRequest(opID: opID, seq: update.seq, deadline: update.deadline ?? deadline, targets: targets,
                                  suggested: update.suggested ?? suggested, settledBy: update.settledBy, isSettled: update.isSettled)
     }
 
@@ -197,8 +204,15 @@ public struct ConnectionTarget: Sendable, Equatable, Identifiable {
     /// be listed, it still needs a value, a server it brought did not start, or it was
     /// installed and left off. Said on the row and in the line the card leaves.
     public let caveat: String?
+    /// The logo to draw the row with, best first: https addresses or small inline raster
+    /// images, then for a remote MCP server reached over https its `/favicon.ico`
+    /// (`ConnectionIcons`). Empty where there is none; an image loader tries each in turn.
+    public var iconSources: [String] = []
 
     public var id: String { name }
+
+    /// `text` as a logo source this app will load, or nil (`ConnectionIcons.source`).
+    public static func iconSource(_ text: String) -> String? { ConnectionIcons.source(text) }
 
     /// Needs nothing more from the person, as Hermes counts it: connected or skipped, and for
     /// a catalog row also failed (it carries its reason; it can still be tried again while
@@ -321,6 +335,7 @@ public struct ConnectionTarget: Sendable, Equatable, Identifiable {
         } else {
             source = nil
         }
+        iconSources = ConnectionIcons.unique(ConnectionIcons.explicit(in: row) + [ConnectionIcons.favicon(for: launch)].compactMap { $0 })
     }
 
     /// The values a row asks for. A name given twice is one field, and secret if either is,
@@ -359,7 +374,7 @@ public struct ConnectionTarget: Sendable, Equatable, Identifiable {
     public init(name: String, kind: Kind, action: Action, state: State, resolved: Bool? = nil, title: String? = nil,
                 description: String? = nil, detail: String? = nil, connectURL: URL? = nil, fields: [Field] = [],
                 launch: Launch? = nil, tools: [String] = [], tier: Tier? = nil, scan: String? = nil, source: Source? = nil, caveat: String? = nil,
-                alias: String? = nil) {
+                alias: String? = nil, iconSources: [String] = []) {
         self.name = name
         self.kind = kind
         self.action = action
@@ -378,6 +393,7 @@ public struct ConnectionTarget: Sendable, Equatable, Identifiable {
         self.scan = scan
         self.source = source
         self.caveat = caveat
+        self.iconSources = iconSources
     }
 
     /// A sign-in address the app will hand to the browser: https, or http only to this Mac

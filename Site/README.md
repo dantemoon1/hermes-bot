@@ -18,7 +18,7 @@ Serve the **contents of `Site/public/`** at the root of hermiebot.com using a st
 
 ## Keeping it current
 
-- The Mac link uses GitHub’s latest release and the asset name `Hermes.Bot.dmg`. Check both download links and the installation answer if that changes. The app’s file is still called Hermes Bot, which the installation answer says.
+- The Mac link uses GitHub’s latest release and the asset name `Hermie.dmg`. Check the download links and the installation answer if that changes.
 - The iPhone and iPad section describes private testing. Update it and the page description when availability changes. Check the privacy page against the app, Keychain and push relay when those change.
 - The Mac pictures are 2× captures of the app’s SwiftUI window at 940 × 600 points, in light appearance. They use `Tools/fake-gateway.py` in groups mode with a short fictional Lisbon exchange, a personality for Trips and a reading suggestion for Reading List. The four views show Trips, its details, Weekend plans and the release checklist in Chats. The iOS pictures are the supplied pretend-gateway captures `wide-trips-light.png` and `lists-bots-light.png`. The numeric addresses shown in the pictures are loopback on the capture machine. Never use personal chats or a live gateway for site pictures.
 - The winged mark and faces are transparent renders of `HermieArt` and `BotAvatar` from HermesBotUI. The clouds and flight paths are original SVG. The sharing image is a 1200 × 630 layout of the same artwork and Mac capture.

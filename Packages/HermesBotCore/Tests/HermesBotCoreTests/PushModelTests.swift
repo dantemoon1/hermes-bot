@@ -34,6 +34,8 @@ struct PushModelTests {
         /// Holds what is asked of the relay until let go.
         var holdsRegister = false
         var holdsLeave = false
+        /// Holds the person's answer to iOS's question until let go.
+        var holdsPermission = false
         var relay: [String] = []
         var steps: [PushModel.Step?] = []
         /// The version this app needs: what the pretend gateway installs.
@@ -54,6 +56,7 @@ struct PushModelTests {
                 phone: .init(
                     permission: { self.permission },
                     askPermission: {
+                        while self.holdsPermission { try? await Task.sleep(for: .milliseconds(10)) }
                         if self.permission == .notAsked { self.permission = self.allows ? .allowed : .denied }
                         return self.permission == .allowed
                     },
@@ -534,6 +537,42 @@ struct PushModelTests {
         #expect(bench.relay == ["+c0ffee", "+c0ffee"])
     }
 
+    /// Reached at another address of the same install while turning on (LAN ↔ Tailscale), within
+    /// one load or after a reload on it: turning on goes on, and is not taken for stopped.
+    @Test(arguments: [false, true]) func turningOnGoesOnWhenTheSameGatewayIsReachedAnotherWay(_ reloads: Bool) async throws {
+        let bench = try await Bench("push")
+        bench.holdsPermission = true
+        let turning = Task { await bench.push.turnOn() }
+        try await soon("the person is asked") { bench.push.step == .permission }
+        let load = bench.roster.loadCount
+        if reloads {
+            await bench.roster.load()
+            #expect(bench.roster.loadCount != load && bench.roster.phase == .loaded)
+        } else {
+            bench.roster.gatewayAddress = "100.64.0.7:8642"
+        }
+        bench.holdsPermission = false
+        await turning.value
+        #expect(bench.push.isOn && bench.push.problem == nil && bench.relay == ["+c0ffee"])
+        #expect(bench.push.activityRegistration != nil)
+    }
+
+    /// A connection whose own look could not be made (the gateway not answering yet at launch)
+    /// is looked at again in full when the app comes to the front, so Live Activities get a
+    /// registration in that run after all.
+    @Test func aConnectionThatCouldNotLookIsLookedAtAgainOnComingToTheFront() async throws {
+        let bench = try await Bench("push")
+        try await bench.alreadyOn()
+        let later = RosterModel(gateway: (bench.pretend.address, "demo"))
+        let push = bench.model(of: later)
+        await push.connected()
+        #expect(push.activityRegistration == nil && bench.relay.isEmpty)
+        await later.load()
+        try #require(later.phase == .loaded)
+        await push.opened()
+        #expect(push.isOn && push.activityRegistration != nil && bench.relay == ["+c0ffee"])
+    }
+
     /// Coming to the front only looks at the update: a route that does not answer just then (as
     /// while Hermes comes back from a restart) turns nothing off, and nothing is registered again.
     @Test func comingToTheFrontTurnsNothingOff() async throws {
@@ -659,9 +698,11 @@ struct PushModelTests {
     @Test func aDueUpdateIsTriedWhenTheAppComesToTheFront() async throws {
         let bench = try await Bench("push-old-refused")
         try await bench.alreadyOn()
-        // Not before this run has seen notifications on for the gateway.
+        // Before this run's connection has looked, coming to the front makes that look in full.
         await bench.push.opened()
-        #expect(try await bench.installs() == 0)
+        #expect(try await bench.installs() == 1)
+        // Then not again until it is due.
+        await bench.push.opened()
         await bench.push.connected()
         #expect(try await bench.installs() == 1)
         bench.clock += 7 * 60 * 60
@@ -818,6 +859,83 @@ struct PushModelTests {
         #expect(bench.push.isOn && bench.push.problem == nil && !bench.push.restartWaits)
         #expect(try await bench.installs() == 0)
         #expect(try await bench.restarts() == 1)
+    }
+
+    /// If relay registration fails during initial connected(), opened() retries the full
+    /// connection check and registers once the relay recovers.
+    @Test func aFailedRegistrationOnConnectIsRetriedOnForeground() async throws {
+        let bench = try await Bench("push")
+        try await bench.alreadyOn()
+        bench.relayIsUp = false
+        await bench.push.connected()
+        #expect(bench.push.activityRegistration == nil)
+        #expect(bench.push.needsConnectionCheck)
+        #expect(bench.relay.isEmpty)
+
+        bench.relayIsUp = true
+        await bench.push.opened()
+        #expect(bench.push.activityRegistration != nil)
+        #expect(!bench.push.needsConnectionCheck)
+        #expect(bench.relay == ["+c0ffee"])
+    }
+
+    /// Replacing the gateway in place (incrementing loadCount while staying loaded) immediately
+    /// stops exposing the previous gateway's activityRegistration until verified on the new load.
+    @Test func switchingGatewayInvalidatesActivityRegistrationImmediately() async throws {
+        let bench = try await Bench("push")
+        try await bench.alreadyOn()
+        await bench.push.connected()
+        #expect(bench.push.activityRegistration != nil)
+        #expect(!bench.push.needsConnectionCheck)
+
+        // Simulate a reload / gateway switch in place.
+        await bench.roster.load()
+        #expect(bench.push.activityRegistration == nil)
+        #expect(bench.push.needsConnectionCheck)
+
+        await bench.push.connected()
+        #expect(bench.push.activityRegistration != nil)
+        #expect(!bench.push.needsConnectionCheck)
+    }
+
+    /// If the roster switches to another gateway while a relay POST is in flight, the late
+    /// registration must never be stamped onto the new load or exposed to Live Activities.
+    @Test func aLateRegistrationDuringGatewaySwitchIsNotExposedToLiveActivities() async throws {
+        let first = try await Bench("push")
+        try await first.alreadyOn()
+        first.holdsRegister = true
+        let connect = Task { await first.push.connected() }
+        while first.relay.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+
+        // While the relay POST for the first gateway is suspended, switch the roster to a different gateway.
+        let second = try await Pretend(whenBusy: "push")
+        _ = await first.roster.connect(address: second.address, token: "demo")
+        first.holdsRegister = false
+        await connect.value
+
+        #expect(first.push.activityRegistration == nil)
+        #expect(first.push.needsConnectionCheck)
+    }
+
+    /// ensureRegisteredForActivity() awaits an in-flight check and its queued re-registration
+    /// instead of returning early before the relay has accepted the device.
+    @Test func ensureRegisteredForActivityAwaitsInFlightRegistration() async throws {
+        let bench = try await Bench("push")
+        try await bench.alreadyOn()
+        bench.holdsRegister = true
+        let first = Task { await bench.push.connected() }
+        while bench.relay.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        var secondResult: PushRegistration?
+        let second = Task {
+            secondResult = await bench.push.ensureRegisteredForActivity()
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(secondResult == nil)
+        bench.holdsRegister = false
+        await first.value
+        await second.value
+        #expect(secondResult != nil)
+        #expect(bench.relay.count == 2)
     }
 
     @Test func versionsAreComparedPartByPart() {

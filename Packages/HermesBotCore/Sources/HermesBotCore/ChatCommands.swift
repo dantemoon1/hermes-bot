@@ -202,6 +202,12 @@ extension ChatModel {
     /// Sends what is typed, or runs it when it is a command the gateway offers. Typed
     /// before the gateway's list has come, a command of ours waits for it.
     public func submit(to target: ChatTarget, through roster: RosterModel) {
+        guard belongs(to: target, in: roster) else { return }
+        // A passage supplied by another app is never a slash command.
+        if shareReview != nil {
+            send(to: target, through: roster)
+            return
+        }
         if target.isRegular, let local = SlashCommand.parse(draft, offered: ["new", "branch"], includeRegularExtras: true),
            (local.command.name == "new" || (local.command.name == "branch" && !target.isDraft && !roster.regularState.cannotBranch)) {
             run(local.command, local.words, for: target, through: roster)
@@ -223,7 +229,7 @@ extension ChatModel {
                 await roster.readCommands()
                 // Typed over meanwhile, the chat left, or the gateway: what is in the box now
                 // is the person's.
-                guard draft == typed, leaves == visit, !isAbandoned else { return }
+                guard draft == typed, leaves == visit, belongs(to: target, in: roster), shareReview == nil else { return }
                 // Not known after all: what was meant as a command is not sent as a message.
                 guard roster.commandsKnown else {
                     return finish(addNote(.line, asked: typed), "Couldn't find out which commands this gateway offers. Try again in a moment.")
@@ -387,7 +393,7 @@ extension ChatModel {
     /// opened now, with the connection it is open on. Not while a message is opening it, and
     /// one command's opening is waited for by the next, so there are never two live chats.
     /// Never for a gateway other than this chat's: one left meanwhile ends it here.
-    private func opened(_ target: ChatTarget, through roster: RosterModel) async throws -> (GatewayClient, LiveChat) {
+    func opened(_ target: ChatTarget, through roster: RosterModel, existingOnly: Bool = false) async throws -> (GatewayClient, LiveChat) {
         guard !isAbandoned else { throw CancellationError() }
         let opening: Task<(GatewayClient, LiveChat), any Error>
         if let joined = commandOpen {
@@ -398,6 +404,12 @@ extension ChatModel {
                 let client = try await roster.liveClient()
                 guard !self.isAbandoned else { throw CancellationError() }
                 let current = Self.resolvedTarget(target, in: roster)
+                if existingOnly {
+                    guard let id = target.bot?.chat?.liveID,
+                          roster.bots.contains(where: { $0.id == target.bot?.id && $0.chat?.liveID == id }),
+                          self.liveChat(on: client) == nil || self.liveStoredID == id
+                    else { throw CancellationError() }
+                }
                 return (client, try await self.liveChat(of: current, on: client, through: roster))
             }
             commandOpen = opening

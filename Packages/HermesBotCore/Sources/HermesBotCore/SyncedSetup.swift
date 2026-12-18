@@ -19,7 +19,12 @@ public struct SyncedOffer: Equatable, Identifiable, Sendable {
     public let state: State
     /// What it asks for, where it answered.
     let found: GatewayProbe.Found?
-    public var id: String { gateway.address }
+    /// The same Hermes saved under other addresses: one row, using the address that works.
+    var others: [SyncedGateway] = []
+    /// Stays the same while the address the row uses changes, so a selection holds.
+    public var id: String { gateway.installID.map { "install-\($0)" } ?? gateway.address }
+    /// Every address the row stands for.
+    public var addresses: [String] { [gateway.address] + others.map(\.address) }
 
     public var detail: String {
         switch state {
@@ -63,7 +68,7 @@ extension RosterModel {
     /// those already tried, if the person has not disconnected here.
     public func syncedToTake(after tried: Set<SyncedGateway.ID> = []) -> SyncedGateway? {
         guard !store.leftSynced else { return nil }
-        return syncedOffers.first { $0.state == .ready && !tried.contains($0.id) }?.gateway
+        return syncedOffers.first { $0.state == .ready && !tried.contains($0.gateway.id) }?.gateway
     }
 
     /// Reads what is in iCloud Keychain, and asks each gateway whether it can be reached from
@@ -72,23 +77,58 @@ extension RosterModel {
         guard keepsSynced else { return }
         let gateways = await keeper.allSynced()
         // Offered at once: one that does not answer takes a while to be known not to.
-        if syncedOffers.isEmpty { syncedOffers = gateways.map { SyncedOffer(gateway: $0, state: .looking, found: nil) } }
+        if syncedOffers.isEmpty { syncedOffers = Self.oneRowPerServer(gateways.map { SyncedOffer(gateway: $0, state: .looking, found: nil) }) }
         // All asked at once: one that does not answer takes a while to be given up on.
         let looks = gateways.map { gateway in (gateway, Task { await Self.look(for: gateway) }) }
         var offers: [SyncedOffer] = []
         for (gateway, look) in looks { offers.append(offer(gateway, found: await look.value)) }
         // One taken out meanwhile does not come back for being asked about before.
         let left = Set(await keeper.allSynced().map(\.address))
-        offers.removeAll { !left.contains($0.id) }
+        offers.removeAll { !left.contains($0.gateway.address) }
+        offers = Self.oneRowPerServer(offers)
         if offers != syncedOffers { syncedOffers = offers }
     }
 
+    /// Addresses that are the same Hermes, by the install id it gives, become one row: the
+    /// one signed in to and answering, else the most recently used. `offers` come last used first.
+    nonisolated static func oneRowPerServer(_ offers: [SyncedOffer]) -> [SyncedOffer] {
+        func rank(_ state: SyncedOffer.State) -> Int {
+            switch state {
+            case .ready: 0
+            case .needsSignIn: 1
+            case .refused: 2
+            case .looking: 3
+            case .unreachable: 4
+            }
+        }
+        var rows: [SyncedOffer] = []
+        var rowOf: [String: Int] = [:]
+        for offer in offers {
+            guard let install = offer.gateway.installID ?? offer.found?.installID else {
+                rows.append(offer)
+                continue
+            }
+            guard let at = rowOf[install] else {
+                rowOf[install] = rows.count
+                rows.append(offer)
+                continue
+            }
+            let current = rows[at]
+            let group = [current.gateway] + current.others + [offer.gateway]
+            var best = rank(offer.state) < rank(current.state) ? offer : current
+            best.others = group.filter { $0.address != best.gateway.address }
+            rows[at] = best
+        }
+        return rows
+    }
+
     nonisolated private static func look(for gateway: SyncedGateway) async -> GatewayProbe.Found? {
-        guard let endpoint = GatewayEndpoint(gateway.address), case .found(var found) = await GatewayProbe.look(atExactly: endpoint) else { return nil }
+        // Saved before plain http out onto the internet was refused: of no use now, so
+        // another address of the same server is the one offered.
+        guard let endpoint = GatewayEndpoint(gateway.address), await GatewayProbe.mayCarryToken(to: endpoint),
+              case .found(let found) = await GatewayProbe.look(atExactly: endpoint) else { return nil }
         // On another network its address may be another Hermes's, which is sent nothing.
         if let id = gateway.installID, found.installID != id { return nil }
-        // Whether the person chose http is what they said where they connected to it.
-        found.plainHTTPChosen = found.plainHTTPChosen && gateway.plainHTTPChosen
         return found
     }
 
@@ -105,8 +145,9 @@ extension RosterModel {
     }
 
     private func learned(_ gateway: SyncedGateway, found: GatewayProbe.Found?) {
-        guard let at = syncedOffers.firstIndex(where: { $0.id == gateway.address }) else { return }
-        let offer = offer(gateway, found: found)
+        guard let at = syncedOffers.firstIndex(where: { $0.gateway.address == gateway.address }) else { return }
+        var offer = offer(gateway, found: found)
+        offer.others = syncedOffers[at].others
         if syncedOffers[at] != offer { syncedOffers[at] = offer }
     }
 
@@ -121,13 +162,28 @@ extension RosterModel {
 
     /// Connects to a synced gateway with what iCloud holds for it.
     public func connect(toSynced offered: SyncedGateway) async -> SyncedOutcome {
+        // A row stands for one server: when its address can't be reached, another it was saved under may be.
+        let others = syncedOffers.first { $0.gateway.address == offered.address }?.others ?? []
+        let load = loadCount
+        let first = await connect(toOne: offered)
+        guard case .failed = first else { return first }
+        // Not after a disconnect or another choice made meanwhile: that was no failure of the address.
+        for other in others where load == loadCount {
+            let outcome = await connect(toOne: other)
+            if case .failed = outcome { continue }
+            return outcome
+        }
+        return first
+    }
+
+    private func connect(toOne offered: SyncedGateway) async -> SyncedOutcome {
         let load = loadCount
         // A disconnect from before this counts as a change when its clearing is done.
         await clearing?.value
         // As it is now: what was shown may be a moment old.
         let (current, generation) = await keeper.toTake(offered.address)
         guard let gateway = current else {
-            syncedOffers.removeAll { $0.id == offered.id }
+            syncedOffers.removeAll { $0.gateway.address == offered.address }
             return .failed("Couldn't connect to \(offered.label). \(Self.takenOut)")
         }
         guard let found = await Self.look(for: gateway) else {
@@ -147,7 +203,7 @@ extension RosterModel {
         switch gateway.way {
         case .token:
             guard let token = gateway.secret else { return .asks(found, username: username, notice: nil) }
-            failure = await connect(address: gateway.address, token: token, plainHTTPChosen: found.plainHTTPChosen, taking: taking)
+            failure = await connect(address: gateway.address, token: token, taking: taking)
         case .password(let name):
             guard let password = gateway.secret, found.passwordProvider != nil else { return .asks(found, username: username, notice: nil) }
             failure = await signIn(to: found, username: name, password: password, taking: taking)
@@ -186,12 +242,15 @@ extension RosterModel {
         takingSynced = nil
     }
 
-    /// Takes a gateway out of iCloud Keychain, for every device.
+    /// Takes a gateway out of iCloud Keychain, for every device, by every address the same
+    /// Hermes was saved under.
     public func removeSynced(_ gateway: SyncedGateway) async {
-        do {
-            try await keeper.removeSynced(gateway.address)
-            syncedOffers.removeAll { $0.id == gateway.address }
-        } catch {}
+        let addresses = syncedOffers.first { $0.gateway.address == gateway.address }?.addresses ?? [gateway.address]
+        var removed = false
+        for address in addresses {
+            if (try? await keeper.removeSynced(address)) != nil { removed = true }
+        }
+        if removed { syncedOffers.removeAll { $0.gateway.address == gateway.address } }
     }
 
     /// Setup has taken up the sign-in it was asked to open on.
@@ -217,11 +276,10 @@ extension RosterModel {
         defer { isCheckingSignIn = false }
         let probe = await GatewayProbe.look(atExactly: endpoint)
         guard signInHasEnded, store.address == address else { return }
-        guard case .found(var found) = probe else {
+        guard case .found(let found) = probe else {
             couldNotSignIn = true
             return cannotReach()
         }
-        found.plainHTTPChosen = found.plainHTTPChosen && store.plainHTTPChosen
         findSavedConnections()
         signInAsked = SignInAsked(found: found, username: found.passwordProvider == nil ? nil : username, again: true)
     }
@@ -245,13 +303,116 @@ extension RosterModel {
         return isNew
     }
 
+    /// When the saved gateway's current address is unreachable (e.g. left home Wi-Fi for Tailscale
+    /// or returned to LAN), checks whether iCloud Keychain holds another reachable address for the
+    /// exact same Hermes install (`installID`), verifies authentication on it, and switches to it.
+    func failoverAddress(knownInstallID: String? = nil) async -> Bool {
+        guard keepsSynced, !gatewayIsFixed, !isThisMac else { return false }
+        if let failingOver { return await failingOver.value }
+        // Avoid ping-ponging between two flaky addresses when a recent failover hasn't connected yet.
+        if let failoverAt, Date().timeIntervalSince(failoverAt) < 15 { return false }
+        let load = loadCount
+        let resolvedInstall: String?
+        if let knownInstallID, !knownInstallID.isEmpty {
+            resolvedInstall = knownInstallID
+        } else {
+            resolvedInstall = await webClient?.installID
+        }
+        let task = Task { await tryAlternateAddress(knownInstallID: resolvedInstall, in: load) }
+        failingOver = task
+        let switched = await task.value
+        if failingOver == task { failingOver = nil }
+        if switched && load == loadCount { failoverAt = Date() }
+        return switched && load == loadCount
+    }
+
+    private func tryAlternateAddress(knownInstallID: String?, in load: Int) async -> Bool {
+        let (saved, generation) = await keeper.read()
+        guard load == loadCount else { return false }
+        let currentAddress: String
+        switch saved {
+        case .gateway(let gateway): currentAddress = gateway.address
+        case .signedIn(let signIn): currentAddress = signIn.address
+        case .nothing, .unreadable, .locked, .thisMac: return false
+        }
+        let all = await keeper.allSynced()
+        guard load == loadCount else { return false }
+        guard let installID = knownInstallID ?? all.first(where: { $0.address == currentAddress })?.installID,
+              !installID.isEmpty
+        else { return false }
+        let candidates = all.filter { $0.installID == installID && $0.address != currentAddress }
+        guard !candidates.isEmpty else { return false }
+        let looks = candidates.map { candidate in (candidate, Task { await Self.look(for: candidate) }) }
+        defer { for (_, look) in looks { look.cancel() } }
+        for (candidate, look) in looks {
+            guard load == loadCount else { return false }
+            guard let found = await look.value, load == loadCount else { continue }
+            guard found.installID == installID else { continue }
+            let replacement: GatewayStore.Saved
+            switch saved {
+            case .gateway(let current):
+                guard candidate.way == .token, let endpoint = GatewayEndpoint(candidate.address) else { continue }
+                // Prefer the locally working token first (avoiding stale iCloud secrets), falling back
+                // to the synced secret for this alternate address if needed.
+                var tokensToTry: [(token: String, fromSynced: Bool)] = []
+                if !current.token.isEmpty, refusedSecrets[candidate.address] != current.token {
+                    tokensToTry.append((current.token, false))
+                }
+                if let syncedToken = candidate.secret, !syncedToken.isEmpty,
+                   syncedToken != current.token, refusedSecrets[candidate.address] != syncedToken {
+                    tokensToTry.append((syncedToken, true))
+                }
+                var verifiedToken: String?
+                for attempt in tokensToTry {
+                    guard load == loadCount else { return false }
+                    guard await GatewayProbe.mayCarryToken(to: endpoint) else { break }
+                    let trial = GatewayClient(endpoint: endpoint, token: attempt.token)
+                    await trial.connect()
+                    do {
+                        _ = try await trial.listBots()
+                        let trialID = await trial.installID
+                        await trial.disconnect()
+                        if let trialID, trialID != installID { continue }
+                        verifiedToken = attempt.token
+                        break
+                    } catch GatewayError.unauthorized {
+                        await trial.disconnect()
+                        if attempt.fromSynced { refusedSecrets[candidate.address] = attempt.token }
+                    } catch {
+                        await trial.disconnect()
+                        break
+                    }
+                }
+                guard let verifiedToken, load == loadCount else { continue }
+                replacement = .gateway(SavedGateway(address: candidate.address, token: verifiedToken))
+            case .signedIn(let current):
+                guard case .password(let username) = candidate.way, username == current.username else { continue }
+                // SavedGatewayKeeper.switchAddress preserves the latest refreshToken inside the actor
+                // so a concurrent token renewal is never overwritten by a pre-probe snapshot.
+                replacement = .signedIn(SavedSignIn(
+                    address: candidate.address,
+                    provider: current.provider,
+                    username: current.username,
+                    refreshToken: current.refreshToken
+                ))
+            case .nothing, .unreadable, .locked, .thisMac:
+                return false
+            }
+            guard load == loadCount else { return false }
+            if let switched = try? await keeper.switchAddress(to: replacement, for: generation), switched {
+                return load == loadCount
+            }
+        }
+        return false
+    }
+
     private func useSynced() async -> Bool {
-        let (saved, plainHTTPChosen, generation) = await keeper.read()
+        let (saved, generation) = await keeper.read()
         let address: String
         switch saved {
         case .gateway(let gateway): address = gateway.address
         case .signedIn(let signIn): address = signIn.address
-        case .nothing, .unreadable, .thisMac: return false
+        case .nothing, .unreadable, .locked, .thisMac: return false
         }
         guard let synced = await keeper.allSynced().first(where: { $0.address == address }),
               let secret = synced.secret, refusedSecrets[address] != secret, let endpoint = GatewayEndpoint(address),
@@ -264,7 +425,7 @@ extension RosterModel {
             return await (try? keeper.replace(with: .gateway(gateway), for: generation)) ?? false
         case .password(let username):
             guard let provider = found.passwordProvider else { return false }
-            @Sendable func mayUse() async -> Bool { await GatewayProbe.mayCarryToken(to: endpoint, plainHTTPChosen: plainHTTPChosen) }
+            @Sendable func mayUse() async -> Bool { await GatewayProbe.mayCarryToken(to: endpoint) }
             guard await mayUse() else { return false }
             letBackInAt = Date()
             do {

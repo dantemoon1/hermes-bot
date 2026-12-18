@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lisbon this evening</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; font:15px -apple-system,system-ui,sans-serif; -webkit-text-size-adjust:100% }
+main { --inset:clamp(12px,calc(var(--space-width,100vw) * .056),20px); overflow:hidden; color:white }
+main.twilight { --sky:#725679 }
+header {
+  padding:18px var(--inset); background:radial-gradient(circle at 82% 67%,#ffe7ad 0 17px,transparent 18px),
+    radial-gradient(ellipse at 82% 90%,#ec9772,transparent 47%),linear-gradient(125deg,#253457,var(--sky,#515689));
+}
+.place, section { display:flex; align-items:center; justify-content:space-between }
+.place { font-size:18px; font-weight:610 }
+time { font-size:13px; font-weight:420 }
+strong { display:block; margin:6px 0; font-size:54px; font-weight:340; letter-spacing:-2px }
+section { background:#292e50; padding:16px var(--inset); font-size:14px }
+p { display:none }
+html[data-space-view="card"] main { max-height:var(--space-max-height,280px) }
+html[data-space-view="detail"] p { display:block; margin:0; padding:18px var(--inset); color:var(--foreground,CanvasText); background:var(--card,Canvas) }
+small { display:block; color:var(--muted-foreground,GrayText); margin-top:6px }
+</style>
+<main>
+  <header>
+    <div class="place">Lisbon <time>4:25 PM</time></div>
+    <strong>18°</strong>
+    Clear until sunset at 5:16 PM
+  </header>
+  <section><span>5 PM · 18°</span><span>7 PM · 16°</span><span>9 PM · 15°</span></section>
+  <p>A cool, clear evening by the river.<small>Wind 9 km/h · Humidity 68%</small></p>
+</main>

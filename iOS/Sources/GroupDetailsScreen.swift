@@ -17,6 +17,7 @@ struct GroupDetailsScreen: View {
     /// The name as last asked for, so leaving the field and closing the screen ask once.
     @State private var asked: String
     @State private var problem: String?
+    @State private var accessGuide: ShareRecipient?
     @State private var isConfirmingDelete = false
     @State private var trouble: (what: String, why: String)?
     @FocusState private var isNaming: Bool
@@ -38,7 +39,7 @@ struct GroupDetailsScreen: View {
     private var isGoing: Bool { roster.isDeleting(group) }
     private var room: GroupRoom { roster.room(for: group) }
     /// An alert of these details' is up.
-    private var isOver: Bool { isConfirmingDelete || trouble != nil }
+    private var isOver: Bool { accessGuide != nil || isConfirmingDelete || trouble != nil }
 
     /// Who answers, as the gateway last said, or as just chosen while that is being saved.
     private var routing: GroupRouting? { room.leadBeingSaved ?? room.status.settings?.routing }
@@ -81,6 +82,11 @@ struct GroupDetailsScreen: View {
                 }
                 note("Write @ and a bot's handle to ask only that bot.", theme)
 
+                if let recipient = ShareBridge.shared.directory?.recipients.first(where: { $0.id == "group:\(group.id)" }) {
+                    section("Quick access", theme)
+                    card(theme) { QuickAccessRow { accessGuide = recipient } }
+                }
+
                 section("Group", theme)
                 card(theme) {
                     VStack(spacing: 0) {
@@ -119,6 +125,7 @@ struct GroupDetailsScreen: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .background(theme.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(item: $accessGuide) { QuickAccessGuide(recipient: $0) }
         .confirmsDelete(
             isPresented: $isConfirmingDelete, title: "Delete “\(ShownText.visible(held.name, oneLine: true))”?",
             message: "The group and everything said in it are removed from the gateway. Its bots are kept. This can't be undone."

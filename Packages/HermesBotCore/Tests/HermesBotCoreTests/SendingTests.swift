@@ -175,7 +175,7 @@ struct SendingTests {
         let deadline = Date.now.addingTimeInterval(40)
         while chat.isWorking {
             try #require(Date.now < deadline)
-            if chat.isWaitingForWords, chat.waitingStatus == nil {
+            if let progress = chat.progress, progress.steps.isEmpty {
                 let since = began ?? .now
                 began = since
                 longest = max(longest, .now - since)
@@ -276,12 +276,15 @@ struct SendingTests {
         let pretend = try await Pretend()
         let (roster, bot, chat) = try await open(pretend)
 
+        var recipients: [Bot.ID] = []
+        roster.didMessageBot = { recipients.append($0) }
+        var accepted = [Int]()
         chat.draft = "quick but slow, book the 9am"
-        chat.send(to: bot, through: roster)
+        chat.send(to: ChatTarget(bot), through: roster) { accepted.append(1) }
         try await hasWords(chat)
         #expect(chat.canAddToTurn)
         chat.draft = "quick, make it 10"
-        chat.send(to: bot, through: roster)
+        chat.send(to: ChatTarget(bot), through: roster) { accepted.append(2) }
         #expect(chat.draft.isEmpty)
         // Give the loop a moment to take it in: it is on screen before the bot has answered it.
         try await Task.sleep(for: .milliseconds(50))
@@ -309,6 +312,8 @@ struct SendingTests {
         #expect(said.last?.contains("“quick, make it 10”") == true)
         #expect(said.last?.contains("everything arrived") == true)
         #expect(said.contains { $0.hasPrefix("Still") })
+        #expect(recipients == [bot.id, bot.id])
+        #expect(accepted == [1, 2])
     }
 
     /// Two more messages sent in quick succession mid-answer: each is shown once, in the
@@ -426,6 +431,45 @@ struct SendingTests {
         #expect(texts(chat).contains("quick mine"))
         #expect(!texts(chat).contains { $0.contains("“quick mine”") })
         await someoneElse.disconnect()
+    }
+
+    @Test func aHiddenPageMessageCannotConsumeTheReceiptForTheSameVisibleWords() async throws {
+        let pretend = try await Pretend(whenBusy: "interrupt")
+        let (roster, bot, chat) = try await open(pretend)
+        var recipients: [Bot.ID] = []
+        roster.didMessageBot = { recipients.append($0) }
+        let words = "lose prompt receipt"
+        let took = await chat.send(fromPage: words, at: "chart", showing: "chart.html", to: bot,
+                                   through: roster, seen: { true })
+        try #require(took && chat.canAddToTurn)
+        chat.draft = words
+        var accepted = false
+        let submitted = chat.send(to: ChatTarget(bot), through: roster) { accepted = true }
+        try #require(submitted)
+        try await settled(chat)
+        await chat.load(bot, from: roster)
+        #expect(!accepted)
+        #expect(chat.draft.isEmpty)
+        #expect(texts(chat).filter { $0 == words }.count == 1)
+        // Neither hidden sends nor lost acknowledgements teach suggestions.
+        #expect(recipients.isEmpty)
+    }
+
+    @Test func lostFollowUpReturnsToTheDraftEvenWhenTheFirstMessageHadTheSameWords() async throws {
+        let pretend = try await Pretend(whenBusy: "drop-followup")
+        let (roster, bot, chat) = try await open(pretend)
+        let text = "quick but slow"
+        chat.draft = text
+        try #require(chat.send(to: bot, through: roster))
+        try await hasWords(chat)
+        chat.draft = text
+        try #require(chat.send(to: bot, through: roster))
+        chat.draft = "new words"
+        try await settled(chat)
+        await chat.load(bot, from: roster)
+        #expect(chat.draft == text + "\nnew words")
+        #expect(chat.sendProblem != nil)
+        #expect(texts(chat).filter { $0 == text }.count == 1)
     }
 
     @Test func aGatewayThatIsGoneGivesTheWordsBack() async throws {

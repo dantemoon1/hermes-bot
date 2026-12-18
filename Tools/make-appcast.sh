@@ -5,7 +5,7 @@
 #
 #   NOTES="What changed, in a line or two." Tools/make-appcast.sh [disk image]
 #
-# The disk image (default build/Hermes Bot.dmg) is opened read-only to read the
+# The disk image (default build/Hermie.dmg) is opened read-only to read the
 # version, build and public key of the app inside it, so the feed always says what is in
 # the file. The image and then the feed are signed with Sparkle's `sign_update`, which
 # reads the private EdDSA key from this Mac's Keychain itself; the key is never printed.
@@ -30,7 +30,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-NAME="Hermes Bot"
+NAME="Hermie"
 DMG="${1:-build/$NAME.dmg}"
 OUT="${OUT:-build/appcast.xml}"
 REPO="${REPO:-dantemoon1/hermes-bot}"

@@ -4,6 +4,48 @@ import HermesKit
 import SwiftUI
 import UIKit
 
+private struct ChatBrowserWatchBinding: ViewModifier {
+    let chat: ChatModel
+    let target: ChatTarget
+    let roster: RosterModel
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct Key: Equatable {
+        let viewID: UUID
+        let load: Int
+        let generation: Int
+        let session: String?
+        let working: Bool
+        let usingBrowser: Bool
+    }
+
+    func body(content: Content) -> some View {
+        let key = Key(
+            viewID: chat.viewID,
+            load: roster.loadCount,
+            generation: roster.connectionGeneration,
+            session: chat.browserWatchSessionID,
+            working: chat.isWorking,
+            usingBrowser: chat.isUsingBrowser
+        )
+        content
+            .task(id: key) {
+                await chat.browserWatch.observe(chat: chat, target: target, roster: roster)
+            }
+            .onAppear {
+                chat.browserWatch.setSceneActive(scenePhase == .active)
+            }
+            .onDisappear {
+                if chat.browserWatch.mode != .fullScreen {
+                    chat.browserWatch.setSceneActive(false)
+                }
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                chat.browserWatch.setSceneActive(phase == .active)
+            }
+    }
+}
+
 /// A chat, a bot's one chat or a regular one: its messages, with Back and its name
 /// floating over the top and the message box at the foot.
 struct ChatScreen: View {
@@ -19,6 +61,7 @@ struct ChatScreen: View {
     /// The first row said since the chat was last read, which the NEW line goes above.
     @State private var new = ChatNewLine()
     /// Another bot's chat, gone to from its name, where nothing above holds the way there.
+    @State private var phoneDestination: PhoneDestination?
     @State private var goingTo: Bot.ID?
     @Environment(\.openBot) private var openBot
     @Environment(\.isWide) private var isWide
@@ -32,7 +75,22 @@ struct ChatScreen: View {
     /// `InlinePage.pane`: a page may send only while its line is between the two.
     @State private var barBottom: CGFloat?
     @State private var boxTop: CGFloat?
-    @State private var menuTop: CGFloat?
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var flightPosition = FlightPlacement()
+
+    private func flightViewer(_ viewer: WatchFixture, chat: ChatModel, origin: String?) -> some View {
+        BrowserSample(fixture: viewer, theme: Theme(scheme), working: chat.isWorking,
+                      updatedAbove: flightPosition.updatedAbove) { stage, revision, fits in
+            guard let origin, !chat.isWorking else { return }
+            var placement = flightPosition
+            placement.receive(stage, revision: revision, origin: origin, fits: fits,
+                              stillPresent: chat.transcript.contains { $0.id == flightPosition.anchor })
+            if flightPosition != placement { flightPosition = placement }
+        }
+        .bubbleWidth().id(viewer.url)
+    }
+    #endif
+    @State private var routineChanges = RoutineChanges()
 
     init(roster: RosterModel, target: ChatTarget) {
         self.roster = roster
@@ -67,6 +125,12 @@ struct ChatScreen: View {
         /// they come, what was in sight is kept in place.
         var pagingFrom: Int?
         var reads = 0
+        /// Frame (in `ScrollPlace.space`) of the newest assistant message, so replies taller
+        /// than the viewport stop at their top instead of chasing the bottom edge.
+        var latestBot: (id: TranscriptItem.ID, minY: CGFloat, height: CGFloat)?
+        /// Set when a new assistant reply grows the scroll view before its row geometry arrives,
+        /// so the row's own callback can still pin it to the top if it is taller than the viewport.
+        var pendingPinBotID: TranscriptItem.ID?
     }
     @State private var scrollMemo = ScrollMemo()
     /// What keeps the chat where it was scrolled as its width changes.
@@ -75,11 +139,13 @@ struct ChatScreen: View {
     /// The chat whose end has been reached since it opened (by `ChatModel.viewID`): a scroll
     /// view that has just opened can say it is at the top before it gets to its end.
     @State private var landedIn: UUID?
+    @State private var isScrolledUp = false
 
     var body: some View {
         let theme = Theme(scheme)
         let chat = roster.chat(for: target)
-        // A regular chat has no face: its working mark is the dots alone.
+        let decision = PhoneNotifications.shared.pendingDecision
+        let destination = decision?.chatRow(in: chat, target: target)
         let look = target.bot.map { roster.look(for: $0) }
         let finds = isFinding ? findsIn(chat) : []
         Group {
@@ -87,35 +153,96 @@ struct ChatScreen: View {
                 VStack(alignment: .leading, spacing: 10) {
                     switch chat.phase {
                     case .loaded:
-                        let items = chat.items
+                        let items = chat.transcript
+                        #if DEBUG && targetEnvironment(simulator)
+                        let viewer = WatchFixture(roster: roster, target: target)
+                        let origin = viewer?.flightAgent == true ? WatchFixture.flightAnchor(in: items) : nil
+                        let flightAnchor = origin == nil ? nil : flightPosition.anchor.flatMap { anchor in
+                            items.contains { $0.id == anchor } ? anchor : nil
+                        } ?? origin
+                        #endif
                         let lines = chat.settledQuestions
                         // Each command's note after what the chat ended with when it ran; at the
                         // end when that is no longer shown.
                         let shownIDs = Set(items.map(\.id))
                         let placed = Dictionary(grouping: chat.notes.filter { $0.after.map(shownIDs.contains) ?? false }, by: { $0.after! })
                         let gone = chat.notes.filter { $0.after.map { !shownIDs.contains($0) } ?? false }
-                        ForEach(lines[nil] ?? []) { QuestionLine(asked: $0) }
+                        ForEach(lines[nil] ?? []) { QuestionLine(asked: $0).id("decision-\($0.id)") }
                         // Made while the chat was empty: before everything said since.
                         ForEach(chat.notes.filter { $0.after == nil }) { note(chat, $0) }
+                        let lastBotID = items.last(where: { if case .bot = $0 { return true }; return false })?.id
                         ForEach(items) { item in
                             if item.id == new.from { NewLine(size: 11) }
                             MessageRow(item: item, look: self.look(of: item, in: chat), color: bubble, target: target, roster: roster,
                                        hold: { if !HeldOffers($0, in: chat).isEmpty { held = $0 } }, react: { chat.react($0, to: $1, of: target, through: roster) }, open: open)
                                 .equatable()
                                 .keepsPlace(item.id, in: scrollPlace)
-                            ForEach(lines[item.id] ?? []) { QuestionLine(asked: $0) }
+                                .background {
+                                    if item.id == lastBotID {
+                                        Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .named(ScrollPlace.space)) } action: { frame in
+                                            scrollMemo.latestBot = (item.id, frame.minY, frame.height)
+                                            if scrollMemo.pendingPinBotID == item.id {
+                                                scrollMemo.pendingPinBotID = nil
+                                                if let room = scrollMemo.last?.room, frame.height > room - 24 {
+                                                    position.scrollTo(y: max(0, frame.minY - 16))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            #if DEBUG && targetEnvironment(simulator)
+                            if item.id == flightAnchor, let viewer {
+                                flightViewer(viewer, chat: chat, origin: origin)
+                            } else if viewer?.flightAgent == true, flightPosition.updatedAbove,
+                                      item.id == flightPosition.selectedAt {
+                                Label("Updated above", systemImage: "airplane")
+                                    .font(.footnote).foregroundStyle(theme.secondaryText)
+                                    .padding(.leading, 14)
+                            }
+                            if case .bot(2, _) = item, let fixture = SignInFixture(roster: roster, target: target) {
+                                SignInSample(fixture: fixture, theme: theme).id(fixture.url)
+                            }
+                            if let connections = roster.deviceConnections, connections.isSample, let session = target.bot?.chat?.liveID,
+                               case .user(let row, _) = item {
+                                DeviceReceipt(connections: connections, session: session, row: row, theme: theme)
+                            }
+                            #endif
+                            ForEach(lines[item.id] ?? []) { QuestionLine(asked: $0).id("decision-\($0.id)") }
                             ForEach(placed[item.id] ?? []) { note(chat, $0) }
                         }
                         ForEach(gone) { note(chat, $0) }
+                        if let bot = target.bot {
+                            GoalRow(bot: bot, roster: roster, chat: chat).id(chat.viewID)
+                        }
                         ForEach(chat.questions.open) { asked in
                             QuestionCard(asked: asked, target: target, chat: chat, gatewayName: roster.gatewayName ?? "the gateway", look: look)
                                 .bubbleWidth()
+                                .id("decision-\(asked.id)")
                         }
-                        if chat.isWaitingForWords {
-                            WorkingMark(look, status: chat.waitingStatus, work: chat.work)
-                                .padding(.top, 4)
+                        #if DEBUG && targetEnvironment(simulator)
+                        if flightAnchor == nil, let fixture = viewer {
+                            flightViewer(fixture, chat: chat, origin: origin)
                         }
-                        if let problem = chat.sendProblem {
+                        if let turn = chat.deviceTurn, turn.waiting, let bot = target.bot {
+                            DeviceQuestion(turn: turn, bot: bot.title, theme: theme).id(turn.id)
+                        }
+                        #endif
+                        if chat.browserWatch.isVisibleInChat || chat.browserWatch.mode == .fullScreen {
+                            BrowserWatchView(
+                                snapshot: chat.browserWatch.snapshot,
+                                actions: chat.browserWatch.viewActions,
+                                activity: chat.browserWatchActivity
+                            )
+                            .bubbleWidth()
+                        }
+                        if let progress = chat.progress, !chat.absorbsLiveBrowserNarration {
+                            WorkingMark(progress)
+                                .id(progress.began)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let bot = target.bot, chat.unsentSpace != nil {
+                            SpaceRecovery(roster: roster, bot: bot, chat: chat)
+                        } else if let problem = chat.sendProblem {
                             Text(problem)
                                 .font(.system(size: 14))
                                 .foregroundStyle(theme.secondaryText)
@@ -136,9 +263,6 @@ struct ChatScreen: View {
             // Under its bars, top and foot, as Apple's own apps blur what scrolls under glass:
             // named, since by default the foot has none.
             .scrollEdgeEffectStyle(.soft, for: .all)
-            // Not while a menu stands over the box: the foot's blur would reach up beside it
-            // as far as the menu goes.
-            .scrollEdgeEffectHidden(menuTop != nil, for: .bottom)
             .scrollPosition($position)
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Place.self) { geometry in
@@ -179,11 +303,14 @@ struct ChatScreen: View {
                     findJumps += 1
                     return
                 }
-                if (was.height != now.height || was.room != now.room), was.fromEnd < 80, now.fromEnd > 1 {
-                    position.scrollTo(edge: .bottom)
+                followBottomIfNeeded(was: was, now: now, in: chat)
+            }
+            .onScrollPhaseChange { _, phase in
+                if phase == .interacting {
+                    scrollPlace.letGo()
+                    scrollMemo.pendingPinBotID = nil
                 }
             }
-            .onScrollPhaseChange { _, phase in if phase == .interacting { scrollPlace.letGo() } }
             .onAppear {
                 scrollPlace.scroll = { if let y = $0 { position.scrollTo(y: y) } else { position.scrollTo(edge: .bottom) } }
                 scrollPlace.ids = { Set(chat.items.map(\.id)) }
@@ -209,6 +336,7 @@ struct ChatScreen: View {
             // Anything else that moves the chat comes before keeping its place.
             .onChange(of: chat.scrollCount) {
                 scrollMemo.pagingFrom = nil
+                scrollMemo.pendingPinBotID = nil
                 scrollPlace.letGo()
                 position.scrollTo(edge: .bottom)
             }
@@ -218,6 +346,31 @@ struct ChatScreen: View {
                 guard now.contains(where: { !before.contains($0) }) else { return }
                 scrollPlace.letGo()
                 withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) }
+            }
+            .revealPendingCard(target: target, chat: chat, roster: roster)
+            .revealDecision(destination) { row in
+                if isFinding { closeFind() }
+                scrollMemo.pagingFrom = nil
+                scrollPlace.letGo()
+                position.scrollTo(id: row, anchor: .center)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if isScrolledUp, !isFinding, chat.phase == .loaded {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .floating(in: Circle(), theme: theme, glass: true)
+                    }
+                    .buttonStyle(.plain)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
+                    .accessibilityLabel("Scroll to latest")
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 8)
+                }
             }
             // Older rows being read in above: just under the bot's name.
             .overlay(alignment: .top) {
@@ -256,13 +409,28 @@ struct ChatScreen: View {
                 }
             }
         }
-        .environment(\.chatClear, barBottom.flatMap { bottom in boxTop.map { min($0, menuTop ?? $0) }.flatMap { bottom < $0 ? bottom...$0 : nil } })
+        .environment(\.chatClear, barBottom.flatMap { bottom in boxTop.flatMap { bottom < $0 ? bottom...$0 : nil } })
         .overlay { state(chat, look, theme) }
         // The chat's own bars, top and foot: it begins below the one and ends above the other,
         // and scrolls under both into the system's scroll edge effect.
         .safeAreaBar(edge: .top, spacing: 0) {
             bar(look, chat, theme)
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(InlinePage.pane)).maxY } action: { barBottom = $0 }
+                .background {
+                    if !isWide {
+                        // Keep scrolled text clear of the name below the avatar.
+                        // The native scroll edge ends at the toolbar buttons.
+                        VStack(spacing: 0) {
+                            theme.canvas
+                            LinearGradient(colors: [theme.canvas, theme.canvas.opacity(0)],
+                                           startPoint: .top, endPoint: .bottom)
+                                .frame(height: ChatHeader.contentGap)
+                        }
+                        .padding(.bottom, -ChatHeader.contentGap)
+                        .ignoresSafeArea(edges: .top)
+                        .allowsHitTesting(false)
+                    }
+                }
                 .barBackdrop(.top)
         }
         .safeAreaBar(edge: .bottom, spacing: 0) {
@@ -285,8 +453,7 @@ struct ChatScreen: View {
                         }
                     )
                 } else if chat.phase == .loaded, !chat.cannotSend {
-                    Composer(target: target, chat: chat, roster: roster) { menuTop = $0 }
-                        .onDisappear { menuTop = nil }
+                    Composer(target: target, chat: chat, roster: roster)
                 }
             }
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(InlinePage.pane)).minY } action: { boxTop = $0 }
@@ -301,12 +468,27 @@ struct ChatScreen: View {
         // By the chat's own model, so a new chat made by its first message is not read again:
         // its screen stays as it was, the answer arriving in it.
         .task(id: chat.viewID) {
+            scrollMemo.latestBot = nil
+            scrollMemo.pendingPinBotID = nil
+            isScrolledUp = false
             // Opened at its latest page, however far back it was read last time.
             chat.showLatest()
             // Taken before its history is shown and counts as read.
             new.opened(target, in: chat, of: roster)
             await chat.load(target, from: roster)
             new.place(in: chat)
+        }
+        .task(id: roster.routineRevision(for: target.key)) {
+            if let bot = target.bot { await routineChanges.read(bot, in: roster, afterTurn: false) }
+        }
+        .modifier(ChatBrowserWatchBinding(chat: chat, target: target, roster: roster))
+        .onChange(of: chat.sendCount) {
+            guard let bot = target.bot else { return }
+            // Keep the receipt with this chat even if the person steps away.
+            Task {
+                await chat.settled()
+                await routineChanges.read(bot, in: roster, afterTurn: true)
+            }
         }
         // The history may be read in by another reading than that one.
         .onChange(of: chat.shows) { new.place(in: chat) }
@@ -323,10 +505,24 @@ struct ChatScreen: View {
         }
         // A bot's name in a message leads to its chat.
         .environment(\.openURL, OpenURLAction { url in
+            if url.scheme?.lowercased() == "hermie" {
+                guard target.bot != nil, let requested = PhoneDestination(url: url) else { return .discarded }
+                phoneDestination = requested
+                return .handled
+            }
             guard let id = Mentions.bot(of: url) else { return .systemAction }
             open(id)
             return .handled
         })
+        .sheet(item: $phoneDestination) { screen in
+            if let bot = target.bot {
+                PhoneSheet(destination: screen, roster: roster, bot: bot) { id in
+                    phoneDestination = nil
+                    open(id)
+                }
+            }
+        }
+        .onChange(of: roster.loadCount) { phoneDestination = nil }
         // Older messages read in may hold the first one said since it was read.
         .onChange(of: chat.items.first?.id) {
             new.olderShown(in: chat)
@@ -357,11 +553,19 @@ struct ChatScreen: View {
                 chat.focus()
             }
         }
+        // A routine draft returns from Details without requesting the keyboard.
+        .onChange(of: chat.draft.isEmpty) { _, empty in
+            if isFinding, !empty { closeFind() }
+        }
         // Asked for with a key (⌘F).
         .onChange(of: chat.findAsks) { openFind() }
         .onChange(of: chat.questions.clarifying != nil) { _, now in if now, isFinding { closeFind() } }
         .onChange(of: chat.phase) { _, now in if now != .loaded, isFinding { closeFind() } }
-        .onDisappear { chat.leave() }
+        .onDisappear {
+            if chat.browserWatch.mode != .fullScreen {
+                chat.leave()
+            }
+        }
     }
 
     /// Opens the bar for finding, over a chat that is showing: one still loading has
@@ -388,7 +592,7 @@ struct ChatScreen: View {
     /// Every find in what the chat has on screen, from the top down, in the words as each
     /// bubble shows them.
     private func findsIn(_ chat: ChatModel) -> [ChatFind.Match] {
-        ChatFind.matches(of: findQuery, in: chat.items.compactMap { item in
+        ChatFind.matches(of: findQuery, in: chat.transcript.compactMap { item in
             ChatFind.shownBlocks(of: item, in: chat).map { (item.id, mentioned($0, in: item)) }
         })
     }
@@ -404,9 +608,16 @@ struct ChatScreen: View {
         if let openBot { openBot(id) } else { goingTo = id }
     }
 
+    @ViewBuilder
     private func note(_ chat: ChatModel, _ note: ChatNote) -> some View {
-        NoteView(note: note, bot: target.speakerTitle) { chat.dismissNote(note.id) }
-            .bubbleWidth()
+        if let answer = chat.companionNotes[note.id] as? PhoneAnswer {
+            PhoneAnswerView(words: note.asked, answer: answer, color: bubble, sample: roster.deviceConnections?.phone?.sample == true)
+        } else if let operation = chat.deviceNotes[note.id] {
+            DeviceAnswer(operation: operation, color: bubble)
+        } else {
+            NoteView(note: note, bot: target.speakerTitle) { chat.dismissNote(note.id) }
+                .bubbleWidth()
+        }
     }
 
     /// A message's blocks with each handle that names a bot drawn as that bot. Only in a
@@ -422,7 +633,10 @@ struct ChatScreen: View {
     private func look(of item: TranscriptItem, in chat: ChatModel) -> RowLook {
         var look = RowLook()
         switch item {
-        case .date, .activity:
+        case .activity(let id, _):
+            if let transfers = chat.handoffs[id] { look.team = roster.activity(for: transfers) }
+            break
+        case .date:
             break
         case .notice(_, let notice):
             // A message to another bot coming back: said with that bot's name and face, by the
@@ -445,11 +659,18 @@ struct ChatScreen: View {
             // words as typed, whatever they say.
             if id >= 0 { look.parts = chat.parts(of: text) }
             if id == chat.sentAttachmentsRow { look.onItsWay = chat.sentAttachments }
-            look.words = id < 0 ? text : look.parts.words
+            let sent = id < 0 ? text : look.parts.words
+            if let bot = target.bot, let reference = ChatRequest.split(sent) {
+                look.reference = reference.request
+                look.referenceTitle = reference.request.title(for: bot, in: roster)
+                look.words = reference.body
+            } else {
+                look.words = isFinding ? sent : chat.replyActions.summary(sent) ?? sent
+            }
             // Bold, italics, code and links inside a line, as the Mac draws them, and a stored
             // message's handles as the bots they name.
             if let words = look.words, !words.isEmpty {
-                let styled = chat.styled[item.id] ?? Self.plain(words)
+                let styled = !isFinding && chat.replyActions.summary(sent) != nil ? Self.plain(words) : chat.styled[item.id] ?? Self.plain(words)
                 look.drawnWords = mentioned(styled, in: item).first?.text
                 // What is found, marked so it reads on the bubble's own colour.
                 if isFinding, let drawn = look.drawnWords {
@@ -475,10 +696,45 @@ struct ChatScreen: View {
         switch chat.phase {
         case .loading:
             if let look { BotAvatar(look, size: 44, isWorking: true) } else { ProgressView() }
+        #if DEBUG && targetEnvironment(simulator)
+        case .loaded where WatchFixture(roster: roster, target: target) != nil:
+            EmptyView()
+        #endif
         case .loaded where chat.items.isEmpty && !chat.isWorking && target.isDraft:
             DraftChatStart(roster: roster)
                 .padding(32)
-        case .loaded where chat.items.isEmpty && !chat.isWorking:
+        case .loaded where chat.offersStarterIdeas && target.bot?.starter != nil:
+            if let bot = target.bot, let starter = bot.starter, let look {
+                ScrollView {
+                    VStack(spacing: 10) {
+                        BotAvatar(look, size: 88)
+                        Text(verbatim: bot.title).font(.title2.bold())
+                        if !bot.description.isEmpty {
+                            Text(verbatim: bot.description).foregroundStyle(theme.secondaryText)
+                                .multilineTextAlignment(.center).font(.subheadline)
+                        }
+                        VStack(spacing: 4) {
+                            ForEach(starter.ideas, id: \.icon) { idea in
+                                Button { chat.suggest(idea.action, for: bot, in: roster) } label: {
+                                    HStack(spacing: 13) {
+                                        Image(systemName: idea.icon).frame(width: 22).foregroundStyle(theme.secondaryText)
+                                        Text(idea.label).multilineTextAlignment(.leading)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(minHeight: 48).contentShape(Rectangle())
+                                }
+                                .accessibilityHint("Fills in an editable message")
+                            }
+                        }
+                        .buttonStyle(.plain).padding(12).padding(.horizontal, 5)
+                        .background(theme.bubble, in: .rect(cornerRadius: 22)).padding(.top, 14)
+                    }
+                    .frame(maxWidth: 360).padding(24).frame(maxWidth: .infinity)
+                }
+                .defaultScrollAnchor(.center, for: .alignment)
+                .scrollDismissesKeyboard(.interactively)
+            }
+        case .loaded where chat.items.isEmpty && !chat.isWorking && chat.sendProblem == nil && chat.questions.open.isEmpty && chat.notes.isEmpty:
             VStack(spacing: 12) {
                 if let look { BotAvatar(look, size: 64) }
                 Text(verbatim: target.displayTitle)
@@ -506,6 +762,23 @@ struct ChatScreen: View {
         default:
             EmptyView()
         }
+    }
+
+    private func followBottomIfNeeded(was: Place, now: Place, in chat: ChatModel) {
+        let awayFromEnd = landedIn == chat.viewID && now.fromEnd > 140
+        if isScrolledUp != awayFromEnd { isScrolledUp = awayFromEnd }
+        guard was.height != now.height || was.room != now.room, was.fromEnd < 80, now.fromEnd > 1 else { return }
+        if now.height > was.height, let last = chat.transcript.last, case .bot = last {
+            if let bot = scrollMemo.latestBot, bot.id == last.id, bot.height > now.room - 24 {
+                scrollMemo.pendingPinBotID = nil
+                position.scrollTo(y: max(0, bot.minY - 16))
+                return
+            }
+            // Row geometry may be missing (new row) or stale (streaming row crossing the viewport
+            // threshold); re-check once its own geometry callback reports the updated height.
+            scrollMemo.pendingPinBotID = last.id
+        }
+        position.scrollTo(edge: .bottom)
     }
 
     private func bar(_ look: AvatarLook?, _ chat: ChatModel, _ theme: Theme) -> some View {

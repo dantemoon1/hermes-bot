@@ -74,6 +74,7 @@ struct HermesBotApp: App {
                         isBotsCompact: $isBotsCompact,
                         isChatsSidebarHidden: $isChatsSidebarHidden
                     )
+                        .modifier(MacHelper(roster: roster))
                         .task {
                             // For screenshots in development: HERMES_BOT_SHOW=details opens the
                             // details pane once things have loaded (=faces with its faces to pick),
@@ -135,7 +136,7 @@ struct HermesBotApp: App {
                     .disabled(roster.setupCoversWindow || roster.isMakingBot)
             }
             CommandGroup(after: .textEditing) {
-                // Again to close it.
+                // Again to close it, as in the reference.
                 Button("Search…") { panel = panel == .search ? nil : .search }
                     .keyboardShortcut("k")
                     .disabled(roster.setupCoversWindow || roster.isMakingBot)
@@ -258,6 +259,7 @@ struct MainWindow: View {
     @State private var menuProblem: (what: String, why: String)?
     /// The reaction picker open in the chat, if one is.
     @State private var reactionPicker: ReactionPickerTarget?
+    @State private var previews = SpacePreviews()
     @State private var modeSwitchWatch: Any?
     @State private var modeSwitchGate = ModeSwitchGate()
     @Environment(\.colorScheme) private var scheme
@@ -292,6 +294,7 @@ struct MainWindow: View {
                 // grey the bots' faces.
                 .allowsHitTesting(panel == nil)
                 .environment(\.isCovered, panel != nil)
+                .environment(\.spacesPresented, panel?.isSpaces == true)
                 .accessibilityHidden(panel != nil)
                 .coordinateSpace(name: appWindowSpace)
                 .onKeyPress(.escape, phases: .down) { _ in
@@ -311,10 +314,14 @@ struct MainWindow: View {
                             Color.black.opacity(scheme == .dark ? 0.5 : 0.2)
                                 .onTapGesture { if !roster.isMakingBot { self.panel = nil } }
                             switch panel {
+                            case .spaces(let initial, let opening):
+                                SpacesPanel(roster: roster, previews: previews, initial: initial,
+                                            close: { self.panel = nil })
+                                    .id(opening)
                             case .settings: SettingsView(roster: roster) { self.panel = nil }
                             case .shortcuts: ShortcutsView { self.panel = nil }
                             // Closes itself only: by the time a bot is made, another panel may be up.
-                            case .newBot: NewBotView(roster: roster) { if self.panel == .newBot { self.panel = nil } }
+                            case .newBot: NewBotView(roster: roster) { if self.panel == .newBot { self.panel = nil } }.id(roster.loadCount)
                             case .newGroup: NewGroupView(roster: roster) { if self.panel == .newGroup { self.panel = nil } }
                             case .search:
                                 SearchView(roster: roster, showsDetails: showsDetails) { item in
@@ -349,6 +356,7 @@ struct MainWindow: View {
                         .transition(.opacity)
                     }
                 }
+                .environment(\.openSpaces, OpenSpaces(panel: $panel))
                 .animation(.easeOut(duration: 0.15), value: panel)
                 .onChange(of: panel) { _, now in
                     if now != nil { reactionPicker = nil }
@@ -357,7 +365,7 @@ struct MainWindow: View {
                         searchOpens += 1
                         // The composer would keep the caret, and the keys, behind the panel.
                         NSApp.keyWindow?.makeFirstResponder(nil)
-                    case .settings, .shortcuts:
+                    case .settings, .shortcuts, .spaces:
                         NSApp.keyWindow?.makeFirstResponder(nil)
                     case .newBot, .newGroup:
                         break
@@ -365,6 +373,12 @@ struct MainWindow: View {
                         // However the panel closed, back to typing in the chat that is showing.
                         if let target = roster.currentTarget { roster.chat(for: target).focus() }
                     }
+                }
+                .onChange(of: panel?.isSpaces == true) { look() }
+                .onChange(of: roster.loadCount) {
+                    previews.clear()
+                    CardCalendar.shared.reset()
+                    if panel?.isSpaces == true { panel = nil }
                 }
                 .onChange(of: roster.appMode) {
                     reactionPicker = nil
@@ -408,8 +422,8 @@ struct MainWindow: View {
                     if let modeSwitchWatch { NSEvent.removeMonitor(modeSwitchWatch) }
                     modeSwitchWatch = nil
                 }
-                // The other way to search, and the ways between bots, kept off
-                // the menus. Not there at all under a panel, so
+                // The reference's other way to search, and its ways between bots, kept off
+                // the menus as the reference keeps them. Not there at all under a panel, so
                 // its fields have the keys (⌥↑ moves the caret there).
                 .background { if panel == nil && !roster.setupCoversWindow { keys } }
         }
@@ -492,7 +506,7 @@ struct MainWindow: View {
     private func look() {
         Task { @MainActor in
             let was = roster.isLookedAt
-            roster.isLookedAt = NSApp.isActive && NSApp.windows.contains { $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized }
+            roster.isLookedAt = panel?.isSpaces != true && NSApp.isActive && NSApp.windows.contains { $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized }
             if roster.isLookedAt, !was { roster.cameToFront() }
         }
     }
@@ -641,7 +655,7 @@ struct MainWindow: View {
                         .accessibilityLabel("\(target.displayTitle), details")
                         .help("Details")
                         .padding(.top, 10)
-                        .padding(.horizontal, hidesChatsSidebar ? 172 : 24)
+                        .padding(.horizontal, hidesChatsSidebar ? (roster.connectionIssue == nil ? 172 : 212) : 24)
                     }
                 }
                 if hidesChatsSidebar {
@@ -654,6 +668,9 @@ struct MainWindow: View {
                                         .allowsHitTesting(false)
                                 }
                             }
+                        if panel == nil, roster.connectionIssue != nil {
+                            ConnectionStatus(roster: roster, compact: true)
+                        }
                         RoundButton(symbol: "square.and.pencil", label: "New Chat") {
                             roster.startNewRegularChat()
                         }
@@ -767,7 +784,8 @@ struct MainWindow: View {
 struct BotPill: View {
     let bot: Bot
     let look: AvatarLook
-    /// Under the pointer it lightens and opens out to show where it leads.
+    /// Under the pointer it lightens and opens out to show where it leads, as the
+    /// reference's does.
     var isHovered = false
     @Environment(\.colorScheme) private var scheme
 
@@ -834,6 +852,12 @@ enum Panel: Equatable {
     case newGroup
     case search
     case shortcuts
+    case spaces(SpacePanel?, UUID = UUID())
+
+    var isSpaces: Bool {
+        if case .spaces = self { return true }
+        return false
+    }
 }
 
 /// 1pt hairline between the sidebar and chat that can be dragged or double-clicked to

@@ -1,4 +1,11 @@
+import CryptoKit
 import Foundation
+import os
+
+struct PrivateRoute: Sendable, Equatable {
+    let socket: UUID
+    let installation: String?
+}
 
 /// Something the gateway told us without being asked: a streamed reply, a status change.
 public struct GatewayEvent: Sendable, Equatable {
@@ -9,6 +16,7 @@ public struct GatewayEvent: Sendable, Equatable {
     /// Set when this is not an event but a request from the gateway that waits for the app's
     /// answer (`type` is then its method and `payload` its params): the id to answer it by.
     public let requestID: JSONValue?
+    var privateRoute: PrivateRoute?
 
     public init(type: String, payload: JSONValue, sessionID: String? = nil, requestID: JSONValue? = nil) {
         self.type = type
@@ -49,6 +57,33 @@ public actor GatewayClient {
     /// is not opened.
     private var opens = 0
     private var socket: URLSessionWebSocketTask?
+    private var checkingSocket: Task<Void, Never>?
+
+    /// A socket can survive suspension without its route. One ping, only on
+    /// return or a path change. Any incoming traffic proves the route works.
+    public func checkAfterIdle() {
+        guard let socket, checkingSocket == nil else { return }
+        checkingSocket = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(7)) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.checkExpired(socket)
+        }
+        socket.sendPing { [weak self, weak socket] error in
+            guard error == nil, let socket else { return }
+            Task { await self?.answered(socket) }
+        }
+    }
+
+    private func checkExpired(_ task: URLSessionWebSocketTask) {
+        guard !Task.isCancelled, socket === task, checkingSocket != nil else { return }
+        ended(task, .connectionLost("Hermes didn’t answer."))
+    }
+
+    private func answered(_ task: URLSessionWebSocketTask) {
+        guard socket === task else { return }
+        checkingSocket?.cancel()
+        checkingSocket = nil
+    }
     /// The gateway said in its greeting that its newer session authority handles chats on
     /// this connection. That route wants some requests shaped differently.
     public private(set) var usesSessionAuthority = false
@@ -62,17 +97,177 @@ public actor GatewayClient {
     var listingsCount = 0
     /// The gateway's own id for its install, as its last list of bots gave it (the same as
     /// `/api/status` gives). Nil from a Hermes that gives none.
-    public internal(set) var installID: String?
+    public internal(set) var installID: String? {
+        didSet { installationSocket = sockets }
+    }
+    private var installationSocket = 0
+    private var socketIdentity = UUID()
+    var privateRoute: PrivateRoute { .init(socket: socketIdentity, installation: installID) }
+
+    func permitsPrivateRequest(_ route: PrivateRoute?) async -> Bool {
+        guard await connectionIsTrusted(), usesSessionAuthority, route == privateRoute, isConnected else { return false }
+        if case .signedIn(let session) = credential {
+            let login = await session.latest
+            guard session.endpoint == endpoint, !login.userID.isEmpty,
+                  login.userID == socketLogin?.user, login.provider == socketLogin?.provider else { return false }
+        }
+        return isConnected && usesSessionAuthority && route == privateRoute
+    }
     /// Whether it has listed its bots to this client, so `installID` is its word.
-    var installIsKnown = false
+    public internal(set) var installIsKnown = false
     /// Told the bots of each such answer as it is noted (`hearBotListings`).
     var listingHeard: (@Sendable (Int, Set<String>) -> Void)?
     /// Counts sockets opened, so what was found out on one is not kept for the next.
     private(set) var sockets = 0
+    private var socketLogin: (provider: String, user: String)?
     private var awaitingGreeting: [CheckedContinuation<Void, Never>] = []
     /// Why the last socket ended, so a request made after a failed connect says what went wrong.
     private var lastFailure: GatewayError?
+    public func macAccessKey() async -> String? {
+        if case .signedIn(let session) = credential {
+            let generation = sockets
+            let login = await session.latest
+            guard isConnected, generation == sockets, login.provider == socketLogin?.provider,
+                  login.userID == socketLogin?.user else { return nil }
+        }
+        #if os(macOS)
+        if case .tickets(let helper) = credential, let local = helper as? LocalHermes {
+            // "This Mac" uses one-shot tickets and the port may change after a restart.
+            let key = ["local-tickets", local.executablePath, installID ?? ""]
+            guard let bytes = try? JSONEncoder().encode(key) else { return nil }
+            return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+        #endif
+        guard let identity = await deviceIdentity(), identity.trusted else { return nil }
+        return identity.key
+    }
+
+    private var isLoopbackMac: Bool {
+        ["127.0.0.1", "localhost", "::1", "[::1]"].contains(endpoint.baseURL.host?.lowercased() ?? "")
+    }
+    var macTurns: [String: (session: String, profile: String, tool: MacTool, calls: Set<UUID>)] = [:]
+    private var macJobs: [UUID: Task<Void, Never>] = [:]
+    public func expireMacTool(_ id: String) {
+        guard let old = macTurns.removeValue(forKey: id) else { return }
+        for call in old.calls { macJobs.removeValue(forKey: call)?.cancel() }
+    }
+
+    var phoneTurns: [String: (session: String, profile: String, tool: PhoneTool, calls: Set<UUID>)] = [:]
+    private var phoneJobs: [UUID: Task<Void, Never>] = [:]
+    private let beforeOpenChatLock = OSAllocatedUnfairLock<(@Sendable (GatewayClient, String, String) async -> Void)?>(initialState: nil)
+    /// Runs synchronously before any `openChat` sends `session.resume`, so preserved phone-tool
+    /// grants are always restored before the gateway sees this viewer reattach.
+    nonisolated public func setBeforeOpenChat(_ hook: (@Sendable (GatewayClient, String, String) async -> Void)?) {
+        beforeOpenChatLock.withLock { $0 = hook }
+    }
+    func runBeforeOpenChat(session: String, profile: String) async {
+        let hook = beforeOpenChatLock.withLock { $0 }
+        await hook?(self, session, profile)
+    }
+    public func registerPhoneTool(_ tool: PhoneTool, session: String, profile: String) {
+        let calls = phoneTurns[tool.id]?.calls ?? []
+        phoneTurns[tool.id] = (session, profile, tool, calls)
+    }
+    public func expirePhoneTool(_ id: String) {
+        guard let old = phoneTurns.removeValue(forKey: id) else { return }
+        for call in old.calls { phoneJobs.removeValue(forKey: call)?.cancel() }
+    }
+
+    public func expireDeviceRead(_ id: String) { deviceReads[id] = nil }
+
     private var nextID = 0
+    var deviceReads: [String: (session: String, profile: String, read: DeviceRead)] = [:]
+
+    /// Scope local settings without exposing a token to the device store.
+    public func deviceIdentity() async -> (key: String, account: String, trusted: Bool)? {
+        let account: String, scope: [String]
+        switch credential {
+        case .tickets: return nil
+        case .token(let token):
+            guard !token.isEmpty else { return nil }
+            account = "Token account"
+            // Token is a server secret, so scoping by installID + token safely bridges
+            // LAN and Tailscale addresses for the same gateway without allowing spoofing.
+            let server: [String] = if let installID, !installID.isEmpty {
+                ["install", installID]
+            } else {
+                ["endpoint", endpoint.baseURL.absoluteString]
+            }
+            scope = server + ["token", token]
+        case .signedIn(let session):
+            let login = await session.latest
+            guard !login.userID.isEmpty else { return nil }
+            account = login.userID
+            // Signed-in accounts share no per-server secret in the key, so pin to the
+            // server's origin as well as installID to prevent cross-server installID spoofing.
+            scope = [endpoint.baseURL.absoluteString, installID ?? "", "login", login.provider, login.userID]
+        }
+        guard let data = try? JSONEncoder().encode(scope) else { return nil }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return (digest, account, await connectionIsTrusted())
+    }
+
+    /// URL-independent scope for navigation-only Live Activity routes (`WorkRoute`).
+    /// Unlike `deviceIdentity()`, this omits the server origin for signed-in accounts and
+    /// does not require session authority so LAN ↔ Tailscale failover preserves active
+    /// Live Activities on both current and older gateways. Never use this key to authorize
+    /// permissions, Mac access, or wallet operations.
+    public func liveActivityIdentity(knownInstall: String? = nil) async -> String? {
+        let resolved = knownInstall ?? (installIsKnown ? installID : nil)
+        guard let resolved, !resolved.isEmpty else { return nil }
+        let scope: [String]
+        switch credential {
+        case .tickets:
+            scope = ["live-work", "install", resolved, "tickets"]
+        case .token(let token):
+            guard !token.isEmpty else { return nil }
+            scope = ["live-work", "install", resolved, "token", token]
+        case .signedIn(let session):
+            let login = await session.latest
+            guard !login.userID.isEmpty else { return nil }
+            if usesSessionAuthority {
+                let generation = sockets
+                guard isConnected, generation == sockets,
+                      login.provider == socketLogin?.provider, login.userID == socketLogin?.user else { return nil }
+            }
+            scope = ["live-work", "install", resolved, "login", login.provider, login.userID]
+        }
+        guard let data = try? JSONEncoder().encode(scope) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Whether this connection may carry Mac access, the wallet and device reads: the same
+    /// rule as for sending the token (`GatewayProbe.mayCarryToken`), asked again each time.
+    public func connectionIsTrusted() async -> Bool {
+        await GatewayProbe.mayCarryToken(to: endpoint)
+    }
+
+    /// Pin wallet operations to the installation and account that opened this socket.
+    /// A later HTTP renewal can change the signed-in session's account.
+    func walletIdentity(on generation: Int, profile: String) async throws -> String {
+        guard await connectionIsTrusted(), isConnected, sockets == generation, usesSessionAuthority
+        else { throw WalletError.unavailable }
+        if installationSocket != generation { _ = try await listBots() }
+        guard let installation = installID else { throw WalletError.unavailable }
+        let key: String?
+        switch credential {
+        case .tickets:
+            guard isLoopbackMac else { throw WalletError.unavailable }
+            key = await macAccessKey()
+        case .token, .signedIn:
+            key = await deviceIdentity()?.key
+            if case .signedIn(let session) = credential {
+                let login = await session.latest
+                guard session.endpoint == endpoint, login.provider == socketLogin?.provider,
+                      login.userID == socketLogin?.user else { throw WalletError.unavailable }
+            }
+        }
+        guard let key, installation == installID, installationSocket == generation,
+              isConnected, sockets == generation, usesSessionAuthority,
+              listingsHeard.last?.names.contains(profile) == true else { throw WalletError.unavailable }
+        return key
+    }
+
     /// Whoever owns this connection puts the bots' questions to the person, so the gateway is
     /// told this app answers requests (`answerQuestions()`).
     private var answersQuestions = false
@@ -145,7 +340,7 @@ public actor GatewayClient {
             let fetching = Task { [weak self] in
                 do {
                     let ticket = try await signedIn.socketTicket()
-                    await self?.opened(thisOpen, with: .query(ticket))
+                    await self?.opened(thisOpen, with: .query(ticket.ticket, ticket.provider, ticket.userID))
                 } catch {
                     // A session that can no longer be renewed is a refusal, not a lost line;
                     // and why else no pass was had is kept, to be said.
@@ -172,11 +367,11 @@ public actor GatewayClient {
         /// Hermes on the same Mac takes it as a second protocol name beside its own.
         case protocolName(String)
         /// A signed-in session's goes in the address, where it works once.
-        case query(String)
+        case query(String, String, String)
     }
 
     /// Said when nothing was sent because the address is no longer a private one.
-    public static let notPrivate = "This server's address now leads out onto the internet and isn't encrypted, so nothing was sent to it."
+    public static let notPrivate = "This server isn't set up for a secure connection, so nothing was sent. Set up Tailscale or HTTPS on it."
 
     private func opened(_ thisOpen: Int, with pass: Pass?, failing: GatewayError = .connectionLost("No pass")) {
         // Disconnected while the pass was being fetched: that socket is not wanted.
@@ -192,7 +387,8 @@ public actor GatewayClient {
         switch pass {
         case .protocolName(let ticket):
             open(session.webSocketTask(with: endpoint.webSocketURL(), protocols: ["hermes-gateway-v1", "hermes-gateway-ticket." + ticket]))
-        case .query(let ticket):
+        case .query(let ticket, let provider, let user):
+            socketLogin = (provider, user)
             open(session.webSocketTask(with: endpoint.webSocketURL(ticket: ticket)))
         }
     }
@@ -213,6 +409,7 @@ public actor GatewayClient {
         isGreeted = false
         settingsPerBot = nil
         sockets += 1
+        socketIdentity = UUID()
         task.resume()
         Task { [weak self] in
             do {
@@ -274,12 +471,23 @@ public actor GatewayClient {
         try await sendRequest(method, params, timeout: timeout)
     }
 
+    private func requestTimedOut(_ id: Int, method: String, on task: URLSessionWebSocketTask) {
+        fail(id, GatewayError.timedOut(method: method))
+        if socket === task { checkAfterIdle() }
+    }
+
     private func sendRequest(
         _ method: String,
         _ params: JSONValue,
         timeout: Duration
     ) async throws -> JSONValue {
         try Task.checkCancellation()
+        if method == "session.resume",
+           let sessionID = params["session_id"]?.stringValue,
+           let profile = params["profile"]?.stringValue {
+            await runBeforeOpenChat(session: sessionID, profile: profile)
+            try Task.checkCancellation()
+        }
         guard let socket else { throw lastFailure ?? .notConnected }
         nextID += 1
         let id = nextID
@@ -292,7 +500,7 @@ public actor GatewayClient {
         let timer = Task { [weak self] in
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }
-            await self?.fail(id, GatewayError.timedOut(method: method))
+            await self?.requestTimedOut(id, method: method, on: socket)
         }
         defer { timer.cancel() }
 
@@ -339,9 +547,10 @@ public actor GatewayClient {
         listeners[id] = nil
     }
 
-    private func handle(_ message: URLSessionWebSocketTask.Message, from task: URLSessionWebSocketTask) {
+    private func handle(_ message: URLSessionWebSocketTask.Message, from task: URLSessionWebSocketTask) async {
         // A frame still queued from a socket we have left must not reach its replacement.
         guard socket === task else { return }
+        answered(task)
         let data: Data
         switch message {
         case .string(let text): data = Data(text.utf8)
@@ -366,15 +575,119 @@ public actor GatewayClient {
                   frame["result"] == nil, frame["error"] == nil {
             // A request from the gateway, waiting on an answer from us.
             let params = frame["params"] ?? .object([:])
-            switch IncomingRequest.read(method: method, id: id, params: params, declinesNotShown: declinesCount) {
+            if method == "plugin.request", params["plugin"] == .string("hermie-device"), params["name"] == .string("mac") {
+                guard let body = params["payload"], let key = body["id"]?.stringValue,
+                      let turn = macTurns[key], turn.session == params["session_id"]?.stringValue,
+                      turn.profile == body["profile"]?.stringValue else {
+                    return send(.error(code: 4404, message: "No matching turn."), to: id, on: task)
+                }
+                guard let raw = body["call"]?.stringValue, let call = UUID(uuidString: raw),
+                      let source = body["source"]?.stringValue,
+                      !turn.calls.contains(call), macJobs[call] == nil, turn.calls.count < 256 else {
+                    return send(.result(.object(["ok": .bool(false)])), to: id, on: task)
+                }
+                let request = MacToolRequest(
+                    source: source,
+                    query: body["query"]?.stringValue ?? "",
+                    start: body["start"]?.stringValue,
+                    end: body["end"]?.stringValue,
+                    limit: body["limit"]?.intValue,
+                    filter: body["filter"]?.stringValue,
+                    cwd: body["cwd"]?.stringValue,
+                    timeout: body["timeout"]?.intValue,
+                    action: body["action"]?.stringValue,
+                    payload: body["payload"],
+                    call: call
+                )
+                macTurns[key]?.calls.insert(call)
+                macJobs[call] = Task {
+                    defer { macJobs[call] = nil }
+                    let answer = await turn.tool.execute(request)
+                    guard socket === task else { return }
+                    guard macTurns[key] != nil, !Task.isCancelled, let answer,
+                          answer.utf8.count <= MacTool.maxAnswerBytes else {
+                        return send(.result(.object(["ok": .bool(false)])), to: id, on: task)
+                    }
+                    send(.result(.object(["ok": .bool(true), "value": .object([
+                        "call": .string(raw), "answer": .string(answer)
+                    ])])), to: id, on: task)
+                }
+                return
+            }
+            if method == "plugin.request", params["plugin"] == .string("hermie-device"), params["name"] == .string("phone") {
+                guard let body = params["payload"], let key = body["id"]?.stringValue,
+                      let turn = phoneTurns[key], turn.session == params["session_id"]?.stringValue,
+                      turn.profile == body["profile"]?.stringValue else {
+                    return send(.error(code: 4404, message: "No matching turn."), to: id, on: task)
+                }
+                guard let raw = body["call"]?.stringValue, let call = UUID(uuidString: raw),
+                      let source = body["source"]?.stringValue,
+                      !turn.calls.contains(call), phoneJobs[call] == nil, turn.calls.count < 256 else {
+                    return send(.result(.object(["ok": .bool(false)])), to: id, on: task)
+                }
+                let request = PhoneToolRequest(
+                    source: source,
+                    query: body["query"]?.stringValue ?? "",
+                    start: body["start"]?.stringValue,
+                    end: body["end"]?.stringValue,
+                    limit: body["limit"]?.intValue,
+                    filter: body["filter"]?.stringValue,
+                    action: body["action"]?.stringValue,
+                    payload: body["payload"],
+                    call: call
+                )
+                phoneTurns[key]?.calls.insert(call)
+                phoneJobs[call] = Task {
+                    defer { phoneJobs[call] = nil }
+                    let answer = await turn.tool.execute(request)
+                    guard socket === task else { return }
+                    guard phoneTurns[key] != nil, !Task.isCancelled, let answer,
+                          answer.utf8.count <= PhoneTool.maxAnswerBytes else {
+                        return send(.result(.object(["ok": .bool(false)])), to: id, on: task)
+                    }
+                    send(.result(.object(["ok": .bool(true), "value": .object([
+                        "call": .string(raw), "answer": .string(answer)
+                    ])])), to: id, on: task)
+                }
+                return
+            }
+            if method == "plugin.request", params["plugin"] == .string("hermie-device"), params["name"] == .string("read") {
+                guard let key = params["payload"]?["id"]?.stringValue,
+                      let pending = deviceReads[key], pending.session == params["session_id"]?.stringValue,
+                      pending.profile == params["payload"]?["profile"]?.stringValue,
+                      pending.read.policy == params["payload"]?["policy"] else {
+                    return send(.error(code: 4404, message: "No matching request."), to: id, on: task)
+                }
+                deviceReads[key] = nil
+                Task {
+                    let answer = await pending.read.take()
+                    guard socket === task else { return }
+                    guard let answer, !answer.isEmpty, answer.utf8.count <= 4096 else {
+                        return send(.result(.object(["ok": .bool(false)])), to: id, on: task)
+                    }
+                    send(.result(.object(["ok": .bool(true), "value": .object([
+                        "id": .string(key), "answer": .string(answer)
+                    ])])), to: id, on: task)
+                }
+                return
+            }
+            switch IncomingRequest.read(method: method, id: id, params: params, declinesNotShown: declinesCount, authority: usesSessionAuthority) {
+            case .leaveOpen: return
             case .reply(let reply):
                 send(reply, to: id, on: task)
             case .ask(let question):
+                let route = privateRoute
+                if question.isPrivateRequest {
+                    guard await permitsPrivateRequest(route), socket === task else {
+                        return send(.error(code: IncomingRequest.notShownCode, message: "Private request unavailable."), to: id, on: task)
+                    }
+                }
                 // Nobody here to put it to: said at once, rather than left to its deadline.
                 guard answersQuestions, !listeners.isEmpty else {
-                    return send(.error(code: -32603, message: "Nothing in Hermie can show this question now."), to: id, on: task)
+                    return send(.error(code: question.declineCode, message: "Nothing in Hermie can show this question now."), to: id, on: task)
                 }
-                let event = GatewayEvent(type: method, payload: params, sessionID: question.sessionID, requestID: id)
+                var event = GatewayEvent(type: method, payload: params, sessionID: question.sessionID, requestID: id)
+                if question.isPrivateRequest { event.privateRoute = route }
                 for listener in listeners.values { listener.yield(event) }
             }
         } else if frame["method"] == nil, frame["result"] != nil || (frame["error"] ?? .null) != .null,
@@ -412,12 +725,43 @@ public actor GatewayClient {
         advertising = Task { [weak self] in
             guard let self else { return }
             do {
-                let said = try await self.request("client.capabilities", .object(["server_requests": .bool(true)]), timeout: timeout)
+                let said = try await self.declareCapabilities(on: onSocket, timeout: timeout)
                 await self.advertised(said, on: onSocket)
             } catch {
                 await self.advertised(nil, on: onSocket, unknown: (error as? GatewayError).map { if case .unsupported = $0 { true } else { false } } ?? false)
             }
         }
+    }
+
+    /// The label the session authority stamps on each admission. `version` names what this
+    /// build renders. The hermie-device plugin reads `cards-1` for the original
+    /// formats, `actions-1` for calendar and reservations, `orders-1` for checkout and
+    /// `wallet-1` for saved card and shipping forms.
+    /// A self-declared label: it selects guidance and grants nothing.
+    #if os(iOS)
+    private static let deviceTag = "dev-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+    private static let formats = "cards-1+actions-1+orders-1+wallet-1+phone-1+\(deviceTag)"
+    #else
+    private static let formats = "cards-1+actions-1+orders-1+wallet-1"
+    #endif
+    static let clientLabel: JSONValue = .object(["name": .string("hermie"), "version": .string(formats)])
+
+    private func declareCapabilities(on onSocket: Int, timeout: Duration) async throws -> JSONValue {
+        guard sockets == onSocket else { throw CancellationError() }
+        // A shared chat can switch clients between turns. The authority stamps
+        // each admission with its submitting client. Leave out kind, which can
+        // also change how the gateway handles staged attachments.
+        if usesSessionAuthority {
+            do {
+                return try await request("client.capabilities", .object([
+                    "server_requests": .bool(true), "client": Self.clientLabel
+                ]), timeout: timeout)
+            } catch GatewayError.rejected {
+                // Older authorities can reject unknown fields. Preserve approvals.
+                guard sockets == onSocket else { throw CancellationError() }
+            }
+        }
+        return try await request("client.capabilities", .object(["server_requests": .bool(true)]), timeout: timeout)
     }
 
     /// What came of saying it on socket number `onSocket`; nothing, if another socket has
@@ -434,15 +778,15 @@ public actor GatewayClient {
         declinesNotShown = result?["declines_not_shown"] == .bool(true)
     }
 
-    /// Whether a window's request is declined as not shown here: only on the older route,
-    /// whose requests wait for every window to decline. The session authority settles a
-    /// request on the first answer or error of any kind.
+    /// Keep the negotiated legacy behavior for window-specific requests.
+    /// Vault requests have separate rules, including on session resume.
     private var declinesCount: Bool { declinesNotShown && !usesSessionAuthority }
 
     /// The questions waiting in a chat's snapshot (`session.resume`), each read once: one
     /// that is not put to the person is answered now, as it would have been had it come live,
     /// and the rest are returned to be shown. An entry that names no chat is taken as this one's.
-    func takeWaiting(in snapshot: JSONValue, sessionID: String) -> [BotQuestion] {
+    func takeWaiting(in snapshot: JSONValue, sessionID: String) async -> [BotQuestion] {
+        let route = privateRoute
         var found: [BotQuestion] = []
         if case .array(let open)? = snapshot["open_requests"] {
             for entry in open {
@@ -452,8 +796,19 @@ public actor GatewayClient {
                     fields["session_id"] = .string(sessionID)
                     params = .object(fields)
                 }
-                switch IncomingRequest.read(method: method, id: id, params: params, declinesNotShown: declinesCount) {
-                case .ask(let question): found.append(question)
+                switch IncomingRequest.read(method: method, id: id, params: params, declinesNotShown: declinesCount, authority: usesSessionAuthority) {
+                case .leaveOpen: continue
+                case .ask(var question):
+                    if question.isPrivateRequest {
+                        guard question.sessionID == sessionID, await permitsPrivateRequest(route) else {
+                            if let socket, privateRoute == route {
+                                send(.error(code: question.declineCode, message: "Private request unavailable."), to: id, on: socket)
+                            }
+                            continue
+                        }
+                        question.privateRoute = route
+                    }
+                    found.append(question)
                 case .reply(let reply): if let socket { send(reply, to: id, on: socket) }
                 }
             }
@@ -478,7 +833,8 @@ public actor GatewayClient {
     /// session authority's prompt is not a request and cannot be refused; it waits its own.
     public func decline(_ question: BotQuestion) {
         guard case .request(let id) = question.route, let socket else { return }
-        send(.error(code: -32603, message: "Nothing in Hermie can show this question now."), to: id, on: socket)
+        guard !question.isPrivateRequest || question.privateRoute == privateRoute else { return }
+        send(.error(code: question.declineCode, message: "Nothing in Hermie can show this question now."), to: id, on: socket)
     }
 
     /// Waits until the gateway has been told this app answers requests, so a chat opened
@@ -546,7 +902,11 @@ public actor GatewayClient {
     /// The socket is gone: nothing sent on it will be answered.
     private func ended(_ task: URLSessionWebSocketTask, _ reason: GatewayError) {
         guard socket === task else { return }
+        answered(task)
         socket = nil
+        for id in Array(macTurns.keys) { expireMacTool(id) }
+        for id in Array(phoneTurns.keys) { expirePhoneTool(id) }
+        deviceReads.removeAll()
         lastFailure = reason == .notConnected ? nil : reason
         task.cancel(with: .goingAway, reason: nil)
         for waiting in pending.values { waiting.continuation.resume(throwing: reason) }
@@ -565,7 +925,14 @@ public actor GatewayClient {
             // minute: one not taken (used, run out, or lost when the gateway restarted)
             // says nothing about the sign-in. Another is fetched at the next try.
             if case .signedIn = credential { return .connectionLost("Pass not taken") }
-            return .unauthorized(gatewayUsesSignIn: await gatewayUsesSignIn())
+            // Confirm via /api/status that a gateway actually answered (and didn't drop out
+            // behind a restarting proxy/container). A 5xx or dead status endpoint means the
+            // handshake 401/403 was transient, not a confirmed token refusal.
+            switch await probeStatusForAuth() {
+            case .reachable(let usesSignIn): return .unauthorized(gatewayUsesSignIn: usesSignIn)
+            case .authRefused: return .unauthorized(gatewayUsesSignIn: false)
+            case .unreachable: return .connectionLost("HTTP \(status)")
+            }
         }
         let error = error as NSError
         return .connectionLost("\(error.domain) \(error.code)")
@@ -805,14 +1172,24 @@ public actor GatewayClient {
             if case .signedIn = credential {
                 throw GatewayError.rejected(code: 403, message: errorDetail() ?? "The gateway turned the request away.")
             }
-            let usesSignIn = await gatewayUsesSignIn()
+            let probe = await probeStatusForAuth()
             try Task.checkCancellation()
-            throw GatewayError.unauthorized(gatewayUsesSignIn: usesSignIn)
+            switch probe {
+            case .reachable(let usesSignIn): throw GatewayError.unauthorized(gatewayUsesSignIn: usesSignIn)
+            case .authRefused: throw GatewayError.unauthorized(gatewayUsesSignIn: false)
+            case .unreachable: throw GatewayError.connectionLost("HTTP \(statusCode)")
+            }
         case 400, 409, 422, 503:
             throw GatewayError.rejected(code: statusCode, message: errorDetail() ?? "HTTP \(statusCode)")
         default:
             throw GatewayError.connectionLost("HTTP \(statusCode)")
         }
+    }
+
+    /// A fresh, credential-free request to the exact Webapp address. The chat
+    /// socket may predate a network change and is deliberately left alone.
+    public func checkReachability() async -> GatewayReachability {
+        await GatewayReachability.check(endpoint, expectedID: installID)
     }
 
     /// The Hermes version the gateway says it runs, from its open status page, which needs
@@ -839,17 +1216,34 @@ public actor GatewayClient {
         return (major, minor, patch) >= (0, 21, 6)
     }
 
-    private func gatewayUsesSignIn() async -> Bool {
+    private enum StatusAuthProbe {
+        case reachable(usesSignIn: Bool)
+        case authRefused
+        case unreachable
+    }
+
+    private func probeStatusForAuth() async -> StatusAuthProbe {
         var request = URLRequest(url: endpoint.url(path: "/api/status"))
         request.timeoutInterval = 5
-        guard let (data, _) = try? await session.data(for: request),
-              let status = try? JSONDecoder().decode(JSONValue.self, from: data)
-        else { return false }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse
+        else { return .unreachable }
+        if http.statusCode == 401 || http.statusCode == 403 { return .authRefused }
+        guard let status = GatewayProbe.hermesStatus(data, response: response)
+        else { return .unreachable }
         // Asking for sign-in is not the same as refusing tokens: a gateway lists
         // "session-token" among its ways in when a token is one of them, and then a
         // refusal means the token itself was wrong.
-        if case .array(let ways)? = status["auth_providers"], ways.contains(.string("session-token")) { return false }
-        return status["auth_required"] == .bool(true)
+        if case .array(let ways)? = status["auth_providers"], ways.contains(.string("session-token")) {
+            return .reachable(usesSignIn: false)
+        }
+        return .reachable(usesSignIn: status["auth_required"] == .bool(true))
+    }
+
+    private func gatewayUsesSignIn() async -> Bool {
+        if case .reachable(let usesSignIn) = await probeStatusForAuth() { return usesSignIn }
+        return false
     }
 }
 
@@ -862,3 +1256,53 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
         nil
     }
 }
+
+#if os(iOS)
+extension GatewayClient {
+    /// The share extension has its own device-only Keychain group. Never give it
+    /// a password, the app's Keychain, or a refresh token it could rotate.
+    public struct ShareAccess: Codable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        public let installID: String?
+        fileprivate let address: String
+        fileprivate let secret: String
+        fileprivate let user: String?
+        fileprivate let provider: String?
+        fileprivate let expiry: Date?
+        public var description: String { "ShareAccess(hidden)" }
+        public var debugDescription: String { description }
+
+        public func sameAccount(as other: Self) -> Bool {
+            guard installID == other.installID, installID?.isEmpty == false || address == other.address,
+                  provider == other.provider, user == other.user else { return false }
+            return user?.isEmpty == false || secret == other.secret
+        }
+
+        public func client() async throws -> GatewayClient {
+            guard let endpoint = GatewayEndpoint(address),
+                  await GatewayProbe.mayCarryToken(to: endpoint)
+            else { throw GatewayError.notConnected }
+            guard let user, let expiry else { return GatewayClient(endpoint: endpoint, token: secret) }
+            guard expiry.timeIntervalSinceNow > 300 else { throw GatewayError.unauthorized(gatewayUsesSignIn: true) }
+            let access = SignedIn(accessToken: secret, refreshToken: "", expiresAt: expiry, provider: "", userID: user)
+            let session = SignedInSession(access, at: endpoint, mayUse: {
+                await GatewayProbe.mayCarryToken(to: endpoint)
+            })
+            return GatewayClient(endpoint: endpoint, credential: .signedIn(session))
+        }
+    }
+
+    public func shareAccess() async -> ShareAccess? {
+        let url = endpoint.baseURL.absoluteString
+        switch credential {
+        case .tickets: return nil
+        case .token(let token):
+            return ShareAccess(installID: installID, address: url, secret: token,
+                               user: nil, provider: nil, expiry: nil)
+        case .signedIn(let session):
+            let value = await session.latest
+            return ShareAccess(installID: installID, address: url, secret: value.accessToken,
+                               user: value.userID, provider: value.provider, expiry: value.expiresAt)
+        }
+    }
+}
+#endif

@@ -94,23 +94,10 @@ struct GroupChatView: View {
                         }
                         .disabled(isCovered)
                     }
-                    // Who is at work, one line each, while nothing is asked of the person.
-                    if room.status.approvals.isEmpty {
-                        ForEach(room.status.work.filter { $0.status != "queued" }, id: \.memberID) { work in
-                            WorkingMark(look(of: work.memberID), status: roster.workLine(work, in: group, isStopping: room.isStopping))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, 6)
-                                .padding(.top, 4)
-                        }
-                        // Those whose turn has not come: one quiet line, not a mark each.
-                        if let waiting = roster.turnLine(room.status, in: group), !room.isStopping {
-                            Text(waiting)
-                                .font(.system(size: 12))
-                                .foregroundStyle(theme.secondaryText)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, 10)
-                        }
+                    if let progress = roster.teamProgress(in: group, room: room) {
+                        WorkingMark(progress)
+                            .id(progress.began)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let problem = room.problem {
                         Text(problem)
@@ -701,7 +688,7 @@ private struct GroupApprovalCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 if let look { BotAvatar(look, size: 16) }
-                Text(approval.command.isEmpty ? "\(name) asks leave" : "\(name) asks to run a command")
+                Text(approval.command.isEmpty ? "\(name) needs approval" : "\(name) asks to run a command")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.text)
             }

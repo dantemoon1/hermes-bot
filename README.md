@@ -14,6 +14,9 @@ Not affiliated with Nous Research.
 - Send files and pictures; bots hand files and pictures back.
 - Group chats: put two to six bots in a room and talk to them together. Type `@` to name one, pick a lead to answer what names no one, send files both ways, and step in when the bots have talked among themselves long enough.
 - Bots can write to each other. What another bot said shows in the chat as that bot's, and a bot's name in a message takes you to its chat.
+- **Spaces:** Save interactive cards and live dashboards (like weather, reading progress, or price checks) updated by routines, without digging back through chat.
+- **Live browser watch:** When your bot uses a browser (with a compatible Hermes setup), watch it inline inside chat and take over whenever you want to click or sign in yourself.
+- **Catch up & Live Activities:** Step away while bots keep working on your server; follow progress on your Lock Screen, get encrypted push notifications, and review highlights in Catch up.
 - Chats: ordinary conversations with Hermes in their own sidebar, apart from your bots. Each has its own model, and you can pin, branch, archive and search them.
 - When a bot needs you mid-task (may it run a command, a question, a password it needs), it asks in the chat and you answer there. If you're in another chat or the app is in the background, the bot's row says it's waiting and you get a notification. In Settings you choose how often your bots ask before a risky step: every time, only for risky things, or never.
 - When a bot wants to connect an app, add an MCP server or install a plugin or skill, a card in the chat shows exactly what will run or be signed in to, and you approve, sign in or skip each one.
@@ -29,7 +32,7 @@ Not affiliated with Nous Research.
 
 ## iPhone and iPad
 
-The same bots and chats on a phone, with a wide layout on iPad. It is in private testing and not on the App Store yet; its source is in `iOS/`.
+The same bots and chats on a phone, with a wide layout on iPad. It is in private beta on TestFlight (request access at [hermiebot.com](https://hermiebot.com)); its source is in `iOS/`.
 
 Notifications tell you when a bot answers or is waiting for you while the app is closed. Turning them on installs a small plugin on your Hermes (`Push/plugin`), which seals each notification's words with a key only your phone has and hands it to a relay (`Push/relay`) that passes it to Apple. The relay cannot read it. `Push/README.md` says exactly what is sent.
 
@@ -40,7 +43,7 @@ Notifications tell you when a bot answers or is waiting for you while the app is
 
 ## Get it
 
-Download the latest `Hermes Bot.dmg` from [Releases](../../releases), open it, and drag the app to Applications (the file keeps its old name, so earlier installs update in place). It is signed and notarised by Apple. It needs macOS 15 or later. It works with a Hermes gateway you already run, or can install Hermes on this Mac for you.
+Download the latest `Hermie.dmg` from [Releases](../../releases), open it, and drag `Hermie.app` to Applications (it keeps the same bundle identifier, Keychain, and permissions as earlier `Hermes Bot` installs). It is signed and notarised by Apple. It needs macOS 15 or later. It works with a Hermes gateway you already run, or can install Hermes on this Mac for you.
 
 The app updates itself: it checks for a new version once a day (you can turn that off in Settings, or check by hand from the app menu), and every update is signed and checked before it's installed.
 
@@ -68,7 +71,7 @@ The app's tests start `Tools/fake-gateway.py`, a pretend gateway, so they need `
 
 The iPhone and iPad app needs Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen): `iOS/build.sh` builds it for the simulator. The push plugin and relay have tests of their own; see `Push/README.md`. The website is in `Site/`.
 
-`Tools/make-app.sh` makes `build/Hermes Bot.app` for Apple silicon and Intel, with updates off. With `SIGN_IDENTITY` set to a Developer ID and `NOTARY_PROFILE` to a stored `notarytool` profile, it also makes a signed, notarised `build/Hermes Bot.dmg`; a copy for other people also needs `BUILD` (higher than the last release's), `SPARKLE_PUBLIC_ED_KEY` (the public half of the key that signs updates) and `PROVISIONING_PROFILE` (a Developer ID profile for the app's id with Keychain Sharing, which lets it use iCloud Keychain; `none` makes a copy that doesn't). `Tools/make-appcast.sh` signs a release's update feed, and `Tools/test-release.sh` tries both scripts with a throwaway key.
+`Tools/make-app.sh` makes `build/Hermie.app` for Apple silicon and Intel, with updates off. With `SIGN_IDENTITY` set to a Developer ID and `NOTARY_PROFILE` to a stored `notarytool` profile, it also makes a signed, notarised `build/Hermie.dmg`; a copy for other people also needs `BUILD` (higher than the last release's), `SPARKLE_PUBLIC_ED_KEY` (the public half of the key that signs updates) and `PROVISIONING_PROFILE` (a Developer ID profile for the app's id with Keychain Sharing, which lets it use iCloud Keychain; `none` makes a copy that doesn't). `Tools/make-appcast.sh` signs a release's update feed, and `Tools/test-release.sh` tries both scripts with a throwaway key.
 
 ## Contributing
 

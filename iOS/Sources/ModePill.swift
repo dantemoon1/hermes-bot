@@ -2,13 +2,27 @@ import HermesBotCore
 import HermesBotUI
 import SwiftUI
 
-/// Bots and Chats, as a small pill floating at the foot of the list screens: the Mac's
-/// two-icon switch, sized for a finger. The mode not showing carries the blue dot when it
-/// has something unread or a question waiting. The chosen side goes with the pages as they
-/// turn, and the icons and the dot with it.
+/// A floating switch that tracks the finger as it turns the phone’s pages.
 struct ModePill: View {
     let roster: RosterModel
     let turn: ModeTurn
+    let hasChats: Bool
+    var body: some View {
+        ModeButtons(progress: turn.progress, selected: turn.selected(roster), hasChats: hasChats,
+                    botsDot: roster.botsNeedAttention, chatsDot: roster.chatsNeedAttention) {
+            turn.select($0, on: roster)
+        }
+    }
+}
+
+/// The sample can show the same controls without touching the real roster or its preferences.
+struct ModeButtons: View {
+    let progress: CGFloat
+    let selected: ModeTurn.Page
+    let hasChats: Bool
+    let botsDot: Bool
+    let chatsDot: Bool
+    let select: (ModeTurn.Page) -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -18,32 +32,32 @@ struct ModePill: View {
     var body: some View {
         let theme = Theme(scheme)
         HStack(spacing: Self.gap) {
+            button(.spaces, theme)
             button(.bots, theme)
-            button(.chats, theme)
+            if hasChats { button(.chats, theme) }
         }
-        // The chosen side as a floating tab bar's is, a faint fill on the glass.
+        // The chosen side as a floating tab bar's is, a faint fill on the glass (Neon).
         .background(alignment: .leading) {
             Capsule().fill(Color.primary.opacity(theme.isDark ? 0.16 : 0.08))
                 .frame(width: Self.side)
-                .offset(x: turn.progress * (Self.side + Self.gap))
+                .offset(x: progress * (Self.side + Self.gap))
         }
         .padding(3)
         .glassEffect(.regular.interactive(), in: Capsule())
-        .sensoryFeedback(.selection, trigger: roster.appMode)
+        .sensoryFeedback(.selection, trigger: selected)
     }
 
-    private func button(_ mode: AppMode, _ theme: Theme) -> some View {
-        let isInSight = turn.nearest == mode
-        let dot = !isInSight && (mode == .bots ? roster.botsNeedAttention : roster.chatsNeedAttention)
-        // From one icon to the other over the middle of the turn.
-        let turned = min(max((turn.progress - 0.2) / 0.6, 0), 1)
-        let chosen = mode == .bots ? 1 - turned : turned
-        return Button { roster.appMode = mode } label: {
+    private func button(_ mode: ModeTurn.Page, _ theme: Theme) -> some View {
+        let isInSight = progress.rounded() == CGFloat(mode.rawValue)
+        let dot = !isInSight && ((mode == .bots && botsDot) || (mode == .chats && chatsDot))
+        let chosen = min(max((0.8 - abs(progress - CGFloat(mode.rawValue))) / 0.6, 0), 1)
+        let name = mode == .spaces ? "Spaces" : mode == .bots ? "Bots" : "Chats"
+        return Button { select(mode) } label: {
             Group {
                 if mode == .bots {
                     BotsModeGlyph(size: 21, lineWidth: 1.6 + 0.2 * chosen)
                 } else {
-                    Image(systemName: "bubble.left.and.bubble.right")
+                    Image(systemName: mode == .spaces ? "square.stack" : "bubble.left.and.bubble.right")
                         .font(.system(size: 16, weight: isInSight ? .semibold : .regular))
                 }
             }
@@ -59,8 +73,8 @@ struct ModePill: View {
             .contentShape(Capsule())
         }
         .buttonStyle(StillButtonStyle())
-        .accessibilityLabel(dot ? "\(mode.label), unread" : mode.label)
-        .accessibilityAddTraits(roster.appMode == mode ? .isSelected : [])
+        .accessibilityLabel(dot ? "\(name), unread" : name)
+        .accessibilityAddTraits(selected == mode ? .isSelected : [])
     }
 }
 

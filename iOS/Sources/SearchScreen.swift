@@ -3,7 +3,7 @@ import HermesBotUI
 import HermesKit
 import SwiftUI
 
-/// Search: a card floating over the list, with the list's own bar in
+/// Search, as the reference's: a card floating over the list, with the list's own bar in
 /// sight above it. The keyboard comes up with it and the card then fills the screen; the
 /// Search key puts the keyboard away and the card settles back.
 /// Bots are found by name first and then by the last thing said, then group chats, found by

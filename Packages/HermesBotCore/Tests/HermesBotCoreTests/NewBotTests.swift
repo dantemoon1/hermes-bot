@@ -23,6 +23,113 @@ struct NewBotTests {
         }
     }
 
+    @Test func aReviewedStarterFollowsItsBotAndOnlyAnExplicitSendStartsWork() async throws {
+        let gateway = try await Pretend(whenBusy: "starters")
+        let first = await open(gateway)
+        let form = NewBotDraft(.books, among: first.bots)
+        form.name = "Nightstand"
+        form.look = BotStarter.home.look
+        form.about = "  My shelf  "
+        form.personality = "Never spoil an ending."
+        let id = try #require(await form.finish(in: first))
+        #expect(await form.finish(in: first) == id)
+        let roster = await open(gateway)
+        #expect(roster.otherBots.count == 1)
+        let bot = try #require(roster.otherBots.first)
+        #expect(bot.id == id && bot.title == "Nightstand")
+        #expect(bot.starter == .books)
+        #expect(roster.look(for: bot) == form.look)
+        #expect(await roster.personality(of: bot) == BotPersonality(description: "My shelf", soul: form.personality))
+        let chat = roster.chat(for: bot)
+        await chat.load(bot, from: roster)
+        #expect(chat.offersStarterIdeas)
+        chat.suggest(.routine, for: bot, in: roster)
+        let review = chat.draft
+        #expect(ChatRequest.split(review)?.request == .newRoutine)
+        #expect(!chat.offersStarterIdeas)
+        chat.suggest(.space, for: bot, in: roster)
+        #expect(chat.draft == review)
+        chat.draft = ""
+        chat.suggest(.connection, for: bot, in: roster)
+        #expect(chat.draft == BotStarter.books.connection.text)
+        chat.draft = ""
+        chat.suggest(.space, for: bot, in: roster)
+        #expect(chat.draft == SpaceRequest.build.message(BotStarter.books.space.text))
+        #expect(!chat.isWorking && chat.spaceCreation == nil && roster.spacePanels.isEmpty)
+        #expect(roster.otherBots.first?.chat == nil)
+        chat.draftText(for: ChatTarget(bot)).wrappedValue = "Track the books on my shelf."
+        chat.submit(to: bot, through: roster)
+        #expect(chat.spaceCreation?.subject == "Track the books on my shelf.")
+        await chat.settled()
+        let panel = try #require(chat.addedSpace)
+        #expect(panel.botID == id && roster.spacePanels == [panel])
+        #expect(chat.draft.isEmpty && !chat.offersStarterIdeas)
+    }
+
+    @Test func stoppingBeforeSendingRestoresAnEditableStarterWithoutDuplicatingRecovery() async throws {
+        let gateway = try await Pretend(whenBusy: "starters")
+        let roster = await open(gateway)
+        let form = NewBotDraft(.books, among: roster.bots)
+        _ = try #require(await form.finish(in: roster))
+        let bot = try #require(roster.selected)
+        let chat = roster.chat(for: bot)
+        await chat.load(bot, from: roster)
+        chat.suggest(.space, for: bot, in: roster)
+        let words = chat.draft
+        chat.submit(to: bot, through: roster)
+        chat.stop(bot)
+        await chat.settled()
+        #expect(chat.spaceCreation == nil && chat.unsentSpace == nil)
+        #expect(chat.draft == words && roster.spacePanels.isEmpty)
+        chat.submit(to: bot, through: roster)
+        #expect(chat.spaceCreation != nil)
+        await chat.settled()
+        #expect(chat.addedSpace?.botID == bot.id)
+    }
+
+    @Test func clearingTheSpaceContextRevokesAutomaticPlacement() async throws {
+        let gateway = try await Pretend(whenBusy: "starters")
+        let roster = await open(gateway)
+        let form = NewBotDraft(.books, among: roster.bots)
+        _ = try #require(await form.finish(in: roster))
+        let bot = try #require(roster.selected)
+        let chat = roster.chat(for: bot)
+        await chat.load(bot, from: roster)
+        chat.suggest(.space, for: bot, in: roster)
+        let words = chat.draft
+        chat.draft = ""
+        chat.draft = words
+        chat.submit(to: bot, through: roster)
+        #expect(chat.spaceCreation == nil)
+        await chat.settled()
+        #expect(chat.addedSpace == nil && roster.spacePanels.isEmpty)
+    }
+
+    @Test func aRefusedPersonalityOffersTheExistingBotInsteadOfDuplicatingIt() async throws {
+        let gateway = try await Pretend(whenBusy: "unsaved")
+        let roster = await open(gateway)
+        let before = roster.bots.count
+        let form = NewBotDraft(.daily, among: roster.bots)
+        #expect(await form.finish(in: roster) == nil)
+        #expect(form.problem != nil && form.button == "Open bot")
+        let id = try #require(await form.finish(in: roster))
+        #expect(roster.selectedID == id && roster.bots.count == before + 1)
+        #expect(roster.selected?.starter == nil)
+    }
+
+    @Test func confirmingAnExistingNameDoesNotReplaceItsPersonality() async throws {
+        let gateway = try await Pretend()
+        let roster = await open(gateway)
+        let existing = try #require(roster.otherBots.first)
+        let before = try #require(await roster.personality(of: existing))
+        let profile = BotStarter.Profile(starter: .trips, about: "Travel", personality: "Should never be saved.")
+        let result = await roster.createBot(named: existing.title, look: BotStarter.home.look,
+                                            finishing: existing.id, isConfirmed: true, profile: profile)
+        #expect(result == .madeWithoutStarter(id: existing.id))
+        #expect(await roster.personality(of: existing) == before)
+        #expect(roster.selected?.starter == nil)
+    }
+
     @Test func aNewBotIsListedSelectedAndKeepsItsNameAndFace() async throws {
         let pretend = try await Pretend()
         let roster = await open(pretend)

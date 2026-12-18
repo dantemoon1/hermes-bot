@@ -57,7 +57,7 @@ struct QuestionCard: View {
 
     var body: some View {
         let theme = Theme(scheme)
-        Group {
+        ReplySurface(theme, width: 560) {
             switch asked.question.kind {
             case .approval(let approval):
                 ApprovalCard(asked: asked, approval: approval, target: target, takesShortcuts: takesShortcuts) { chat.questions.answer(asked.instance, with: $0, for: target) }
@@ -68,6 +68,18 @@ struct QuestionCard: View {
                 SecretCard(asked: asked, name: name, prompt: prompt, target: target, look: look, gatewayName: gatewayName) { chat.questions.answer(asked.instance, with: $0, for: target) }
             case .sudo(let command):
                 SudoCard(asked: asked, command: command, target: target, look: look, gatewayName: gatewayName) { chat.questions.answer(asked.instance, with: $0, for: target) }
+            case .checkoutCVC(let origin, let label, let summary):
+                CheckoutCVCCard(asked: asked, origin: origin, label: label, summary: summary) {
+                    chat.questions.answer(asked.instance, with: $0, for: target)
+                }
+            case .vaultSaveLogin(let origin, let site):
+                VaultSaveLoginCard(asked: asked, origin: origin, site: site) {
+                    chat.questions.answer(asked.instance, with: $0, for: target)
+                }
+            case .vaultCode(let site, let hint):
+                VaultCodeCard(asked: asked, site: site, hint: hint) {
+                    chat.questions.answer(asked.instance, with: $0, for: target)
+                }
             case .connection(let connection):
                 ConnectionCard(asked: asked, connection: connection, target: target, look: look, gatewayName: gatewayName,
                                mayAct: { chat.questions.mayAct(asked.instance) },
@@ -79,11 +91,7 @@ struct QuestionCard: View {
                                clearDrafts: { chat.questions.clearDrafts(of: connection.opID, row: $0) }) { chat.questions.respond(asked.instance, with: $0, for: target) }
             }
         }
-        .padding(14)
-        .frame(maxWidth: 560, alignment: .leading)
         .onAppear { chat.questions.shown(asked.instance) }
-        .background(theme.bubble, in: RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(theme.hairline))
         .frame(maxWidth: .infinity, alignment: .leading)
         // Being answered: nothing more can be pressed until the gateway has it or refuses it.
         .disabled(asked.state != .open)
@@ -499,6 +507,149 @@ private struct SecretCard: View {
     }
 }
 
+/// A one-time card security code the merchant asked for. The code is typed in a sheet and
+/// goes straight into the answer: it is never kept, logged or shown again here.
+private struct CheckoutCVCCard: View {
+    let asked: ChatQuestions.Asked
+    let origin: String
+    let label: String
+    let summary: String
+    let answer: (QuestionAnswer) -> Bool
+    @State private var entering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        VStack(alignment: .leading, spacing: 10) {
+            CardParts.header("creditcard.and.123", "Security code needed", waits: asked.question.waits, since: asked.asked, theme)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(verbatim: ShownText.visible(label, oneLine: true))
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(theme.text)
+                    Text(verbatim: "· " + ShownText.visible(summary, oneLine: true))
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.secondaryText)
+                }
+                .lineLimit(1)
+                Text(verbatim: ShownText.visible(origin, oneLine: true))
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if let problem = asked.problem {
+                CardParts.note("exclamationmark.circle", problem, theme)
+            }
+            HStack {
+                CardButton("Cancel", style: .quiet) { _ = answer(.skipped) }
+                Spacer()
+                CardButton("Enter code", style: .primary) { entering = true }
+            }
+        }
+        .sheet(isPresented: $entering) {
+            CheckoutCVCSheet(merchantOrigin: origin, cardLabel: label, cardSummary: summary,
+                             onSubmit: { code in
+                                 entering = false
+                                 _ = answer(.value(code))
+                             },
+                             onCancel: { entering = false })
+        }
+    }
+}
+
+/// A login the browser vault will save for a site. It is typed in a sheet and goes straight
+/// into the answer: it is never kept, logged or shown again here.
+private struct VaultSaveLoginCard: View {
+    let asked: ChatQuestions.Asked
+    let origin: String
+    let site: String
+    let answer: (QuestionAnswer) -> Bool
+    @State private var entering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        VStack(alignment: .leading, spacing: 10) {
+            CardParts.header("key.fill", "Sign in", waits: asked.question.waits, since: asked.asked, theme)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: ShownText.visible(site, oneLine: true))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(theme.text)
+                    .lineLimit(1)
+                Text(verbatim: ShownText.visible(origin, oneLine: true))
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if let problem = asked.problem {
+                CardParts.note("exclamationmark.circle", problem, theme)
+            }
+            HStack {
+                CardButton("Skip", style: .quiet) { _ = answer(.vaultSaveLogin(nil)) }
+                Spacer()
+                CardButton("Sign in", style: .primary) { entering = true }
+            }
+        }
+        .sheet(isPresented: $entering) {
+            VaultSaveLoginSheet(origin: origin, site: site,
+                                onSubmit: { identifier, password in
+                                    entering = false
+                                    _ = answer(.vaultSaveLogin(VaultLoginCredentials(identifier: identifier,
+                                                                                     password: password)))
+                                },
+                                onCancel: { entering = false })
+        }
+    }
+}
+
+/// A one-time code a site has just sent. It is typed in a sheet and goes straight into the
+/// answer: it is never kept, logged or shown again here.
+private struct VaultCodeCard: View {
+    let asked: ChatQuestions.Asked
+    let site: String
+    let hint: String
+    let answer: (QuestionAnswer) -> Bool
+    @State private var entering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        VStack(alignment: .leading, spacing: 10) {
+            CardParts.header("lock.shield", "Verification code", waits: asked.question.waits, since: asked.asked, theme)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: ShownText.visible(site, oneLine: true))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(theme.text)
+                    .lineLimit(1)
+                if !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(verbatim: ShownText.visible(hint, oneLine: true))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.secondaryText)
+                        .lineLimit(2)
+                }
+            }
+            if let problem = asked.problem {
+                CardParts.note("exclamationmark.circle", problem, theme)
+            }
+            HStack {
+                CardButton("Skip", style: .quiet) { _ = answer(.vaultCode(nil)) }
+                Spacer()
+                CardButton("Enter code", style: .primary) { entering = true }
+            }
+        }
+        .sheet(isPresented: $entering) {
+            VaultCodeSheet(site: site, hint: hint,
+                           onSubmit: { code in
+                               entering = false
+                               _ = answer(.vaultCode(code))
+                           },
+                           onCancel: { entering = false })
+        }
+    }
+}
+
 /// The person's password on the gateway's machine, for a command the bot runs with sudo.
 private struct SudoCard: View {
     let asked: ChatQuestions.Asked
@@ -546,10 +697,12 @@ private struct SudoCard: View {
     }
 }
 
-/// App accounts to connect and MCP servers to install, one row each. What each row will run or contact, and where its sign-in opens, is shown
+/// App accounts to connect and MCP servers to install, one row each, as the connection card
+/// mock-up drew it. What each row will run or contact, and where its sign-in opens, is shown
 /// before anything is done; a sign-in opens in the browser only on a click, and only an https
 /// address (or one on this Mac). A value a row asks for goes only into the move that sends it.
 struct ConnectionCard: View {
+    @State private var catalog: [ConnectorCatalogEntry] = []
     let asked: ChatQuestions.Asked
     let connection: ConnectionRequest
     let target: ChatTarget
@@ -576,7 +729,7 @@ struct ConnectionCard: View {
 
     var body: some View {
         let theme = Theme(scheme)
-        let targets = connection.targets
+        let targets = connection.withIcons(from: catalog).targets
         let isDirectory = connection.suggested != nil && targets.isEmpty
         VStack(alignment: .leading, spacing: 10) {
             CardParts.header("link", title, waits: nil, since: asked.asked, until: connection.deadline, theme)
@@ -585,7 +738,13 @@ struct ConnectionCard: View {
                 // The directory card: every app the gateway can connect. This app has no such list.
                 CardParts.note("info.circle", "\(target.speakerTitle) wants to show the apps you can connect. Hermie can't list them here yet; connect them in Hermes's own app, then press Continue.", theme)
                 if let suggested = connection.suggested, !suggested.isEmpty {
-                    CardParts.note("star", "Suggested: " + suggested.map { ShownText.visible($0, oneLine: true) }.joined(separator: ", "), theme)
+                    ForEach(Array(suggested.enumerated()), id: \.offset) { _, slug in
+                        let entry = catalog.first { $0.slug == slug }
+                        HStack {
+                            ConnectionLogo(sources: entry?.iconSources ?? [], fallback: "app").frame(width: 26, height: 26)
+                            Text(verbatim: ShownText.visible(entry?.name ?? slug, oneLine: true))
+                        }
+                    }
                 }
             }
             ForEach(targets) { target in
@@ -610,14 +769,21 @@ struct ConnectionCard: View {
                         .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(theme.secondaryText)
                 }
-                // Quiet while rows are still open: it leaves them as they are.
+                // At zero progress, Skip all already handles the whole list.
+                let canContinue = open.count < 2 || targets.contains { $0.isResolved || $0.state == .notConnected }
                 CardButton("Continue", style: isDirectory || connection.allResolved ? .primary : .plain) {
                     if respond(ConnectionAnswer(isContinue: true)) { secrets = [:] }
                 }
+                .disabled(!canContinue).opacity(canContinue ? 1 : 0.4)
                 .help(isDirectory || connection.allResolved ? "Done here" : "Done here: the bot carries on with what is connected, and the rest is left")
             }
         }
         .disabled(asked.isMoving)
+        .task(id: asked.instance) {
+            catalog = []
+            let entries = await asked.connectorCatalog(for: target)
+            if !Task.isCancelled { catalog = entries }
+        }
         .onDisappear { secrets = [:] }
     }
 
@@ -660,7 +826,7 @@ struct ConnectionCard: View {
         let isDone = target.state == .connected || target.state == .skipped
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                Image(systemName: symbol(target))
+                ConnectionLogo(sources: target.iconSources, fallback: symbol(target))
                     .font(.system(size: 12))
                     .foregroundStyle(theme.secondaryText)
                     .frame(width: 26, height: 26)
@@ -736,7 +902,7 @@ struct ConnectionCard: View {
         if let launch = target.launch {
             // What it will run or contact, where, and with which variables, as the gateway gives it.
             VStack(alignment: .leading, spacing: 4) {
-                Text(launch.isRemote ? "Contacts" : "Runs")
+                Text(launch.isRemote ? "Server address" : "Runs")
                     .font(.system(size: 11))
                     .foregroundStyle(theme.secondaryText)
                 CardParts.well(theme) {
@@ -775,7 +941,7 @@ struct ConnectionCard: View {
             CardParts.note("exclamationmark.triangle", "Security scan: \(scan)", theme)
         }
         if case .open(let url) = target.move {
-            CardParts.note("globe", "Opens in your browser: \(ShownText.visible(url.host ?? "", oneLine: true))", theme)
+            CardParts.note("globe", "\(ShownText.visible(url.host ?? "", oneLine: true))", theme)
             if target.state == .initiated, asked.opened.contains(target.name) {
                 CardParts.note("hourglass", "Waiting for you to finish in your browser…", theme)
             }
@@ -1003,7 +1169,7 @@ struct ConnectionCard: View {
             return switch target.action {
             case .connect: "Connect your account"
             case .reconnect: "Sign in again"
-            case .authorize: "Authorize on \(gatewayName)"
+            case .authorize: "Authorize"
             case .install: "Install on \(gatewayName)"
             case .enable: "Enable on \(gatewayName)"
             }
@@ -1089,7 +1255,8 @@ struct QuestionLine: View {
     }
 }
 
-/// A bot's clarifying questions, one at a time, in a panel docked over the message box. A choice is picked by a
+/// A bot's clarifying questions, one at a time, in a panel docked over the message box.
+/// A choice is picked by a
 /// click or by its number while the message box is empty; words typed in the message box
 /// are the answer instead. Return answers the question showing and moves on, and the
 /// whole set goes once the last is answered.

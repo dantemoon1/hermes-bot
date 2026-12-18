@@ -13,7 +13,8 @@ import UIKit
 /// public name, the store it keeps nothing in, and our own scripts. Each app makes its own
 /// web view from these (`PageFrame`), and its own `PageKeeper` decides what the page may do.
 ///
-/// A page may run its own scripts, since a chart is drawn by one. It may do nothing else:
+/// A page may run its own scripts, since a chart is drawn by one. It may do nothing else
+/// (owner's choice, 2026-11-24):
 /// - It reaches no network at all, the gateway and this device's own network included. Its
 ///   own first line is a policy that allows nothing from anywhere (`policy`), a rule
 ///   given to the web view turns every request away whatever the page says (`rules`),
@@ -28,7 +29,7 @@ import UIKit
 /// - It is told nothing but the app's colours and font, and given nothing but the files
 ///   it names beside it (`PageFiles`), which the app fetched for it. It says nothing back
 ///   but how tall it is and what it sends its bot.
-/// - It can send its bot a message as in Hermes's own app:
+/// - It can send its bot a message as in Hermes's own app (owner's choice, 2026-11-25):
 ///   by a real click on something marked `data-hermes-send`, or by `window.hermes.send`
 ///   from its scripts. Every one is shown on the line under it, which the app draws, and
 ///   goes only while that line is in sight (`PageKeeper.canShowLine`), asked when the page
@@ -68,7 +69,10 @@ public enum PageKeeping {
     /// page's is read to decide where ours goes, so nothing in it can come before the
     /// policy; its own styles, coming after the look, can change it. Every page is
     /// laid out as a page of today, whether or not it says it is one.
-    public static func document(_ source: String, scheme: ColorScheme, fontSize: Int = 14) -> String {
+    public enum SpaceView: String { case card, detail }
+
+    public static func document(_ source: String, scheme: ColorScheme, fontSize: Int = 14,
+                                space: SpaceView? = nil, cardHeight: Int = 280) -> String {
         let theme = Theme(scheme)
         // No colour but the page's own: what stands out is in the colour of the words.
         let look = [
@@ -87,8 +91,11 @@ public enum PageKeeping {
         let width = ""
         let touch = ""
         #endif
-        return "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"\(policy)\">" + width
-            + "<style>:root{\(look)}html,body{margin:0;padding:0;background:transparent;color:var(--foreground);font:\(fontSize)px -apple-system,system-ui,sans-serif}\(touch)</style>"
+        // Expose only the layout in CSS pixels. Keep the policy ahead of all page content.
+        let root = space.map { "<html data-space-view=\"\($0.rawValue)\">" } ?? ""
+        let layout = space == nil ? "" : ";--space-width:100vw;--space-max-height:\(cardHeight)px"
+        return "<!doctype html>" + root + "<meta http-equiv=\"Content-Security-Policy\" content=\"\(policy)\">" + width
+            + "<style>:root{\(look)\(layout)}html,body{margin:0;padding:0;background:transparent;color:var(--foreground);font:\(fontSize)px -apple-system,system-ui,sans-serif}\(touch)</style>"
             + source
     }
 
@@ -321,7 +328,9 @@ public enum PageKeeping {
         configuration.websiteDataStore = store
         configuration.userContentController.add(rules)
         configuration.userContentController.add(keeper, contentWorld: world, name: "page")
-        configuration.userContentController.addScriptMessageHandler(keeper, contentWorld: .page, name: "hermesSend")
+        if keeper.supportsChat {
+            configuration.userContentController.addScriptMessageHandler(keeper, contentWorld: .page, name: "hermesSend")
+        }
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         configuration.allowsAirPlayForMediaPlayback = false
@@ -363,6 +372,8 @@ open class PageKeeper: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMes
 
     public var tell: (PageNews) -> Void = { _ in }
     public var opens: (URL) -> Void = { _ in }
+    /// Space documents have only the isolated layout observer.
+    open var supportsChat: Bool { true }
     public var sends: Sends?
     /// Where the line under the page goes is in the clear part of the chat, as last laid out.
     public var lineInSight = false
@@ -453,7 +464,9 @@ open class PageKeeper: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMes
         controller.removeAllUserScripts()
         controller.addUserScript(WKUserScript(source: PageKeeping.watching(besides: files), injectionTime: .atDocumentStart, forMainFrameOnly: true, in: PageKeeping.world))
         // And `window.hermes.send`, for the page's own scripts.
-        controller.addUserScript(WKUserScript(source: PageKeeping.speaking, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        if supportsChat {
+            controller.addUserScript(WKUserScript(source: PageKeeping.speaking, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        }
         view.loadHTMLString(html, baseURL: nil)
         // A page whose script never lets it finish loading says nothing, ever.
         deadline?.cancel()

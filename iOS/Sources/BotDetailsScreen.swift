@@ -27,6 +27,8 @@ final class DetailsAsk {
     }
     /// A sheet or an alert of the pane's is up, over the chat beside it.
     var hasSheet = false
+    var voiceGuideOpen = false
+    var goalOpen = false
     /// Photos, the camera or Files is over the chat, opened from the plus beside its message
     /// box (`AttachPlus`): the chat is not looked at meanwhile.
     var isAttaching = false
@@ -147,7 +149,7 @@ struct BotNamePill: View {
         Button { if isWide { asks.showPane(!asks.paneOpen) } else { showsDetails = true } } label: {
             if isWide {
                 HStack(spacing: 8) {
-                    if let look { BotAvatar(look, size: 28) }
+                    if let look { BotAvatar(look, size: 28, work: work) }
                     Text(verbatim: title)
                         .font(.system(size: 17, weight: .medium))
                         .lineLimit(1)
@@ -216,8 +218,8 @@ struct BotNamePill: View {
     }
 }
 
-/// Everything about a bot beyond its chat, on a screen of its own over the chat:
-/// the face, the name and what it is for, then cards.
+/// Everything about a bot beyond its chat, on a screen of its own over the chat, as the
+/// reference's bot details: the face, the name and what it is for, then cards.
 struct BotDetailsScreen: View {
     let bot: Bot
     let roster: RosterModel
@@ -240,7 +242,7 @@ struct BotDetailsScreen: View {
     /// Counts renames asked for, to tell the latest from an earlier one for the same name.
     @State private var renames = 0
     @State private var isPickingFace = false
-    @State private var routines: [Routine]?
+    @State private var routineProblem: String?
     @State private var problem: String?
     /// The models the bot could run on. Nil until read, and when there are none to offer:
     /// the model is then shown as words, as before it could be chosen.
@@ -291,6 +293,7 @@ struct BotDetailsScreen: View {
     @State private var usage: ChatUsage?
     /// Counts reads of the usage, so only the latest is shown.
     @State private var usageReads = 0
+    @State private var accessGuide: ShareRecipient?
     @State private var isConfirmingDelete = false
     @State private var deleteProblem: String?
     @Environment(\.colorScheme) private var scheme
@@ -352,57 +355,26 @@ struct BotDetailsScreen: View {
                     if let soulNote { note(soulNote, theme) }
                 }
 
-                section("Suggested", theme)
-                card(theme) {
-                    Button {
-                        // The question goes in the message box, to
-                        // send or change. Words already there are the person's and stay.
-                        roster.chat(for: bot).suggest("What's a routine and how do I set one up?")
-                        dismiss()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 16))
-                                .foregroundStyle(theme.secondaryText)
-                            Text("Create a routine")
-                                .foregroundStyle(theme.text)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(theme.secondaryText)
-                        }
-                        .font(.system(size: 17))
-                        .padding(.horizontal, 16)
-                        .frame(height: 52)
-                        .contentShape(Rectangle())
+                let chat = roster.chat(for: heldBot)
+                if let current = chat.goals.current(heldBot, in: roster),
+                   current.goal != nil || chat.goals.canCreate(in: roster) {
+                    section("Goal", theme)
+                    card(theme) {
+                        GoalRow(bot: heldBot, roster: roster, chat: chat, details: true)
+                            .id(chat.viewID)
                     }
-                    .buttonStyle(DetailsRowStyle())
                 }
 
-                if let routines, !routines.isEmpty {
-                    section("Routines", theme)
-                    card(theme) {
-                        VStack(spacing: 0) {
-                            ForEach(Array(routines.enumerated()), id: \.element.id) { index, routine in
-                                if index > 0 { theme.hairline.frame(height: 1).padding(.leading, 16) }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(verbatim: routine.name)
-                                        .font(.system(size: 17))
-                                        .foregroundStyle(theme.text)
-                                        .lineLimit(2)
-                                        // Stepped back, while when it would run stays readable.
-                                        .opacity(routine.isEnabled ? 1 : 0.55)
-                                    Text(Self.when(routine))
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(theme.secondaryText)
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 11)
-                            }
-                        }
-                    }
+                section("Routines", theme)
+                card(theme) {
+                    RoutineRows(bot: heldBot, roster: roster, theme: theme, load: roster.loadCount, problem: $routineProblem)
+                        .id("\(roster.loadCount):\(heldBot.id)")
+                }
+                if let routineProblem { note(routineProblem, theme) }
+
+                if let recipient = ShareBridge.shared.directory?.recipients.first(where: { $0.id == bot.id }) {
+                    section("Quick access", theme)
+                    card(theme) { QuickAccessRow { accessGuide = recipient } }
                 }
 
                 section("Connection", theme)
@@ -448,6 +420,7 @@ struct BotDetailsScreen: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .background(theme.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(item: $accessGuide) { QuickAccessGuide(recipient: $0) }
         .onChange(of: isPickingModel) { if isPickingModel { pickerUp = true } }
         .sheet(isPresented: $isPickingModel, onDismiss: {
             pickerUp = false
@@ -530,7 +503,9 @@ struct BotDetailsScreen: View {
                 }
             }
         }
-        .task { routines = await roster.routines(of: bot) }
+        .task(id: roster.chat(for: heldBot).viewID) {
+            await roster.chat(for: heldBot).goals.read(heldBot, in: roster)
+        }
         .task {
             // Beside the routines, not after them: either can be slow.
             async let models = roster.modelsRead(for: bot)
@@ -617,10 +592,10 @@ struct BotDetailsScreen: View {
     private var isGoing: Bool { roster.deleting.contains(bot.id) }
     /// A sheet or an alert of these details' is up.
     private var isOver: Bool {
-        isPickingModel || pickerUp || isWritingSoul || confirming != nil || isConfirmingDelete || deleteProblem != nil
+        accessGuide != nil || isPickingModel || pickerUp || isWritingSoul || confirming != nil || isConfirmingDelete || deleteProblem != nil
     }
 
-    /// Back, and the bot's menu where it has something in it.
+    /// Back, and the bot's menu where it has something in it, as the reference's.
     private func bar(_ theme: Theme) -> some View {
         GlassEffectContainer { HStack {
             DetailsBack {
@@ -654,7 +629,7 @@ struct BotDetailsScreen: View {
         .padding(.bottom, 14)
     }
 
-    /// The name, and under it what the bot is for, in one card.
+    /// The name, and under it what the bot is for, in one card as the reference has them.
     private func nameCard(_ theme: Theme) -> some View {
         VStack(spacing: 0) {
             TextField("Name", text: $name)
@@ -994,13 +969,6 @@ struct BotDetailsScreen: View {
     /// A count of tokens, shortened: 68K, 1.2M.
     static func count(_ tokens: Int) -> String {
         tokens.formatted(.number.notation(.compactName))
-    }
-
-    /// When a routine runs, in words. A paused one still says when it would.
-    static func when(_ routine: Routine) -> String {
-        let schedule = RoutineSchedule.text(for: routine.schedule)
-        if routine.isEnabled { return schedule }
-        return schedule.isEmpty ? "Paused" : "Paused · \(schedule)"
     }
 
     private func section(_ title: String, _ theme: Theme) -> some View {

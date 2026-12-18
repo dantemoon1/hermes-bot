@@ -18,9 +18,10 @@ targets:
     platform: iOS
     sources:
       - Sources
+      - ActivityShared
+      - ShareShared
       - Assets.xcassets
-      # What the app reads that Apple asks a reason for, and what leaves the phone for a
-      # server of ours (only the push relay).
+      # Keep required API reasons and push relay disclosures in sync with App Store Connect.
       - path: PrivacyInfo.xcprivacy
         buildPhase: resources
     scheme:
@@ -31,6 +32,8 @@ targets:
       - package: HermesBotCore
         product: HermesBotCore
       - target: HermesBotNotifications
+      - target: HermieActivityWidget
+      - target: HermieShare
     info:
       path: Info.plist
       properties:
@@ -47,6 +50,21 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
+        NSSupportsLiveActivities: true
+        NSUserActivityTypes: [INSendMessageIntent]
+        NSCalendarsFullAccessUsageDescription: Hermie checks your events and adds confirmed events to your calendar when you ask.
+        NSRemindersFullAccessUsageDescription: Hermie reads your lists and adds reminders when you ask. You can undo an addition.
+        NSHealthShareUsageDescription: Hermie compares workouts, sleep, heart rate and nutrition on this device to help you understand your fitness trends.
+        NSHealthUpdateUsageDescription: Hermie logs the water and nutrients you specify in Apple Health when you ask.
+        NSLocationWhenInUseUsageDescription: Hermie uses your location to find nearby places and estimate travel times when you ask.
+        NSAlarmKitUsageDescription: Hermie sets alarms and timers on this device when you ask.
+        NSContactsUsageDescription: Hermie looks up a phone number or email address when you ask about a contact.
+        NSMicrophoneUsageDescription: Hermie uses the microphone to record voice messages you can review before sending.
+        NSSpeechRecognitionUsageDescription: Hermie turns your voice messages into editable text on this device.
+        ShareKeychainGroup: $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.share
+        CFBundleURLTypes:
+          - CFBundleURLName: com.dantemoon1.hermes-bot.ios.work
+            CFBundleURLSchemes: [hermie-work]
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -67,11 +85,12 @@ targets:
             # Tailscale's own addresses, which iOS does not count as the local network.
             100.64.0.0/10:
               NSExceptionAllowsInsecureHTTPLoads: true
-        NSLocalNetworkUsageDescription: Hermie connects to your Hermes server on your network.
+        NSLocalNetworkUsageDescription: Hermie finds nearby Hermes servers and connects to the one you choose.
+        NSBonjourServices: ["_hermie._tcp"]
         NSCameraUsageDescription: Hermie uses the camera to scan the pairing code on your Mac and to take photos to send in a chat.
         # The share sheet of a picture a bot handed over offers Save Image, which asks this.
         NSPhotoLibraryAddUsageDescription: Hermie saves pictures from your chats to your photo library when you ask it to.
-        # Only the encryption in Apple's own systems (TLS, the Keychain, CryptoKit).
+        # Reassess if we add cryptography beyond Apple's system frameworks.
         ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.productivity
     entitlements:
@@ -82,13 +101,16 @@ targets:
         # Connect signs again with the App Store profile, which makes it "production";
         # iOS/release.sh checks that it did before anything is uploaded.
         aps-environment: development
+        com.apple.developer.healthkit: true
         com.apple.developer.usernotifications.time-sensitive: true
+        com.apple.security.application-groups: [group.com.dantemoon1.hermes-bot.ios.share, group.com.dantemoon1.hermes-bot.ios.controls]
         # The app's own first, where the gateway's token is and the extension cannot see;
         # nor can it see the one shared with the Mac app (Tools/make-app.sh).
         keychain-access-groups:
           - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios
           - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.notifications
           - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.gateway
+          - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.share
     configFiles:
       Debug: Config.xcconfig
       Release: Config.xcconfig
@@ -108,6 +130,90 @@ targets:
         # The icons a person may choose instead in Settings (AppIconChoice), written with
         # the Mac app's `HermesBot --write-ios-icons iOS/Assets.xcassets`.
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-Light AppIcon-Dark AppIcon-Tinted
+  HermieShare:
+    type: app-extension
+    platform: iOS
+    sources: [Share, ShareShared]
+    dependencies:
+      - package: HermesKit
+      - package: HermesBotUI
+    info:
+      path: Share-Info.plist
+      properties:
+        CFBundleDisplayName: Hermie
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ShareKeychainGroup: $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.share
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+            # Tailscale's own addresses, which iOS does not count as the local network.
+            100.64.0.0/10:
+              NSExceptionAllowsInsecureHTTPLoads: true
+        NSLocalNetworkUsageDescription: Hermie connects to your Hermes server on your network.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            IntentsSupported: [INSendMessageIntent]
+            NSExtensionActivationRule:
+              NSExtensionActivationDictionaryVersion: 2
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsImageWithMaxCount: 8
+              NSExtensionActivationSupportsFileWithMaxCount: 8
+    entitlements:
+      path: HermieShare.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.dantemoon1.hermes-bot.ios.share]
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.dantemoon1.hermes-bot.ios.share
+    configFiles:
+      Debug: Config.xcconfig
+      Release: Config.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dantemoon1.hermes-bot.ios.share
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 1
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+        APPLICATION_EXTENSION_API_ONLY: YES
+  HermieActivityWidget:
+    type: app-extension
+    platform: iOS
+    sources: [Activity, ActivityShared]
+    dependencies:
+      - package: HermesBotUI
+    entitlements:
+      path: HermieActivityWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.dantemoon1.hermes-bot.ios.controls]
+    info:
+      path: Activity-Info.plist
+      properties:
+        CFBundleDisplayName: Hermie
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    configFiles:
+      Debug: Config.xcconfig
+      Release: Config.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dantemoon1.hermes-bot.ios.work
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) HERMIE_WIDGET"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 1
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+        APPLICATION_EXTENSION_API_ONLY: YES
   # Opens a notification's sealed words before it is shown.
   HermesBotNotifications:
     type: app-extension

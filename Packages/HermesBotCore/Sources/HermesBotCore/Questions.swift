@@ -42,9 +42,15 @@ public final class ChatQuestions {
         var isProvisional = false
 
         public var id: UUID { instance }
+
+        @MainActor public func connectorCatalog(for target: ChatTarget) async -> [ConnectorCatalogEntry] {
+            guard isOpen, case .connection(let request) = question.kind,
+                  request.suggested != nil || request.targets.contains(where: { $0.kind == .connector && $0.iconSources.isEmpty })
+            else { return [] }
+            return (try? await client.connectorCatalog(profile: target.profile)) ?? []
+        }
+
         var isOpen: Bool { if case .settled = state { false } else { true } }
-
-
 
         public static func == (a: Asked, b: Asked) -> Bool {
             a.instance == b.instance && a.question == b.question && a.client === b.client && a.shown == b.shown
@@ -124,9 +130,33 @@ public final class ChatQuestions {
     static let kept = 40
 
     public var open: [Asked] { all.filter(\.isOpen) }
-    var isWaiting: Bool { all.contains(where: \.isOpen) }
+    public var isWaiting: Bool { all.contains(where: \.isOpen) }
     /// Questions put whose connection went before they were answered.
     var lost: [Asked] { all.filter { if case .settled(let ending) = $0.state { ending.wasLost } else { false } } }
+
+    /// A fresh resume can tell us a question went away without a final event (e.g. another
+    /// device answered while this one was asleep). Only compare showings known before the
+    /// read began. A live request may have arrived after the snapshot was taken, and an
+    /// answer on its way must settle by its own result. Connection cards have their own
+    /// status call and memory of partially completed rows.
+    func reconcile(_ before: [Asked], with snapshot: LiveChat, on client: GatewayClient) {
+        let waiting = Set(snapshot.waiting.map(\.id))
+        for asked in before where !waiting.contains(asked.question.id) {
+            if case .connection = asked.question.route { continue }
+            guard let index = all.firstIndex(where: { $0.instance == asked.instance }),
+                  all[index].state == asked.state else { continue }
+            switch asked.state {
+            case .open:
+                guard asked.client === client, asked.question.sessionID == snapshot.sessionID else { continue }
+            case .settled(let ending) where ending.wasLost:
+                break
+            default:
+                continue
+            }
+            all[index].state = .settled(Self.ending(endedBy: nil, asked.question))
+            forgetWork(of: asked.instance)
+        }
+    }
 
     /// A question has come. One already here is kept as it is, unless it had only been lost
     /// with a connection: then it is shown afresh, on the connection that has it now, as a
@@ -631,8 +661,14 @@ public final class ChatQuestions {
     /// The line left when the gateway ends a question, by why.
     static func ending(endedBy reason: String?, _ question: BotQuestion) -> Ending {
         let detail = detail(of: question)
+        let timeout = switch question.kind {
+        case .checkoutCVC: "Security code timed out"
+        case .vaultSaveLogin: "Login request timed out"
+        case .vaultCode: "Verification code timed out"
+        default: "Timed out"
+        }
         return switch reason {
-        case "timeout": Ending(mark: .timedOut, text: "Timed out", detail: detail)
+        case "timeout": Ending(mark: .timedOut, text: timeout, detail: detail)
         case "resolved": Ending(mark: .none, text: "Answered elsewhere", detail: detail)
         default: Ending(mark: .none, text: "No longer asked", detail: detail)
         }
@@ -648,6 +684,15 @@ public final class ChatQuestions {
             case .site(let host, _): host
             }
         case .secret(let name, _): name.isEmpty ? nil : name
+        case .checkoutCVC(_, let label, let summary):
+            // The card and the order it is for. Never the code.
+            label + " · " + summary
+        case .vaultSaveLogin(_, let site):
+            // The site it was for. Never the login.
+            site.isEmpty ? nil : site
+        case .vaultCode(let site, _):
+            // The site it was sent for. Never the code.
+            site.isEmpty ? nil : site
         case .sudo, .clarify, .connection: nil
         }
     }
@@ -693,6 +738,26 @@ public final class ChatQuestions {
             return Ending(mark: .none, text: "Skipped", detail: detail)
         case (.sudo, _):
             return Ending(mark: .none, text: "Skipped the password")
+        case (.checkoutCVC, .value(let code)):
+            // Whether it was given, never what it was.
+            return code.isEmpty ? Ending(mark: .denied, text: "Security code cancelled", detail: detail)
+                : Ending(mark: .allowed, text: "Security code entered", detail: detail)
+        case (.checkoutCVC, _):
+            return Ending(mark: .denied, text: "Security code cancelled", detail: detail)
+        case (.vaultSaveLogin, .vaultSaveLogin(let credentials)):
+            // Whether the login went, never the identifier or the password.
+            return credentials == nil
+                ? Ending(mark: .denied, text: "Skipped login", detail: detail)
+                : Ending(mark: .allowed, text: "Login saved", detail: detail)
+        case (.vaultSaveLogin, _):
+            return Ending(mark: .denied, text: "Skipped login", detail: detail)
+        case (.vaultCode, .vaultCode(let code)):
+            // Whether a code went, never what it was.
+            return (code ?? "").isEmpty
+                ? Ending(mark: .denied, text: "Skipped verification code", detail: detail)
+                : Ending(mark: .allowed, text: "Verification code entered", detail: detail)
+        case (.vaultCode, _):
+            return Ending(mark: .denied, text: "Skipped verification code", detail: detail)
         case (.connection(let connection), _):
             return ending(for: connection)
         }

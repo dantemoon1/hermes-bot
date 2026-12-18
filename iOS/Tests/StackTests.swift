@@ -59,7 +59,11 @@ struct StackTests {
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: RosterScreen(roster: roster))
         window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        // Hidden hosting controllers can still consume another test's notification.
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
         try await soon("the list is on screen") { stack(under: window.rootViewController)?.viewControllers.count == 1 }
         try await check(roster, try #require(stack(under: window.rootViewController)))
     }
@@ -96,7 +100,7 @@ struct StackTests {
         }
     }
 
-    // MARK: Bots and Chats, side by side
+    // MARK: Spaces, Bots and Chats, side by side
 
     private func pages(under view: UIView?) -> UIScrollView? {
         guard let view else { return nil }
@@ -104,19 +108,19 @@ struct StackTests {
         return view.subviews.lazy.compactMap { pages(under: $0) }.first
     }
 
-    /// Which page is in sight: 0 for Bots, 1 for Chats, and between the two on neither.
+    /// Which page is in sight: 0 for Spaces, 1 for Bots, 2 for Chats.
     private func page(_ pages: UIScrollView) -> CGFloat { pages.contentOffset.x / pages.bounds.width }
 
     @Test func theModeTurnsThePagesAndLeavesTheStackAlone() async throws {
         try await withLists { roster, stack in
             roster.regularState.phase = .loaded
-            try await soon("both pages are there") { pages(under: stack.view).map { $0.contentSize.width == $0.bounds.width * 2 } == true }
+            try await soon("all three pages are there") { pages(under: stack.view).map { $0.contentSize.width == $0.bounds.width * 3 } == true }
             let pages = try #require(pages(under: stack.view))
             #expect(pages.isScrollEnabled)
-            #expect(page(pages) == 0)
+            #expect(page(pages) == 1)
             for mode in [AppMode.chats, .bots, .chats] {
                 roster.appMode = mode
-                try await soon("\(mode) is in sight") { page(pages) == (mode == .chats ? 1 : 0) }
+                try await soon("\(mode) is in sight") { page(pages) == (mode == .chats ? 2 : 1) }
                 #expect(roster.appMode == mode)
                 #expect(stack.viewControllers.count == 1)
             }
@@ -124,8 +128,8 @@ struct StackTests {
             let window = try #require(stack.view.window)
             for change in [-40.0, 40] {
                 window.frame.size.width += change
-                try await soon("the pages are as wide as the window") { pages.contentSize.width == window.frame.width * 2 }
-                try await soon("Chats is in sight") { page(pages) == 1 }
+                try await soon("the pages are as wide as the window") { pages.contentSize.width == window.frame.width * 3 }
+                try await soon("Chats is in sight") { page(pages) == 2 }
             }
             #expect(roster.appMode == .chats)
         }
@@ -136,10 +140,10 @@ struct StackTests {
     @Test func theModeFollowsAFingerTurningThePages() async throws {
         try await withLists { roster, stack in
             roster.regularState.phase = .loaded
-            try await soon("both pages are there") { pages(under: stack.view).map { $0.contentSize.width == $0.bounds.width * 2 } == true }
+            try await soon("all three pages are there") { pages(under: stack.view).map { $0.contentSize.width == $0.bounds.width * 3 } == true }
             let pages = try #require(pages(under: stack.view))
             pages.delegate?.scrollViewWillBeginDragging?(pages)
-            for (turned, mode) in [(0.4, AppMode.bots), (0.6, .chats), (0.3, .bots), (1, .chats)] {
+            for (turned, mode) in [(0.0, AppMode.bots), (1.4, .bots), (1.6, .chats), (1.3, .bots), (2, .chats)] {
                 pages.contentOffset.x = pages.bounds.width * turned
                 try await soon("\(turned) is \(mode)") { roster.appMode == mode }
                 try await Task.sleep(for: .milliseconds(50))
@@ -158,11 +162,11 @@ struct StackTests {
         try await withLists { roster, stack in
             roster.regularState.phase = .loaded
             roster.appMode = .chats
-            try await soon("Chats is in sight") { pages(under: stack.view).map { page($0) } == 1 }
+            try await soon("Chats is in sight") { pages(under: stack.view).map { page($0) } == 2 }
             roster.show(try #require(roster.groups.first))
             try await soon("the group is on screen") { stack.viewControllers.count == 2 && stack.transitionCoordinator == nil }
             stack.popViewController(animated: true)
-            try await soon("Bots is in sight") { stack.viewControllers.count == 1 && pages(under: stack.view).map { page($0) } == 0 }
+            try await soon("Bots is in sight") { stack.viewControllers.count == 1 && pages(under: stack.view).map { page($0) } == 1 }
             #expect(roster.appMode == .bots)
         }
     }
@@ -173,7 +177,7 @@ struct StackTests {
         try await withLists { roster, stack in
             roster.regularState.phase = .loaded
             roster.appMode = .chats
-            try await soon("Chats is in sight") { pages(under: stack.view).map { page($0) } == 1 }
+            try await soon("Chats is in sight") { pages(under: stack.view).map { page($0) } == 2 }
             #expect(!roster.isLookedAt)
             PhoneNotifications.shared.tapped = .bot("attic")
             defer { PhoneNotifications.shared.tapped = nil }
@@ -181,14 +185,16 @@ struct StackTests {
             #expect(roster.appMode == .bots)
             #expect(roster.selectedID == "attic")
             stack.popViewController(animated: true)
-            try await soon("Bots is in sight") { stack.viewControllers.count == 1 && pages(under: stack.view).map { page($0) } == 0 }
+            try await soon("Bots is in sight") { stack.viewControllers.count == 1 && pages(under: stack.view).map { page($0) } == 1 }
         }
     }
 
-    @Test func thereIsNothingToTurnToWithoutChats() async throws {
+    @Test func spacesRemainAvailableWithoutChats() async throws {
         try await withLists { roster, stack in
             roster.regularState.phase = .unsupported
-            try await soon("Bots is alone") { pages(under: stack.view).map { !$0.isScrollEnabled && $0.contentSize.width == $0.bounds.width } == true }
+            try await soon("Only Spaces and Bots are available") {
+                pages(under: stack.view).map { $0.isScrollEnabled && $0.contentSize.width == $0.bounds.width * 2 && page($0) == 1 } == true
+            }
         }
     }
 
@@ -272,7 +278,11 @@ struct StackTests {
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: Details(going: going))
         window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        // Hidden hosting controllers can still consume another test's notification.
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
         try await soon("the details are on screen") { stack(under: window.rootViewController)?.viewControllers.count == 2 }
         let stack = try #require(stack(under: window.rootViewController))
         try await soon("they can be left") { swipesBack(stack) == [true, true] }

@@ -83,13 +83,16 @@ import Testing
         #expect(await asked("http://hermes.example.com") == ["http://hermes.example.com:9119", "http://hermes.example.com"])
         #expect(await asked("https://nas.local") == ["https://nas.local", "https://nas.local:9119"])
         // On the person's own network, or a private one, plain http and Hermes's port first.
-        #expect(await asked("nas.local") == ["http://nas.local:9119", "http://nas.local"])
-        #expect(await asked("nas") == ["http://nas:9119", "http://nas"])
-        #expect(await asked("192.168.1.20") == ["http://192.168.1.20:9119", "http://192.168.1.20"])
-        #expect(await asked("100.100.1.2:9119") == ["http://100.100.1.2:9119"])
+        #expect(await asked("nas.local") == ["http://nas.local:9119", "http://nas.local", "http://nas.local:9120"])
+        #expect(await asked("nas") == ["http://nas:9119", "http://nas", "http://nas:9120"])
+        #expect(await asked("192.168.1.20") == ["http://192.168.1.20:9119", "http://192.168.1.20", "http://192.168.1.20:9120"])
+        #expect(await asked("100.123.30.19:9119") == ["http://100.123.30.19:9119"])
         #expect(await asked("10.0.0.5:8080") == ["http://10.0.0.5:8080"])
         #expect(await asked("172.32.0.1").first == "https://172.32.0.1")
         #expect(await asked("100.128.0.1").first == "https://100.128.0.1")
+        #expect(await asked("http://nas.local") == ["http://nas.local:9119", "http://nas.local"])
+        #expect(await asked("nas.local/path") == ["http://nas.local:9119/path", "http://nas.local/path"])
+        #expect(await asked("nas.local:9120") == ["http://nas.local:9120"])
         #expect(await asked("not an address").isEmpty)
     }
 
@@ -184,8 +187,8 @@ import Testing
         let home: @Sendable (String) async -> [String] = { _ in ["192.168.1.9"] }
         let away: @Sendable (String) async -> [String] = { _ in ["203.0.113.60"] }
         let nowhere: @Sendable (String) async -> [String] = { _ in [] }
-        func may(_ address: String, chosen: Bool = false, _ leads: @escaping @Sendable (String) async -> [String]) async -> Bool {
-            await GatewayProbe.mayCarryToken(to: GatewayEndpoint(address)!, plainHTTPChosen: chosen, addresses: leads)
+        func may(_ address: String, _ leads: @escaping @Sendable (String) async -> [String]) async -> Bool {
+            await GatewayProbe.mayCarryToken(to: GatewayEndpoint(address)!, addresses: leads)
         }
         // The same saved address, at home and then on another network.
         #expect(await may("http://home.example.com:9119", home))
@@ -193,16 +196,53 @@ import Testing
         #expect(await !may("http://nas:9119", away))
         #expect(await !may("http://home.example.com:9119", nowhere))
         #expect(await may("http://nas.local:9119", nowhere))
-        // Encrypted, in numbers, this Mac itself, or chosen by the person: as it stands.
+        // Encrypted, Tailscale, a private address in numbers, or this Mac itself.
         #expect(await may("https://home.example.com", away))
-        #expect(await may("http://100.100.1.2:9119", away))
+        #expect(await may("http://100.123.30.19:9119", away))
         #expect(await may("http://localhost:9119", away))
-        // A public address in numbers, or one written oddly, only when http was chosen.
+        #expect(await may("http://[fd00::2]:9119", away))
+        // A public address in numbers, or one written oddly, never: there is no way to allow it.
         #expect(await !may("http://203.0.113.9:9119", home))
         #expect(await !may("http://010.0.0.5:9119", home))
-        #expect(await may("http://203.0.113.9:9119", chosen: true, home))
-        #expect(await may("http://[fd00::2]:9119", away))
-        #expect(await may("http://home.example.com:9119", chosen: true, away))
+    }
+
+    @Test func unresolvedDNSIsDistinguishedFromPublicAndMDNSDualStackIPv6IsTrusted() async throws {
+        let nowhere: @Sendable (String) async -> [String] = { _ in [] }
+        let publicOnly: @Sendable (String) async -> [String] = { _ in ["203.0.113.60"] }
+        let dualStackIPv6: @Sendable (String) async -> [String] = { _ in ["192.168.1.42", "2601:240:c000::42"] }
+        let ulaDualStack: @Sendable (String) async -> [String] = { _ in ["fd00::1", "2601:240:c000::42"] }
+        let linkLocalDualStack: @Sendable (String) async -> [String] = { _ in ["fe80::1", "2601:240:c000::42"] }
+        let globalIPv6Only: @Sendable (String) async -> [String] = { _ in ["2601:240:c000::42"] }
+        let mixedPublicIPv4: @Sendable (String) async -> [String] = { _ in ["192.168.1.42", "203.0.113.50"] }
+
+        func trust(_ address: String, _ leads: @escaping @Sendable (String) async -> [String]) async throws -> GatewayProbe.TokenTrust {
+            await GatewayProbe.trust(of: try #require(GatewayEndpoint(address)), addresses: leads)
+        }
+
+        // Unresolved non-local host: never sends a token, but reports `.unresolved` so cold launch retries.
+        #expect(try await trust("http://box.tail1234.ts.net:9119", nowhere) == .unresolved)
+        #expect(try await trust("http://home.example.com:9119", nowhere) == .unresolved)
+        #expect(try await trust("http://home.example.com:9119", publicOnly) == .notPrivate)
+        #expect(try await trust("http://203.0.113.9:9119", nowhere) == .notPrivate)
+        #expect(try await trust("https://box.tail1234.ts.net", nowhere) == .trusted)
+
+        // `.local` mDNS hosts with ISP global IPv6 alongside private IPv4/ULA/link-local stay trusted.
+        #expect(try await trust("http://macmini.local:9119", dualStackIPv6) == .trusted)
+        #expect(try await trust("http://macmini.local.:9119", dualStackIPv6) == .trusted)
+        #expect(try await trust("http://macmini.local:9119", ulaDualStack) == .trusted)
+        #expect(try await trust("http://macmini.local:9119", linkLocalDualStack) == .trusted)
+
+        // Global IPv6 alone, public IPv4 on `.local`, IPv4-mapped/transition IPv6, or dual-stack on non-`.local` remain refused.
+        let ipv4Mapped: @Sendable (String) async -> [String] = { _ in ["192.168.1.42", "::ffff:203.0.113.50"] }
+        let sixToFour: @Sendable (String) async -> [String] = { _ in ["192.168.1.42", "2002:cb00:7132::1"] }
+        let teredo: @Sendable (String) async -> [String] = { _ in ["192.168.1.42", "2001:0000::1"] }
+        #expect(try await trust("http://macmini.local:9119", globalIPv6Only) == .notPrivate)
+        #expect(try await trust("http://macmini.local:9119", mixedPublicIPv4) == .notPrivate)
+        #expect(try await trust("http://macmini.local:9119", ipv4Mapped) == .notPrivate)
+        #expect(try await trust("http://macmini.local:9119", sixToFour) == .notPrivate)
+        #expect(try await trust("http://macmini.local:9119", teredo) == .notPrivate)
+        #expect(try await trust("http://both.example.com:9119", dualStackIPv6) == .notPrivate)
+        #expect(try await trust("http://box.lan:9119", dualStackIPv6) == .notPrivate)
     }
 
     @Test func aSavedServerWithNoSchemeWrittenIsNotOffered() throws {

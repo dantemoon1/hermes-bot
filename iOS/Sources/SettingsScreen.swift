@@ -36,7 +36,10 @@ struct SettingsScreen: View {
     @State private var name = ""
     /// The name when Settings opened: only a change the person typed is saved.
     @State private var nameAtOpen = ""
+    @State private var tryingHermie = false
     @State private var isConfirmingSignOut = false
+    /// Kept while Settings is open, so a restart owed is still shown after going back.
+    @State private var plugins: PluginsModel?
     @State private var isConfirmingNeverAsk = false
     @Environment(PushModel.self) private var push
     @Environment(\.colorScheme) private var scheme
@@ -47,82 +50,49 @@ struct SettingsScreen: View {
         NavigationStack {
             Form {
                 Section {
-                    if roster.gatewayIsFixed {
-                        Text(roster.gatewayName ?? "")
-                    } else {
-                        // A long address is nothing to look at: the gateway takes a name of
-                        // the person's own, shown on every device.
-                        TextField("Name", text: $name)
-                            .submitLabel(.done)
-                            .onSubmit { roster.nameGateway(name) }
-                    }
-                    // A row of the gateway's, as the Mac's.
-                    if roster.canAddProvider, roster.phase == .loaded {
-                        Button {
-                            dismiss()
-                            roster.addProvider()
-                        } label: {
-                            HStack {
-                                Text("Model providers").foregroundStyle(theme.text)
-                                Spacer()
-                                Text("Add a Provider…").foregroundStyle(theme.secondaryText)
+                    NavigationLink { serverPage(theme) } label: {
+                        HStack(spacing: 12) {
+                            SettingsTile(.server, side: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(roster.gatewayName ?? "Not connected")
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(status)
+                                    .font(.subheadline)
+                                    .foregroundStyle(theme.secondaryText)
+                                    .lineLimit(2)
                             }
                         }
+                        .padding(.vertical, 4)
                     }
-                } header: {
-                    Text("Gateway")
-                } footer: {
-                    Text(status)
                 }
-
-                // Only where the gateway scopes settings per bot and knows approvals.mode.
-                if roster.approvals != .unknown, roster.approvals != .unavailable {
-                    Section {
-                        approvals(theme)
-                        if roster.approvals == .unconfirmed {
-                            Button("Try Again") { Task { await roster.tryApprovalsAgain() } }
+                Section {
+                    if push.isOffered {
+                        NavigationLink { Form { NotificationsSection(roster: roster) }.settingsPage(theme).navigationTitle("Notifications").navigationBarTitleDisplayMode(.inline) } label: {
+                            row(.notifications, "Notifications", value: push.isOn ? "On" : "Off")
                         }
-                    } header: {
-                        Text("Permissions")
-                    } footer: {
-                        Text(roster.approvalsProblem ?? approvalsNote)
                     }
-                }
-
-                NotificationsSection(roster: roster)
-
-                Section("Appearance") {
-                    Picker("Appearance", selection: $appearance) {
-                        ForEach(Appearance.allCases) { Text($0.name).tag($0) }
+                    if let connections = roster.deviceConnections {
+                        NavigationLink { Form { DeviceSettings(connections: connections) }.settingsPage(theme).navigationTitle("Devices").navigationBarTitleDisplayMode(.inline) } label: {
+                            row(.devices, "Devices", value: connections.phone?.mac.hasOnlineMac == true ? "Mac connected" : nil)
+                        }
                     }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
+                    if roster.phase == .loaded {
+                        NavigationLink { PhonePluginsSettings(roster: roster, model: $plugins) } label: { row(.plugins, "Plugins") }
+                        NavigationLink { walletPage(theme) } label: { row(.wallet, "Wallet") }
+                    }
                 }
                 Section {
-                    Toggle(SentBubble.colorLabel, isOn: $takesBotColor)
-                        // An on switch is a selection.
-                        .tint(theme.unread)
-                    AppIconRow()
-                }
-
-                if !roster.gatewayIsFixed {
-                    Section {
-                        Button("Disconnect", role: .destructive) { isConfirmingSignOut = true }
+                    NavigationLink { appearancePage(theme) } label: {
+                        row(.appearance, "Appearance", value: appearance == .system ? "System" : appearance.name)
                     }
-                }
-
-                Section {
-                    Link("Support Hermie on Ko-fi", destination: URL(string: "https://ko-fi.com/dantemoony")!)
-                } footer: {
-                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                        Text("Hermie \(version)")
-                    }
+                    NavigationLink { aboutPage } label: { row(.about, "About") }
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(theme.canvas)
+            .settingsPage(theme)
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .task { await roster.macLink.refreshStatus() }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
@@ -131,27 +101,28 @@ struct SettingsScreen: View {
                     }
                 }
             }
-            // Cancel is the bold one, as for /approvals off in a chat.
-            .alert("Turn off command approvals?", isPresented: $isConfirmingNeverAsk) {
-                Button("Cancel", role: .cancel) {}
-                    .keyboardShortcut(.defaultAction)
-                Button("Never Ask") { Task { await roster.setApprovals(.off) } }
-            } message: {
-                Text("Every bot on \(roster.gatewayName ?? "this gateway") will stop asking before running commands, including ones that delete files.")
+        }
+        // Cancel is the bold one, as for /approvals off in a chat.
+        .alert("Turn off command approvals?", isPresented: $isConfirmingNeverAsk) {
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+            Button("Never Ask") { Task { await roster.setApprovals(.off) } }
+        } message: {
+            Text("Every bot on \(roster.gatewayName ?? "this gateway") will stop asking before running commands, including ones that delete files.")
+        }
+        .sheet(isPresented: $tryingHermie) { TryHermie(fromSetup: false) }
+        .asksToInstallNotifications(on: roster, push: push)
+        .confirmationDialog("Disconnect from this gateway?", isPresented: $isConfirmingSignOut, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) {
+                dismiss()
+                Task { await roster.signOut() }
             }
-            .asksToInstallNotifications(on: roster, push: push)
-            .confirmationDialog("Disconnect from this gateway?", isPresented: $isConfirmingSignOut, titleVisibility: .visible) {
-                Button("Disconnect", role: .destructive) {
-                    dismiss()
-                    Task { await roster.signOut() }
-                }
-            } message: {
-                Text(roster.isSynced
-                    ? "Only this \(Device.name) will disconnect. The server stays in iCloud, and your bots and their chats stay on the gateway."
-                    : roster.isSignedIn
-                    ? "Its address and your sign-in are removed from this \(Device.name). Your bots and their chats stay on the gateway."
-                    : "Its address and token are removed from this \(Device.name). Your bots and their chats stay on the gateway.")
-            }
+        } message: {
+            Text(roster.isSynced
+                ? "Only this \(Device.name) will disconnect. The server stays in iCloud, and your bots and their chats stay on the gateway."
+                : roster.isSignedIn
+                ? "Its address and your sign-in are removed from this \(Device.name). Your bots and their chats stay on the gateway."
+                : "Its address and token are removed from this \(Device.name). Your bots and their chats stay on the gateway.")
         }
         .onAppear {
             name = roster.gatewayNickname ?? ""
@@ -175,6 +146,129 @@ struct SettingsScreen: View {
             push.asksToInstall = false
             push.isInSettings = false
         }
+    }
+
+    private func row(_ tile: SettingsTile.Kind, _ title: String, value: String? = nil) -> some View {
+        HStack(spacing: 12) {
+            SettingsTile(tile)
+            Text(title)
+            Spacer(minLength: 8)
+            if let value { Text(value).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func serverPage(_ theme: Theme) -> some View {
+        Form {
+            Section {
+                if roster.gatewayIsFixed {
+                    Text(roster.gatewayName ?? "")
+                } else {
+                    // A long address is nothing to look at: the gateway takes a name of
+                    // the person's own, shown on every device.
+                    TextField("Name", text: $name)
+                        .submitLabel(.done)
+                        .onSubmit { roster.nameGateway(name) }
+                }
+                if roster.phase != .loading && roster.phase != .needsSetup {
+                    ConnectionTestRow(roster: roster)
+                        .id(roster.loadCount)
+                }
+            } footer: {
+                Text(status)
+            }
+
+            let showsApprovals = roster.approvals != .unknown && roster.approvals != .unavailable
+            let showsProviders = roster.canAddProvider && roster.phase == .loaded
+            if showsApprovals || showsProviders {
+                Section {
+                    // Only where the gateway scopes settings per bot and knows approvals.mode.
+                    if showsApprovals {
+                        approvals(theme)
+                        if roster.approvals == .unconfirmed {
+                            Button("Try Again") { Task { await roster.tryApprovalsAgain() } }
+                        }
+                    }
+                    if showsProviders {
+                        Button {
+                            dismiss()
+                            roster.addProvider()
+                        } label: {
+                            HStack {
+                                Text("Model providers").foregroundStyle(theme.text)
+                                Spacer()
+                                Text("Add a Provider…").foregroundStyle(theme.secondaryText)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Bots")
+                } footer: {
+                    if showsApprovals { Text(roster.approvalsProblem ?? approvalsNote) }
+                }
+            }
+
+            if !roster.gatewayIsFixed {
+                Section {
+                    Button("Disconnect", role: .destructive) { isConfirmingSignOut = true }
+                }
+            }
+        }
+        .settingsPage(Theme(scheme))
+        .navigationTitle("Server")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear(perform: save)
+    }
+
+    private func walletPage(_ theme: Theme) -> some View {
+        Form {
+            let access = roster.walletAccess()
+            Section {
+                WalletButton(access: access, kind: .card)
+                WalletButton(access: access, kind: .address)
+            } footer: {
+                Text("Kept on \(roster.gatewayName ?? "your server") for your bots to use at checkout.")
+            }
+        }
+        .settingsPage(Theme(scheme))
+        .navigationTitle("Wallet")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func appearancePage(_ theme: Theme) -> some View {
+        Form {
+            Section {
+                Picker("Appearance", selection: $appearance) {
+                    ForEach(Appearance.allCases) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+            Section {
+                Toggle(SentBubble.colorLabel, isOn: $takesBotColor)
+                    // An on switch is a selection.
+                    .tint(theme.unread)
+                AppIconRow()
+            }
+        }
+        .settingsPage(Theme(scheme))
+        .navigationTitle("Appearance")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var aboutPage: some View {
+        Form {
+            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                Section { LabeledContent("Version", value: version) }
+            }
+            Section {
+                Button("Try Hermie") { tryingHermie = true }
+                    .accessibilityHint("Explore a sample trip without leaving your account.")
+                Link("Support Hermie on Ko-fi", destination: URL(string: "https://ko-fi.com/dantemoony")!)
+            }
+        }
+        .settingsPage(Theme(scheme))
+        .navigationTitle("About")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     /// Approvals: one mode for every bot on the gateway, chosen from a menu.
@@ -242,9 +336,9 @@ struct SettingsScreen: View {
         let gateway = roster.gatewayName ?? "this gateway"
         if roster.isSettingApprovals { return "Saving for every bot on \(gateway)…" }
         switch roster.approvals {
-        case .every(.manual): return "Bots stop and ask before any command Hermes counts as risky. For every bot on \(gateway)."
-        case .every(.smart): return "Hermes takes a second look and asks only when a command still seems risky. For every bot on \(gateway)."
-        case .every(.off): return "Bots run commands without stopping to ask. For every bot on \(gateway)."
+        case .every(.manual): return "Bots stop and ask before any command Hermes counts as risky. For every bot."
+        case .every(.smart): return "Hermes takes a second look and asks only when a command still seems risky. For every bot."
+        case .every(.off): return "Bots run commands without stopping to ask. For every bot."
         case .checking: return "Checking how bots on \(gateway) ask before acting."
         case .unconfirmed: return "Couldn't confirm how bots on \(gateway) ask before acting."
         default: return "Your bots don't all ask the same way. Picking one sets it for every bot on \(gateway)."
@@ -270,6 +364,13 @@ struct SettingsScreen: View {
         case .failed(let problem): return problem
         case .needsSetup: return ""
         }
+    }
+}
+
+extension View {
+    /// A page of Settings on the app's own background, as the rest of the app.
+    func settingsPage(_ theme: Theme) -> some View {
+        scrollContentBackground(.hidden).background(theme.canvas)
     }
 }
 

@@ -171,12 +171,24 @@ public struct PageFiles: Equatable, Sendable {
 
     private static func isSpace(_ scalar: Unicode.Scalar) -> Bool { [" ", "\t", "\n", "\r", "\u{C}"].contains(scalar) }
 
+    /// Use the same inert scan for a Space as for inline previews. In particular,
+    /// a title in a comment, script, template or drawing isn't the page's title.
+    static func pageInfo(in source: String) -> (hasMarkup: Bool, title: String?) {
+        var hasMarkup = false
+        var title: String?
+        tags(in: source, onTitle: { title = $0 }) { name, _ in
+            hasMarkup = true
+            return title == nil && name != "body"
+        }
+        return (hasMarkup, title)
+    }
+
     /// Each opening tag in the page, read as HTML's own tokenizer reads one (its name in
     /// lower case, the first of each attribute kept), handed to `each` until it says to
     /// stop. Comments, a doctype and the like are passed over, and so is what stands
     /// inside an element whose words are not markup (a script, a style, a textarea…),
     /// so a tag written in those is not taken for one.
-    private static func tags(in source: String, _ each: (String, [String: String]) -> Bool) {
+    private static func tags(in source: String, onTitle: ((String) -> Void)? = nil, _ each: (String, [String: String]) -> Bool) {
         let bytes = Array(source.utf8)
         let count = bytes.count
         var at = 0
@@ -309,6 +321,7 @@ public struct PageFiles: Equatable, Sendable {
                         guard let end = find("</" + name, from: from) else { return }
                         let after = end + 2 + name.utf8.count
                         if after >= count || isSpace(bytes[after]) || bytes[after] == UInt8(ascii: "/") || bytes[after] == UInt8(ascii: ">") {
+                            if name == "title", end - at <= 1024 { onTitle?(text(at, end)) }
                             at = end
                             break
                         }

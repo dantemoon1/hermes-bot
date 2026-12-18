@@ -399,10 +399,10 @@ struct SyncedSetupTests {
         let began = await keeper.toTake(gateway.address).generation
         try await keeper.clear()
         await #expect(throws: SavedGatewayKeeper.CalledOff.disconnected) {
-            try await keeper.save(SavedGateway(address: gateway.address, token: "demo"), plainHTTPChosen: false, taking: began)
+            try await keeper.save(SavedGateway(address: gateway.address, token: "demo"), taking: began)
         }
         await #expect(throws: SavedGatewayKeeper.CalledOff.disconnected) {
-            try await keeper.save(SavedSignIn(address: gateway.address, provider: "basic", username: "tester", refreshToken: "r"), password: "p", plainHTTPChosen: false, taking: began)
+            try await keeper.save(SavedSignIn(address: gateway.address, provider: "basic", username: "tester", refreshToken: "r"), password: "p", taking: began)
         }
         #expect(phone.store.read() == .nothing)
     }
@@ -437,7 +437,7 @@ struct SyncedSetupTests {
         // Nor is what opens it, by a device that came in with it a moment before.
         let keeper = SavedGatewayKeeper(store: phone.store, synced: phone.synced)
         try phone.synced.keep(gateway)
-        _ = try await keeper.save(SavedGateway(address: gateway.address, token: "demo"), plainHTTPChosen: false, taking: 0)
+        _ = try await keeper.save(SavedGateway(address: gateway.address, token: "demo"), taking: 0)
         try await keeper.removeSynced(gateway.address)
         await keeper.shareSaved()
         #expect(phone.synced.all().isEmpty)
@@ -479,6 +479,161 @@ struct SyncedSetupTests {
         await fixed.load()
         #expect(fixed.phase == .loaded)
         #expect(synced.all().isEmpty && !fixed.isSynced)
+    }
+
+    /// Two saved addresses for the same Hermes are one row, which uses the one that works.
+    @Test func oneServerSavedAtTwoAddressesIsOneRow() async throws {
+        let pretend = try await Pretend()
+        let items = SyncedItemsInMemory()
+        let mac = Device(items)
+        defer { mac.cleanUp() }
+        #expect(await mac.roster().connect(address: pretend.address, token: "demo") == nil)
+        try await soon { mac.synced.all().first?.installID != nil }
+        let first = try #require(mac.synced.all().first)
+        let port = try #require(URL(string: first.address)?.port)
+        // The same server by another name, saved more recently and not signed in to yet.
+        try mac.synced.keep(SyncedGateway(address: "http://localhost:\(port)", name: "Home", way: .token,
+                                          installID: first.installID, usedAt: Date().addingTimeInterval(60)))
+        // Another Hermes altogether, out of reach: a row of its own.
+        try mac.synced.keep(SyncedGateway(address: "http://127.0.0.1:9", name: "Cabin", way: .token,
+                                          installID: "0123456789abcdef0123456789abcdef", secret: "t"))
+        let pad = Device(items)
+        defer { pad.cleanUp() }
+        let roster = pad.roster()
+        await roster.lookForSynced()
+        let rows = roster.setupOffers.compactMap(\.synced)
+        #expect(rows.count == 2)
+        let home = try #require(rows.first { $0.installID == first.installID })
+        #expect(home.address == first.address)
+        let row = try #require(roster.syncedOffers.first { $0.gateway.installID == first.installID })
+        #expect(row.state == .ready)
+        // One id whichever address the row uses, and every address it stands for.
+        #expect(row.id == "install-\(try #require(first.installID))")
+        #expect(Set(row.addresses) == [first.address, "http://localhost:\(port)"])
+        // An address saved when plain http to the internet was allowed never stands for the row.
+        try pad.synced.keep(SyncedGateway(address: "http://203.0.113.9:9119", name: "Away", way: .token,
+                                          installID: first.installID, usedAt: Date().addingTimeInterval(120), secret: "t"))
+        await roster.lookForSynced()
+        let again = try #require(roster.syncedOffers.first { $0.gateway.installID == first.installID })
+        #expect(again.state == .ready)
+        #expect(again.gateway.address != "http://203.0.113.9:9119")
+        #expect(again.addresses.contains("http://203.0.113.9:9119"))
+        // Removing the row removes the server, by every address it was saved under.
+        await roster.removeSynced(home)
+        #expect(pad.synced.all().map(\.address) == ["http://127.0.0.1:9"])
+        #expect(roster.setupOffers.compactMap(\.synced).map(\.address) == ["http://127.0.0.1:9"])
+    }
+
+    /// A row stands for its server: when the address it shows fails, another it was saved under is tried.
+    @Test func aRowThatFailsTriesTheServersOtherAddress() async throws {
+        let pretend = try await Pretend()
+        let items = SyncedItemsInMemory()
+        let mac = Device(items)
+        defer { mac.cleanUp() }
+        #expect(await mac.roster().connect(address: pretend.address, token: "demo") == nil)
+        try await soon { mac.synced.all().first?.installID != nil }
+        let first = try #require(mac.synced.all().first)
+        let port = try #require(URL(string: first.address)?.port)
+        try mac.synced.keep(SyncedGateway(address: "http://localhost:\(port)", name: "Home", way: .token,
+                                          installID: first.installID, usedAt: Date().addingTimeInterval(-60), secret: "demo"))
+        let pad = Device(items)
+        defer { pad.cleanUp() }
+        let roster = pad.roster()
+        await roster.lookForSynced()
+        let row = try #require(roster.syncedOffers.first)
+        #expect(row.gateway.address == first.address)
+        // Gone by the time it is chosen, as when the address it shows stops working.
+        try pad.synced.remove(first.address)
+        #expect(await roster.connect(toSynced: row.gateway) == .connected)
+    }
+
+    /// Plain http out onto the internet is never sent a token, and there is no way to allow it.
+    @Test func aPublicAddressWithoutHttpsIsRefusedBeforeAnythingIsSent() async throws {
+        let device = Device(SyncedItemsInMemory())
+        defer { device.cleanUp() }
+        let roster = device.roster()
+        let failure = await roster.connect(address: "http://203.0.113.9:9119", token: "demo")
+        #expect(failure?.text == "This server isn't set up for a secure connection, so nothing was sent. Set up Tailscale or HTTPS on it.")
+        #expect(device.synced.all().isEmpty)
+        // A home network and Tailscale are fine over plain http, as Hermes expects.
+        #expect(await GatewayProbe.mayCarryToken(to: try #require(GatewayEndpoint("http://192.168.1.20:9119"))))
+        #expect(await GatewayProbe.mayCarryToken(to: try #require(GatewayEndpoint("http://100.123.30.19:9119"))))
+    }
+
+    /// Leaving home Wi-Fi or switching networks fails over to another synced address for the same installID
+    /// on both cold launch and live reconnect, preserving the gateway's nickname and synced status.
+    @Test func dualAddressFailoverSwitchesToReachableAddressForSameInstallID() async throws {
+        let pretend = try await Pretend()
+        let items = SyncedItemsInMemory()
+        let mac = Device(items)
+        defer { mac.cleanUp() }
+        let macRoster = mac.roster()
+        #expect(await macRoster.connect(address: pretend.address, token: "demo") == nil)
+        try await soon { mac.synced.all().first?.installID != nil }
+        let live = try #require(mac.synced.all().first)
+        let installID = try #require(live.installID)
+        let port = try #require(URL(string: live.address)?.port)
+        let altAddress = "http://localhost:\(port)"
+        try mac.synced.keep(SyncedGateway(address: altAddress, name: "Home", way: .token,
+                                          installID: installID, usedAt: Date(), secret: "demo"))
+
+        // 1. Cold launch failover: phone's saved address is unreachable (dead LAN), alternate has same installID.
+        let phone = Device(items)
+        defer { phone.cleanUp() }
+        let deadLAN = "http://127.0.0.1:9"
+        try phone.store.save(SavedGateway(address: deadLAN, token: "demo"))
+        phone.store.setNickname("Home", standing: .own)
+        phone.store.setSharedAddress(deadLAN)
+        try phone.synced.keep(SyncedGateway(address: deadLAN, name: "Home", way: .token,
+                                            installID: installID, usedAt: Date(), secret: "demo"))
+        let phoneRoster = phone.roster()
+        await phoneRoster.load()
+        #expect(phoneRoster.phase == .loaded)
+        #expect(phone.store.address == live.address || phone.store.address == altAddress)
+        #expect(phoneRoster.gatewayNickname == "Home")
+        #expect(phoneRoster.isSynced)
+
+        // 2. Live reconnect failover: current saved address goes unreachable mid-session, alternate answers.
+        let loadBefore = phoneRoster.loadCount
+        let working = try #require(phone.store.address)
+        try phone.store.save(SavedGateway(address: deadLAN, token: "demo"))
+        phone.store.setNickname("Home", standing: .own)
+        phone.store.setSharedAddress(deadLAN)
+        await phoneRoster.webClient?.disconnect()
+        #expect(await phoneRoster.refreshBots())
+        #expect(phoneRoster.phase == .loaded)
+        #expect(phoneRoster.loadCount == loadBefore)
+        #expect(phone.store.address == working || phone.store.address == altAddress || phone.store.address == live.address)
+        #expect(phone.store.address != deadLAN)
+        #expect(phoneRoster.isSynced)
+    }
+
+    /// Signed-in failover with an expired refresh token across two reachable addresses must terminate
+    /// cleanly on the sign-in-ended screen instead of recursively bouncing between both addresses.
+    @Test func signedInFailoverWithExpiredRefreshTokenTerminatesCleanly() async throws {
+        let pretend = try await Pretend(whenBusy: "password-only")
+        let items = SyncedItemsInMemory()
+        let device = Device(items)
+        defer { device.cleanUp() }
+        let port = pretend.port
+        let primary = "http://127.0.0.1:\(port)"
+        let alternate = "http://localhost:\(port)"
+        guard case .found(let found) = await GatewayProbe.look(atExactly: try #require(GatewayEndpoint(primary))),
+              let installID = found.installID else {
+            Issue.record("Expected Pretend installID")
+            return
+        }
+        // Two reachable synced addresses for the same installID, with no stored password and an expired refresh token.
+        try device.synced.keep(SyncedGateway(address: primary, name: "Home", way: .password(username: "tester"),
+                                             installID: installID, usedAt: Date()))
+        try device.synced.keep(SyncedGateway(address: alternate, name: "Home", way: .password(username: "tester"),
+                                             installID: installID, usedAt: Date()))
+        try device.store.save(SavedSignIn(address: primary, provider: "basic", username: "tester", refreshToken: "expired-token"))
+        device.store.setSharedAddress(primary)
+
+        let roster = device.roster()
+        await roster.load()
+        #expect(roster.signInHasEnded)
     }
 }
 #endif

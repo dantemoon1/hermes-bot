@@ -17,12 +17,13 @@ struct PageTests {
     @MainActor
     final class Shown {
         let view: PageView
-        let keeper = PageFrame.Keeper()
+        let keeper: PageFrame.Keeper
         let window: NSPanel
         var news: [PageFrame.News] = []
         var opened: [URL] = []
 
-        init() async throws {
+        init(isSpace: Bool = false) async throws {
+            keeper = PageFrame.Keeper(isSpace: isSpace)
             #expect(PageFrame.canKeepIn)
             let rules = try #require(await PageFrame.rules.value)
             view = PageFrame.makeView(rules: rules, store: try #require(PageFrame.closedStore()), keeper: keeper)
@@ -64,6 +65,26 @@ struct PageTests {
                 view.evaluateJavaScript(script) { value, error in done.resume(returning: value.map { "\($0)" } ?? "error: \(error?.localizedDescription ?? "nothing")") }
             }
         }
+    }
+
+    @Test func aSpaceCanInteractLocallyWithoutAChatBridge() async throws {
+        let shown = try await Shown(isSpace: true)
+        defer { PageFrame.dismantleNSView(shown.view, coordinator: shown.keeper) }
+        #expect(!shown.keeper.supportsChat)
+        #expect(shown.keeper.sends == nil)
+        for mode in [PageKeeping.SpaceView.card, .detail] {
+            shown.show(PageKeeping.document("""
+                <button onclick="this.textContent='Updated'">Change</button>
+                """, scheme: .light, space: mode))
+            for _ in 0..<100 where await shown.page("document.documentElement.dataset.spaceView") != mode.rawValue {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(await shown.page("document.documentElement.dataset.spaceView") == mode.rawValue)
+            #expect(await shown.page("typeof window.hermes") == "undefined")
+            #expect(await shown.page("typeof window.webkit?.messageHandlers?.hermesSend") == "undefined")
+            #expect(await shown.page("document.querySelector('button').click(); document.body.innerText") == "Updated")
+        }
+        #expect(shown.opened.isEmpty)
     }
 
     @Test func aPageFromTheGatewayIsShownAsTallAsItIsInTheAppsColours() async throws {

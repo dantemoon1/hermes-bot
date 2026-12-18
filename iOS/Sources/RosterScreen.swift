@@ -32,7 +32,9 @@ struct RosterScreen: View {
     @State private var drafts = DraftRoutes()
     /// How far a phone's lists are turned from Bots to Chats.
     @State private var modeTurn = ModeTurn()
+    @State private var spacePreviews = SpacePreviews()
     @State private var sheet: Sheet?
+    @State private var selectedSpace: SpacePanel?
     /// The sheet presented: `sheet`, unless the palette is what shows for it.
     @State private var presented: Sheet?
     /// What is typed in search, and what was being typed in as the palette opened, which
@@ -66,7 +68,7 @@ struct RosterScreen: View {
     private var isWide: Bool { horizontal == .regular && vertical == .regular }
 
     private enum Sheet: String, Identifiable {
-        case settings, newBot, newGroup, search
+        case settings, newBot, newGroup, search, savedShares, catchUp, spaces, newSpace, spaceDetail
         var id: String { rawValue }
     }
     /// Whether a notification tapped waits for what is over the lists to go.
@@ -80,9 +82,46 @@ struct RosterScreen: View {
     @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
-        kept(inStep: asking(laidOut(Theme(scheme))))
-            .environment(\.isWide, isWide)
-            .environment(\.isCovered, isCovered)
+        VStack(spacing: 0) {
+            if presented == nil { ConnectionNotice(roster: roster) }
+            kept(inStep: asking(laidOut(Theme(scheme))))
+        }
+        .environment(\.spacePreviews, spacePreviews)
+        #if DEBUG && targetEnvironment(simulator)
+        .task(id: roster.phase) {
+            guard roster.gatewayIsFixed, roster.phase == .loaded,
+                  ProcessInfo.processInfo.arguments.contains("-HermieSpacesFixture") else { return }
+            if isWide { sheet = .spaces } else { modeTurn.select(.spaces, on: roster) }
+        }
+        #endif
+        .onAppear {
+            roster.onSignOutCacheScope = { [spacePreviews] scope in
+                spacePreviews.clearDisk(for: scope)
+            }
+        }
+        .onChange(of: roster.loadCount) {
+            // Immediately detach the previous gateway's disk scope so nothing reads or writes across servers.
+            spacePreviews.setScope(nil)
+            spacePreviews.clear()
+        }
+        .task(id: roster.phase == .loaded ? "\(roster.loadCount):\(roster.connectionGeneration)" : nil) {
+            guard roster.phase == .loaded else {
+                spacePreviews.setScope(nil)
+                return
+            }
+            let load = roster.loadCount
+            let gen = roster.connectionGeneration
+            let scope = await roster.gatewayCacheScope()
+            guard !Task.isCancelled, roster.phase == .loaded,
+                  roster.loadCount == load, roster.connectionGeneration == gen else { return }
+            spacePreviews.setScope(scope)
+        }
+        .environment(\.isWide, isWide)
+        .environment(\.isCovered, isCovered)
+        .environment(\.openSpace, { panel in
+            selectedSpace = panel
+            sheet = .spaceDetail
+        })
     }
 
     /// The wide layout's search is the Mac's palette, over the window; a phone's is a sheet.
@@ -160,11 +199,21 @@ struct RosterScreen: View {
         .sheet(item: $presented) { which in
             switch which {
             case .settings: SettingsScreen(roster: roster)
+            case .savedShares: SavedShares(roster: roster)
+            case .catchUp: CatchUpScreen(roster: roster, open: openFromSheet)
+            case .spaces: SpacesSheet(roster: roster, open: openFromSheet)
+                .presentationSizing(SpacesSize(width: width))
+                .id(roster.loadCount)
+            case .spaceDetail:
+                if let selectedSpace {
+                    SpaceDetail(roster: roster, panel: selectedSpace, open: openFromSheet).id(roster.loadCount)
+                }
+            case .newSpace: NewSpace(roster: roster, open: openFromSheet).id(roster.loadCount)
             case .newBot: NewBotScreen(roster: roster) { id in
                 roster.selectedID = id
                 roster.appMode = .bots
                 go(.bot(id))
-            }
+            }.id(roster.loadCount)
             case .newGroup: NewGroupScreen(roster: roster) { id in
                 roster.appMode = .bots
                 go(.group(id))
@@ -210,6 +259,12 @@ struct RosterScreen: View {
             if showingTarget?.isDraft == true { detailsAsk.paneOpen = false }
             prune()
             looked()
+        }
+        .onChange(of: ShareBridge.shared.arrival) {
+            guard !isCovered, scenePhase == .active, notifications.tapped == nil,
+                  notifications.pendingDecision == nil, ShareBridge.shared.request == nil,
+                  !ShareBridge.shared.pending.isEmpty else { return }
+            sheet = .savedShares
         }
         .onChange(of: scenePhase) { looked() }
         .onChange(of: appearsActive) { looked() }
@@ -261,7 +316,18 @@ struct RosterScreen: View {
         .onChange(of: roster.chatSelection) { follow() }
         // The lists change mode under a chat only by a way into the other mode's chat,
         // which sets the path itself; the pill shows only on the lists.
-        .onChange(of: roster.appMode) { modeChanged() }
+        .onChange(of: roster.appMode) {
+            if roster.appMode == .chats { modeTurn.showsSpaces = false }
+            modeChanged()
+        }
+        .onChange(of: notifications.catchUpRequested != nil && roster.phase == .loaded && !roster.setupCoversWindow && !isCovered, initial: true) { _, ready in
+            guard ready, let start = notifications.catchUpRequested else { return }
+            notifications.catchUpRequested = nil
+            guard ContinuousClock.now < start + .seconds(45), notifications.tapped == nil,
+                  ShareBridge.shared.request == nil, VoiceShortcut.shared.id == nil else { return }
+            modeTurn.select(.bots, on: roster)
+            sheet = .catchUp
+        }
         // A refused delete turns to the group again.
         .onChange(of: routeIsDeleting) { looked() }
         // A group shown from elsewhere (one just made) is the one on screen; one put away
@@ -280,6 +346,7 @@ struct RosterScreen: View {
         }
         .onChange(of: roster.phase == .loaded) { if path.isEmpty { showSelected() } }
         .onChange(of: isWide) {
+            modeTurn.showsSpaces = false
             if path.isEmpty { showSelected() }
             looked()
         }
@@ -310,11 +377,8 @@ struct RosterScreen: View {
         } else {
             lists(theme)
                 .overlay(alignment: .bottom) {
-                    // Bots and Chats, on the lists only: gone inside a chat.
-                    // Not before the gateway has said whether it lists chats, so a gateway that
-                    // does not never shows the switch only to take it away.
-                    if roster.phase == .loaded, showsChats || roster.appMode == .chats {
-                        ModePill(roster: roster, turn: modeTurn)
+                    if roster.phase == .loaded {
+                        ModePill(roster: roster, turn: modeTurn, hasChats: showsChats || roster.appMode == .chats)
                             .padding(.bottom, 8)
                     }
                 }
@@ -325,6 +389,10 @@ struct RosterScreen: View {
     private func lists(_ theme: Theme) -> some View {
         if roster.phase == .loaded {
             ModePager(roster: roster, turn: modeTurn, hasChats: showsChats, isOnScreen: path.isEmpty) {
+                SpacesFeed(roster: roster, active: modeTurn.selected(roster) == .spaces && path.isEmpty && !isCovered,
+                           create: { sheet = .newSpace }, open: openFromSheet)
+                    .id(roster.loadCount)
+            } bots: {
                 list(theme)
             } chats: {
                 ChatsList(
@@ -388,6 +456,9 @@ struct RosterScreen: View {
         WideSidebar(
             roster: roster, isRail: sidebar == .rail, showsChats: showsChats,
             open: open, toggleRail: expand, settings: { sheet = .settings }, search: search,
+            savedShares: { sheet = .savedShares },
+            catchUp: { sheet = .catchUp },
+            spaces: { sheet = .spaces },
             newBot: { sheet = .newBot }, newGroup: { sheet = .newGroup }, newChat: newChat,
             botMenu: menu(for:), groupMenu: menu(for:), chatMenu: menu(for:))
     }
@@ -466,6 +537,12 @@ struct RosterScreen: View {
         var still = Transaction()
         still.disablesAnimations = true
         withTransaction(still) { path = [route] }
+    }
+
+    private func openFromSheet(_ route: Route) {
+        sheet = nil
+        modeTurn.select(.bots, on: roster)
+        open(route)
     }
 
     /// From the sidebar.
@@ -801,7 +878,10 @@ struct RosterScreen: View {
         waitingFor = target
         Task {
             try? await Task.sleep(for: .seconds(30))
-            if notifications.tapped == target { notifications.tapped = nil }
+            if notifications.tapped == target {
+                notifications.tapped = nil
+                notifications.pendingDecision = nil
+            }
             if waitingFor == target { waitingFor = nil }
         }
     }
@@ -822,6 +902,7 @@ struct RosterScreen: View {
             // Where the gateway could not be asked, it waits for the list to be read again.
             guard isKnown else { return waitForTapped() }
             // It may have gone on in another session, or be gone.
+            if chat == nil { notifications.pendingDecision = nil }
             notifications.tapped = chat.map { .chat($0.id, root: session) }
         }
     }
@@ -893,7 +974,9 @@ struct RosterScreen: View {
     /// the lists or a chat.
     private var isCoveredOtherwise: Bool {
         covered || sheet != nil || deleting != nil || deletingChat != nil || deletingGroup != nil || problem != nil
-            || detailsAsk.hasSheet || detailsAsk.isAttaching || detailsAsk.previewing != nil || showingChat?.confirming != nil
+            || detailsAsk.hasSheet || detailsAsk.voiceGuideOpen || detailsAsk.isAttaching
+            || detailsAsk.goalOpen
+            || detailsAsk.previewing != nil || showingChat?.confirming != nil
     }
 
     /// Whether to restart Hermes for an update of the notifications plugin is asked, once.
@@ -969,7 +1052,24 @@ struct RosterScreen: View {
         case .loaded:
             ScrollView {
                 LazyVStack(spacing: 0) {
+                    SavedSharesButton { sheet = .savedShares }
+                    CatchUpButton(roster: roster) { sheet = .catchUp }
                     if let main = roster.mainBot { row(main, theme) }
+                    if roster.otherBots.isEmpty, roster.mainBot != nil, !roster.cannotMakeBots {
+                        Button { sheet = .newBot } label: {
+                            HStack(spacing: 14) {
+                                HStack(spacing: -7) {
+                                    ForEach(BotStarter.allCases.prefix(3)) { BotAvatar($0.look, size: 26) }
+                                }.accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Add a bot").font(.headline)
+                                    Text("Trips, Books, Daily and more").font(.subheadline).foregroundStyle(theme.secondaryText)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(theme.secondaryText)
+                            }.padding(16).background(theme.bubble, in: .rect(cornerRadius: 22))
+                        }.buttonStyle(.plain).padding(.horizontal, 18).padding(.top, 14)
+                    }
                     ForEach(roster.otherBots) { row($0, theme) }
                     // Group chats: a section of their own under the bots, where the gateway
                     // has them and there are bots enough to make one.
@@ -1012,7 +1112,7 @@ struct RosterScreen: View {
     private func bar(_ theme: Theme) -> some View {
         GlassEffectContainer {
         HStack {
-            // The gateway's badge: Settings.
+            // The gateway's badge, as the reference's account badge: Settings.
             Button { sheet = .settings } label: {
                 // The name's first letter; an address has none worth showing.
                 let first = (roster.gatewayNickname ?? "").trimmingCharacters(in: .whitespaces).first
@@ -1031,7 +1131,9 @@ struct RosterScreen: View {
                 RoundButton(symbol: "magnifyingglass", label: "Search", action: search)
                 // One button, so only what is in it changes as the lists turn.
                 let makesChat = roster.appMode == .chats
-                if makesChat ? roster.regularChatsPhase != .unsupported : !roster.cannotMakeBots {
+                if modeTurn.selected(roster) == .spaces {
+                    RoundButton(symbol: "plus", label: "New Space") { sheet = .newSpace }
+                } else if makesChat ? roster.regularChatsPhase != .unsupported : !roster.cannotMakeBots {
                     RoundButton(symbol: makesChat ? "square.and.pencil" : "plus", label: makesChat ? "New Chat" : "New Bot") {
                         if makesChat { newChat() } else { sheet = .newBot }
                     }

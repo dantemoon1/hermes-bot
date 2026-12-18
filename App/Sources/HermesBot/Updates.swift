@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import Sparkle
 
-/// Installing new versions of the app, with Sparkle. Sparkle looks at the
+/// Installing new versions of the app, with Sparkle (issue 44). Sparkle looks at the
 /// release feed once a day (its own schedule; the person can turn it off in Settings),
 /// and offers a newer version in its own window, where it is downloaded, checked against
 /// the app's EdDSA key and installed. "Check for Updates…" in the app menu looks at once.

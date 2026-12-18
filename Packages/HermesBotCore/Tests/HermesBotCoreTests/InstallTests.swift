@@ -35,7 +35,7 @@ struct InstallTests {
     }
 
     /// The pretend installer, told where to put its pretend `hermes` command. Nothing in
-    /// it or in the command it writes can reach a real Hermes.
+    /// it or in the command it writes can reach the owner's real Hermes.
     private func pretendInstaller(origin: String, delay: Double = 0, ensureDelay: Double = 0) throws -> PretendInstall {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("install-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

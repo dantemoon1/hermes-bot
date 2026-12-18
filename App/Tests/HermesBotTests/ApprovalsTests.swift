@@ -7,7 +7,7 @@ import Testing
 @testable import HermesBotCore
 import PretendGateway
 
-/// The approval mode in Settings: proved against the gateway's own `profiles.list`,
+/// The approval mode in Settings (issue 43): proved against the gateway's own `profiles.list`,
 /// per-bot scoped only, stopping at the first transport failure or cancel, and invalidated on
 /// any roster or connection change.
 @MainActor
@@ -89,7 +89,7 @@ struct ApprovalsTests {
         }
     }
 
-    /// A bot created from another device before Settings opens is not
+    /// Sol's blocker (issue 43): a bot created from another device before Settings opens is not
     /// in this client's cached roster, yet reading and changing MUST include it from `profiles.list`.
     @Test func aBotMadeElsewhereBeforeSettingsOpensIsIncludedInReadsAndChanges() async throws {
         let pretend = try await Pretend()
@@ -177,7 +177,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == nil)
     }
 
-    /// Deleting a bot locally (`forget` removes it before
+    /// Sol and Neon's should (issue 43): deleting a bot locally (`forget` removes it before
     /// `take` runs) must invalidate a shown `.mixed` or `.every` mode immediately.
     @Test func deletingABotLocallyMakesAShownModeUnconfirmed() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-mixed")
@@ -218,7 +218,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "The bots on the gateway changed since this was read.")
     }
 
-    /// After a connection drop and automatic reconnect to a gateway
+    /// Sol's should (issue 43): after a connection drop and automatic reconnect to a gateway
     /// whose settings differ, an open Settings must NOT keep the old connection's mode.
     @Test func aDroppedConnectionAndAutoReconnectInvalidatesAShownMode() async throws {
         let pretend = try await Pretend()
@@ -244,7 +244,7 @@ struct ApprovalsTests {
         #expect(roster.approvals == .every(.smart))
     }
 
-    /// Once offered, a readback refused as unsupported (and a later
+    /// Sol's should (issue 43): once offered, a readback refused as unsupported (and a later
     /// Try Again refused as unsupported) stays `.unconfirmed` with Try Again — never `.unavailable`.
     @Test func anUnsupportedReadbackAfterAWriteKeepsUnconfirmedAndTryAgain() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-readback-unsupported")
@@ -295,7 +295,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem?.hasPrefix("Couldn't change it for \(main.title)") == true)
     }
 
-    /// Stop a change at the first transport error or timeout and never
+    /// Neon's should (issue 43): stop a change at the first transport error or timeout and never
     /// multiply timeouts across bots.
     @Test func aChangeStopsAtTheFirstTimeoutWithoutMultiplyingTimeouts() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-hang-on-set")
@@ -317,7 +317,7 @@ struct ApprovalsTests {
         #expect(elapsed < .milliseconds(1000))
     }
 
-    /// Stop at the first connection drop during a change without
+    /// Neon's should (issue 43): stop at the first connection drop during a change without
     /// attempting remaining bots.
     @Test func aChangeStopsAtTheFirstDroppedConnection() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-drop-on-set")
@@ -334,7 +334,7 @@ struct ApprovalsTests {
         #expect(writes.count == 1)
     }
 
-    /// Cancelling on the last bot ends cleanly without "Couldn't change it for ".
+    /// Neon's should (issue 43): cancelling on the last bot ends cleanly without "Couldn't change it for ".
     @Test func cancellingAChangeOnTheLastBotReportsStoppedNotAnEmptyBotList() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-slow")
         let roster = await open(pretend)
@@ -355,7 +355,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem?.contains("Couldn't change it for") != true)
     }
 
-    /// Settings opened before the roster has loaded reads again once
+    /// Neon's should (issue 43): Settings opened before the roster has loaded reads again once
     /// the roster finishes loading.
     @Test func settingsOpenedBeforeRosterLoadsReadsAgainOnceLoaded() async throws {
         let pretend = try await Pretend()
@@ -513,7 +513,7 @@ struct ApprovalsTests {
         #expect(last.values.allSatisfy { $0 == "manual" })
     }
 
-    /// While Settings stays open, a bot created or mode changed
+    /// Sol R1 & SWE-2.1 R1/R2 (round 1): while Settings stays open, a bot created or mode changed
     /// on another client (with NO manual `refreshBots()` and NO `sessions.changed` event) updates
     /// Settings automatically via the quiet periodic recheck, and a gateway failure expires it.
     @Test func openSettingsRechecksRemoteBotAndModeChangesWithoutManualRefresh() async throws {
@@ -550,7 +550,7 @@ struct ApprovalsTests {
         try await until("Settings to notice remote mode change", within: 5) { first.approvals == .every(.off) }
     }
 
-    /// If the final `profiles.list` bookend captured the old roster and arrives
+    /// Sol R2 (round 1): if the final `profiles.list` bookend captured the old roster and arrives
     /// after a refresh already applied a newer roster, `readApprovals()` must end `.unconfirmed`
     /// rather than publishing the stale claim.
     @Test func aDelayedFinalBookendCannotPublishAfterANewerRosterWasObserved() async throws {
@@ -572,7 +572,7 @@ struct ApprovalsTests {
         #expect(roster.approvals != .every(.manual))
     }
 
-    /// A newer roster reading that contradicts the in-flight check counts even
+    /// Sol R5 (round 2): a newer roster reading that contradicts the in-flight check counts even
     /// when it leaves the cached roster as it was. The gateway gains a bot before the check (the
     /// cached roster never hears of it), both bookends list it, it is deleted, and a refresh
     /// matching the cached roster arrives before the delayed final bookend.
@@ -599,7 +599,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "The bots on the gateway changed while this was read.")
     }
 
-    /// A quiet recheck keeps saying which bots a change could not reach while
+    /// Sol R6 (round 2): a quiet recheck keeps saying which bots a change could not reach while
     /// the gateway still does not hold what was asked for; asking again clears it.
     @Test func aQuietRecheckKeepsSayingWhereAChangeDidNotGo() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-set-refused")
@@ -617,7 +617,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem?.hasPrefix(refused) == true)
 
         // A reading the person did not ask for (Settings opening, the roster loading again)
-        // keeps it too.
+        // keeps it too (GLM, round 3).
         await roster.readApprovals()
         #expect(roster.approvals == .every(.manual))
         #expect(roster.approvalsProblem?.hasPrefix(refused) == true)
@@ -628,7 +628,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == nil)
     }
 
-    /// A `profiles.list` answer that never reaches the roster
+    /// Sol R5 and SWE-2.1 R3 (round 3): a `profiles.list` answer that never reaches the roster
     /// (here, the fresh read a rename makes before saving) still counts against a check.
     @Test func aListReadThatNeverReachesTheRosterStillContradictsAnInFlightCheck() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-stale-bookend")
@@ -649,7 +649,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "The bots on the gateway changed while this was read.")
     }
 
-    /// A bot list heard on the connection after a mode was confirmed withdraws
+    /// Sol R7 (round 4): a bot list heard on the connection after a mode was confirmed withdraws
     /// the claim when it lists other bots, even when it never reaches the roster; so one heard in
     /// the moment a check confirms cannot leave a stale claim standing.
     @Test func aBotListHeardAfterConfirmingWithdrawsTheClaim() async throws {
@@ -666,7 +666,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "The bots on the gateway changed since this was read.")
     }
 
-    /// A bot list heard after a check's last read and before it confirms
+    /// Sol R7 (round 5): a bot list heard after a check's last read and before it confirms
     /// stops it, though no claim was shown to withdraw when its word came.
     @Test func aBotListHeardJustBeforeConfirmingStopsTheCheck() async throws {
         let pretend = try await Pretend()
@@ -686,7 +686,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "The bots on the gateway changed while this was read.")
     }
 
-    /// What kept the last change from a bot is still said beside the reason a
+    /// Sol R8 (round 5): what kept the last change from a bot is still said beside the reason a
     /// shown mode stopped being confirmed.
     @Test func aChangesNoteIsSaidBesideWhyAModeIsNoLongerConfirmed() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-set-refused")
@@ -709,7 +709,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "Lost the connection to the gateway. \(refused)")
     }
 
-    /// A change some bots refused, stopped by something else before it is
+    /// Sol R8 (round 6): a change some bots refused, stopped by something else before it is
     /// confirmed, says both, and leaves only the refusal as its note.
     @Test func aRefusedChangeThatIsInterruptedSaysBoth() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-set-refused")
@@ -731,7 +731,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem?.hasPrefix("Couldn't change it for \(main.title)") == true)
     }
 
-    /// While Settings writes a mode, no message goes in an open chat, as
+    /// Codex P1 on PR 60: while Settings writes a mode, no message goes in an open chat, as
     /// while chat's own `/approvals` is on its way, so none runs under the mode being left.
     @Test func noMessageGoesWhileSettingsChangesTheMode() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-slow")
@@ -753,7 +753,7 @@ struct ApprovalsTests {
         #expect(!chat.approvalsHeld)
     }
 
-    /// A chat made while a change is written, here a new bot's, holds its
+    /// SWE-2.1 on PR 60: a chat made while a change is written, here a new bot's, holds its
     /// messages too, since the hold is the roster's and not a list of chats taken at the start.
     @Test func aChatMadeWhileTheModeIsWrittenIsHeldToo() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-hang-on-set")
@@ -771,7 +771,7 @@ struct ApprovalsTests {
         try await until("the hold to lift", within: 5) { !roster.chat(for: made).approvalsHeld }
     }
 
-    /// Hermes starts a new bot at its default mode, so a bot made here
+    /// Owner's ask on PR 60: Hermes starts a new bot at its default mode, so a bot made here
     /// is given the mode every bot was shown to have, and every bot has it again.
     @Test func aBotMadeHereIsGivenTheModeEveryBotHas() async throws {
         let pretend = try await Pretend()
@@ -787,7 +787,7 @@ struct ApprovalsTests {
         #expect(roster.approvals == .every(.manual))
     }
 
-    /// A bot that refused the change is still named when a later bot stops
+    /// Codex P2 on PR 60: a bot that refused the change is still named when a later bot stops
     /// it, and stays as the note afterwards.
     @Test func aRefusalBeforeAStopIsStillSaid() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-refuse-then-hang")
@@ -808,7 +808,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "Couldn't change it for \(main.title).")
     }
 
-    /// Two bots made one after another are both given the mode, though
+    /// GLM and SWE-2.1 on PR 60: two bots made one after another are both given the mode, though
     /// the first one's making leaves what is shown Not confirmed until Settings reads again.
     @Test func twoBotsMadeInTurnAreBothGivenTheMode() async throws {
         let pretend = try await Pretend()
@@ -826,7 +826,7 @@ struct ApprovalsTests {
         #expect(roster.approvals == .every(.manual))
     }
 
-    /// A check stopped by a chat `/approvals` change says so, not that the bots changed.
+    /// GLM R1 (round 3): a check stopped by a chat `/approvals` change says so, not that the bots changed.
     @Test func aCheckStoppedByAChatChangeSaysWhy() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-slow")
         let roster = await open(pretend)
@@ -841,7 +841,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == "A bot's approval mode was changed in chat.")
     }
 
-    /// A first read that fails for a moment does not hide the
+    /// Sol R7 and SWE-2.1 (round 2): a first read that fails for a moment does not hide the
     /// setting for the rest of the visit; the quiet recheck asks again and finds it.
     @Test func aFirstReadThatFailsForAMomentIsAskedAgainQuietly() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-hang-once")
@@ -858,7 +858,7 @@ struct ApprovalsTests {
         #expect(roster.approvalsProblem == nil)
     }
 
-    /// Running `/approvals <mode>` in chat invalidates a confirmed
+    /// Neon R1 & Sol R3 (round 1): running `/approvals <mode>` in chat invalidates a confirmed
     /// mode in Settings immediately and upon completion, without needing a roster refresh.
     @Test func changingApprovalsViaChatSlashCommandInvalidatesSettings() async throws {
         let pretend = try await Pretend()
@@ -884,7 +884,7 @@ struct ApprovalsTests {
         #expect(roster.approvals == .mixed)
     }
 
-    /// A first-discovery read overtaken by `load()` while awaiting
+    /// Neon R2 (round 1): a first-discovery read overtaken by `load()` while awaiting
     /// `keepsSettingsPerBot()` or mid-read must stay `.unknown` (never `.unavailable` or `.unconfirmed`).
     @Test func anOvertakenFirstDiscoveryReadDoesNotCommitUnavailableOrOffered() async throws {
         // Case 1: overtaken during keepsSettingsPerBot() on a late-greeting session authority.
@@ -908,7 +908,7 @@ struct ApprovalsTests {
         #expect(slowRoster.approvals == .unknown)
     }
 
-    /// An uncertain `delete(_:)` failure where `refreshBots()` also fails
+    /// Neon R3 (round 1): an uncertain `delete(_:)` failure where `refreshBots()` also fails
     /// (with the socket still open) must still invalidate a confirmed approval mode.
     @Test func anUncertainDeleteFailureWithFailedRefreshInvalidatesApprovals() async throws {
         let pretend = try await Pretend(whenBusy: "approvals-uncertain-delete")

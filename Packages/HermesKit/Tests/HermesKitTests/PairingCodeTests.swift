@@ -32,6 +32,9 @@ struct PairingCodeTests {
         #expect(PairingCode.isLoopback("http://127.0.0.1:9119"))
         #expect(PairingCode.isLoopback("http://localhost:9119"))
         #expect(PairingCode.isLoopback("http://[::1]:9119"))
+        #expect(PairingCode.isLoopback("http://[::]:9120"))
+        #expect(PairingCode.isLoopback("http://0.0.0.0:9120"))
+        #expect(PairingCode.isLoopback("http://localhost.:9120"))
         #expect(!PairingCode.isLoopback("http://192.168.1.20:9119"))
         #expect(!PairingCode.isLoopback("https://nas.tail1234.ts.net"))
     }

@@ -10,6 +10,9 @@ __pycache__/
 iOS/HermesBot.xcodeproj/
 iOS/Info.plist
 iOS/Notifications-Info.plist
+iOS/Activity-Info.plist
+iOS/Share-Info.plist
 iOS/*.entitlements
 iOS/Local.xcconfig
 *.provisionprofile
+iOS/Activity/ControlSymbols.xcassets/

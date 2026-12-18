@@ -5,18 +5,18 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-/// A file a bot handed over in its chat: a picture shown where it stands, anything else as
-/// a card with its name and a way to keep it. A tap on a picture, or on a video's card,
-/// opens it full screen in Quick Look (`FilePreview`).
-///
-/// The file is on the gateway, where the bot put it, and is read from there. Nothing a bot
-/// hands over is ever run by the app: a picture is drawn, a picture or a video whose bytes
-/// say it is one is shown by Quick Look, and any other file is only handed to the share
-/// sheet, where the person chooses where it goes.
+/// Files stay scoped to the conversation. Raster images can open larger, PDFs
+/// show rendered pages, and other documents keep their existing export path.
 struct HandedFile: View {
     let path: String
+    @State private var document: Data?
+    private var isPDF: Bool {
+        !isOwn && !isGone && why == nil && (path as NSString).pathExtension.lowercased() == "pdf"
+    }
+
     let target: ChatTarget
     let roster: RosterModel
+    var tile = false
     /// The reply it stands in is finished. Until then the name may be only partly
     /// arrived, and nothing is fetched or saved by it.
     var isSettled = true
@@ -54,26 +54,30 @@ struct HandedFile: View {
     /// Kinds this app draws itself. Never by what a file says it is, only by its name:
     /// a vector picture can carry a script, and is kept as a file.
     nonisolated static func isPicture(_ path: String) -> Bool {
-        ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "tiff", "tif"].contains((path as NSString).pathExtension.lowercased())
+        ReplyRun.isPicture(path)
     }
 
     var body: some View {
         let theme = Theme(scheme)
         Group {
-            if Self.isPicture(path), !showsCard {
+            if let document, isPDF {
+                VStack(alignment: .leading) {
+                    ReplyPDF(name: name, theme: theme, data: document, saving: isSaving, save: save)
+                        .measureReply(.pdf)
+                    if let problem { Text(problem).font(.footnote).foregroundStyle(theme.secondaryText) }
+                }
+            } else if isPDF && !showsCard {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 96)
+            } else if Self.isPicture(path), !showsCard {
                 if let picture {
                     VStack(alignment: isOwn ? .trailing : .leading, spacing: 4) {
-                        Button(action: open) {
-                            Image(uiImage: picture)
-                                .resizable()
-                                .scaledToFit()
-                                // The person's own a little smaller, beside their words.
-                                .frame(maxWidth: min(picture.size.width, isOwn ? 240 : 300), maxHeight: isOwn ? 300 : 360, alignment: .leading)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.bubbleEdge))
+                        ReplyImageButton(action: open) {
+                            ReplyPicture(image: Image(uiImage: picture), path: path, tile: tile, theme: theme,
+                                         width: isOwn ? min(picture.size.width, 240) : 420, height: isOwn ? 300 : 380)
                                 .opacity(opening == nil && !isSaving ? 1 : 0.6)
                         }
                         .buttonStyle(PressDims())
+                        .measureReply(tile || isOwn ? nil : .image)
                         .disabled(!isSettled || opening != nil || isSaving)
                         .accessibilityLabel("Picture, \(name)")
                         .accessibilityHint("Shows full screen")
@@ -89,11 +93,16 @@ struct HandedFile: View {
                 } else {
                     RoundedRectangle(cornerRadius: 12)
                         .fill(theme.codeBlock)
-                        .frame(width: 220, height: 150)
+                        .frame(width: tile ? nil : 220, height: tile ? nil : 150)
                         .overlay(ProgressView())
                         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.bubbleEdge))
                         .accessibilityLabel("Loading picture, \(name)")
                 }
+            } else if tile {
+                Button { save() } label: {
+                    Image(systemName: "photo.badge.exclamationmark").frame(maxWidth: .infinity, maxHeight: .infinity)
+                }.buttonStyle(.plain).disabled(foundGone || isGone || isSaving || !isSettled)
+                    .accessibilityLabel("Image unavailable, save \(name)")
             } else {
                 card(theme)
             }
@@ -101,10 +110,11 @@ struct HandedFile: View {
         .onScrollVisibilityChange(threshold: 0.01) { isInSight = $0 }
         // Fetched once the reply is finished and the picture is in sight, and once only.
         .task(id: isSettled && isInSight) {
-            guard isSettled, isInSight, Self.isPicture(path), picture == nil, !showsCard else { return }
+            guard isSettled, isInSight, Self.isPicture(path) || isPDF, picture == nil, document == nil, !showsCard else { return }
             do {
                 let file = try await roster.file(at: path, from: target, limit: PickedFile.pictureLimit)
                 guard !Task.isCancelled else { return }
+                if isPDF { document = file.data; return }
                 // Read off the main thread: decoding is the costly part.
                 let image = await PictureMaker.shared.picture(from: file.data)
                 guard !Task.isCancelled else { return }
@@ -229,8 +239,10 @@ struct HandedFile: View {
         Task {
             defer { isSaving = false }
             do {
-                let file = try await roster.file(at: path, from: target)
-                let place = try await FilePreview.written(file.data, named: Self.plainName(name))
+                let bytes: Data
+                if let document { bytes = document }
+                else { bytes = try await roster.file(at: path, from: target).data }
+                let place = try await FilePreview.written(bytes, named: Self.plainName(name))
                 sharing = SharedFile(url: place)
             } catch is CancellationError {
             } catch let error as CocoaError {
@@ -335,7 +347,7 @@ struct PickedChip: View {
         let theme = Theme(scheme)
         Group {
             if file.isPicture {
-                // A picture: a thumbnail with its close button on the corner.
+                // A picture as the reference has it: a thumbnail with its close button on the corner.
                 Group {
                     if let picture {
                         Image(uiImage: picture).resizable().scaledToFill()

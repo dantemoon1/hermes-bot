@@ -48,12 +48,13 @@ class Sent(list):
 class Plugin:
     def __init__(self, host, relay=RELAY):
         self.held, self.sent, self.profile, self.now = Held(), Sent(), "default", 1000.0
-        self.push = Push(later=self.held, sender=self.sent, relay=lambda: relay,
+        self.activities = Sent()
+        self.push = Push(later=self.held, sender=self.sent, activity_sender=self.activities, relay=lambda: relay,
                          home=lambda: host.home(self.profile), clock=lambda: self.now)
         keys.note_paired()
 
     def reply(self, session, text, asked="Hello", **end):
-        self.push.pre_llm_call(session_id=session, user_message=asked)
+        self.push.pre_llm_call(session_id=session, user_message=asked, turn_id="t1")
         if text is not None:
             self.push.post_llm_call(session_id=session, user_message=asked, assistant_response=text, turn_id="t1")
         self.push.on_session_end(session_id=session, turn_id="t1", **{"completed": True, "failed": False, "interrupted": False, **end})
@@ -157,9 +158,155 @@ def test_what_is_no_reply_to_the_person(plugin, how):
 
 
 def test_a_bot_that_speaks_unasked(plugin):
-    # A routine's output is a turn of the bot's own chat.
     plugin.reply("main", "Rain today; take a coat.", asked="[IMPORTANT: a routine ran]")
     assert plugin.said()[0][1]["body"] == "Rain today; take a coat."
+
+
+# cron/scheduler_delivery.py: bot_chat_message, as submitted by the live owner.
+# The job label, raw result and suggested profile are deliberately unrelated to the target.
+ROUTINE = ('[Cronjob "[bot:garden] Flight tracker" output — scheduled job, not the user. '
+           'Review it, act on anything that needs action, and summarize for the chat.]\n\n'
+           'Private sync record 1234')
+
+
+def test_routine_only_notifies_from_the_receiving_bot_chat(plugin, host):
+    # First the scheduled run (no push), then the target's own turn.
+    host.session("worker", title="Bot Chat", source="cron")
+    plugin.reply("worker", "Private sync record 1234")
+    plugin.profile = "trips"
+    host.session("tip", "trips", title="Bot Chat #2", source="gui", parent_session_id="prior")
+    host.session("prior", "trips", title="Bot Chat", source="gui", end_reason="compression")
+    plugin.reply("tip", "**Lisbon** dropped to $412.\n::preview{file=\"private.html\"}", asked=ROUTINE)
+    plugin.profile = "default"
+    plugin.held.go()
+    (_, event, _), = plugin.sent
+    assert set(event) == {"v", "kind", "event_id", "thread_id", "collapse_id", "sent_at", "sealed"}
+    assert event["kind"] == "reply"
+    mine = keys.load_or_make_keys()
+    assert event["thread_id"] == sealing.opaque_id("thread", "bot:trips", mine)
+    assert event["collapse_id"] == sealing.opaque_id("collapse", "bot:trips", mine)
+    assert plugin.said() == [("reply", {
+        "v": 1, "title": "Trips & Tickets", "body": "Lisbon dropped to $412.", "to": "bot:trips",
+    })]
+    assert [change["thread_id"] for _, change, _ in plugin.activities] == [event["thread_id"]]
+
+
+@pytest.mark.parametrize("reply", [
+    "[SILENT] Nothing changed.", "NO_REPLY\nUpdated", "Updated.\n[SILENT]", "**Done!**",
+    "Panel refreshed.", "No changes detected.", '::preview{file="weather.html"}',
+    "MEDIA:/private/weather.png", "  ",
+])
+def test_routine_refresh_alone_stays_quiet(plugin, reply):
+    plugin.reply("main", reply, asked=ROUTINE)
+    assert plugin.said() == []
+
+
+def test_silent_routine_cannot_cancel_another_held_reply(plugin):
+    plugin.reply("main", "Your appointment moved.")
+    plugin.reply("main", "Panel refreshed.", asked=ROUTINE)
+    assert plugin.said()[0][1]["body"] == "Your appointment moved."
+
+
+def test_routine_filter_keeps_real_news_and_interactive_replies(plugin):
+    plugin.reply("main", "Panel updated. Rain starts at 3.", asked=ROUTINE)
+    assert plugin.said()[0][1]["body"] == "Panel updated. Rain starts at 3."
+    plugin.reply("main", "Panel updated.", asked="Refresh my panel.")
+    assert plugin.said()[0][1]["body"] == "Panel updated."
+    plugin.reply("main", "Done!", asked='[Cronjob "test"] How do I make a schedule?')
+    assert plugin.said()[0][1]["body"] == "Done!"
+
+
+def test_routine_does_not_guess_by_session_key_or_name(plugin, host):
+    host.session("ordinary", title="Flight tracker", source="gui")
+    host.session("other", title="Bot Chat", source="gui", session_key="missing")
+    host.session("external", title="Bot Chat", source="telegram")
+    for session in ("ordinary", "missing", "external"):
+        plugin.reply(session, "Private sync record", asked=ROUTINE)
+    assert plugin.said() == [] and plugin.activities == []
+
+
+def test_routine_does_not_guess_at_a_profile(plugin, host, tmp_path):
+    home = tmp_path / "unknown"
+    home.mkdir()
+    shutil.copy(host.home() / "state.db", home)
+    plugin.push._home = lambda: home
+    plugin.reply("main", "Private sync record", asked=ROUTINE)
+    assert plugin.said() == [] and plugin.activities == []
+
+
+def test_routine_acknowledged_on_another_device(plugin, host):
+    plugin.profile = "trips"
+    plugin.reply("trip", "Rain starts at 3.", asked=ROUTINE)
+    host.profile("trips", "ui_meta:\n  hermes-bot:\n    read: 201\n")
+    assert plugin.said() == []
+
+
+def test_routine_requires_a_sealed_preview(plugin, monkeypatch):
+    monkeypatch.setattr(sealing, "seal", lambda *_: None)
+    plugin.reply("main", "Rain starts at 3.", asked=ROUTINE)
+    assert plugin.said() == []
+
+
+def test_routine_respects_muted_diagnostics_and_uses_existing_failure_words(plugin, monkeypatch):
+    plugin.reply("main", None, asked=ROUTINE, failed=True, completed=False)
+    assert plugin.said() == [("turn_error", {"v": 1, "title": "Hermes", "body": words.FAILED, "to": "bot:default"})]
+    muted = types.ModuleType("agent.notification_presentation")
+    muted.event_presentation_muted = lambda event, session: event == "message.complete" and session == "main"
+    monkeypatch.setitem(sys.modules, muted.__name__, muted)
+    plugin.reply("main", "Private diagnostic", asked=ROUTINE)
+    assert plugin.said() == []
+
+
+def test_routine_pre_hook_without_id_still_handles_failure(plugin):
+    plugin.push.pre_llm_call(session_id="main", user_message=ROUTINE)
+    plugin.push.on_session_end(session_id="main", turn_id="new", failed=True)
+    assert plugin.said() == [("turn_error", {"v": 1, "title": "Hermes", "body": words.FAILED, "to": "bot:default"})]
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["failed"]
+
+
+def test_routine_inherits_missing_id_only_until_post_hook(plugin):
+    plugin.push.pre_llm_call(session_id="main", user_message=ROUTINE)
+    plugin.push.post_llm_call(session_id="main", turn_id="new", assistant_response="Done.")
+    plugin.push.on_session_end(session_id="main", turn_id="old", failed=True)
+    assert plugin.said() == [] and plugin.activities == []
+    plugin.push.on_session_end(session_id="main", turn_id="new", completed=True)
+    assert plugin.said() == []
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["finished"]
+
+
+def test_ordinary_activity_can_end_by_session_key(plugin, host):
+    host.session("other", title="Bot Chat", source="gui", session_key="legacy-key")
+    plugin.push.on_session_end(session_id="legacy-key", completed=True)
+    assert plugin.said() == []
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["finished"]
+
+
+def test_same_session_and_turn_ids_do_not_mix_profiles(plugin, host):
+    host.session("main", "trips", title="Bot Chat", source="gui")
+    for profile in ("default", "trips"):
+        plugin.profile = profile
+        plugin.push.post_llm_call(session_id="main", turn_id="same", user_message=ROUTINE, assistant_response=profile)
+    for profile in ("default", "trips"):
+        plugin.profile = profile
+        plugin.push.on_session_end(session_id="main", turn_id="same", completed=True)
+    plugin.held.go()
+    assert len({event["event_id"] for _, event, _ in plugin.sent}) == 2
+    assert [(said["to"], said["body"]) for _, said in plugin.said()] == [
+        ("bot:default", "default"), ("bot:trips", "trips"),
+    ]
+
+
+def test_unrelated_worker_or_delayed_hook_cannot_take_a_reply(plugin):
+    plugin.push.post_llm_call(session_id="main", user_message=ROUTINE, assistant_response="Rain starts at 3.", turn_id="a")
+    plugin.push.on_session_end(session_id="main", turn_id="before", completed=True)
+    plugin.push.pre_llm_call(session_id="main", platform="cron")
+    plugin.push.post_llm_call(session_id="main", platform="cron", assistant_response="raw")
+    plugin.push.on_session_end(session_id="main", platform="cron", failed=True)
+    assert plugin.said() == [] and plugin.activities == []
+    plugin.push.on_session_end(session_id="main", turn_id="a", completed=True)
+    plugin.profile = "trips"
+    plugin.push.pre_llm_call(session_id="main")
+    assert plugin.said()[0][1]["body"] == "Rain starts at 3."
 
 
 def test_answering_again_takes_it_back(plugin):
@@ -241,7 +388,21 @@ def test_a_group_only_for_approval(plugin, host):
     plugin.reply("seat", "I think so")
     plugin.push.on_human_input_request(kind="clarify", request_id="q", session_id="seat")
     plugin.push.on_human_input_request(kind="approval", request_id="a", session_id="seat")
-    assert plugin.said() == [("approval", {"v": 1, "title": "Weekend", "body": "Waiting for approval", "to": "group:room-7"})]
+    assert plugin.said() == [("approval", {"v": 1, "title": "Weekend", "body": "Waiting for approval", "to": "group:room-7", "request": "a"})]
+    plugin.push.on_human_input_resolved(request_id="a")
+    plugin.reply("seat", "Done")
+    plugin.held.go()
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["waiting", "working"]
+
+
+def test_redirect_does_not_end_an_activity(plugin):
+    plugin.push.on_session_end(session_id="main", interrupted=True)
+    plugin.push.pre_llm_call(session_id="main")
+    plugin.held.go()
+    assert not plugin.activities
+    plugin.push.on_session_end(session_id="main", completed=True)
+    plugin.held.go()
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["finished"]
 
 
 @pytest.mark.parametrize("kind, sent, body", [
@@ -250,7 +411,7 @@ def test_a_group_only_for_approval(plugin, host):
 ])
 def test_waiting(plugin, kind, sent, body):
     plugin.push.on_human_input_request(kind=kind, request_id="r1", session_key="main", prompt="rm -rf /")
-    assert plugin.said() == [(sent, {"v": 1, "title": "Hermes", "body": body, "to": "bot:default"})]
+    assert plugin.said() == [(sent, {"v": 1, "title": "Hermes", "body": body, "to": "bot:default", "request": "r1"})]
     plugin.push.on_human_input_request(kind=kind, request_id="r2", session_id="main")
     plugin.push.on_human_input_resolved(request_id="r2")
     assert plugin.said() == []
@@ -261,7 +422,29 @@ def test_waiting_for_a_secret(plugin):
     plugin.push.on_session_prompt(kind="secret", prompt_id="p1", session_id="main", params={"name": "API_KEY"})
     plugin.push.on_session_prompt(kind="secret", prompt_id="p2", session_id="main")
     plugin.push.on_session_prompt_settled(prompt_id="p2")
-    assert [said[1]["body"] for said in plugin.said()] == ["Waiting for a secret"]
+    (_, said), = plugin.said()
+    assert said["request"] == "p1" and said["body"] == "Waiting for a secret"
+    plugin.push.on_session_prompt_settled(prompt_id="p1")
+    plugin.held.go()
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["waiting", "working"]
+
+
+def test_a_prompt_reported_twice_is_one_wait(plugin):
+    plugin.push.on_human_input_request(kind="secret", request_id="p1", session_id="main")
+    plugin.push.on_session_prompt(kind="secret", prompt_id="p1", session_id="main")
+    (_, said), = plugin.said()
+    assert said["request"] == "p1"
+    plugin.push.on_session_prompt_settled(prompt_id="p1")
+    plugin.push.on_human_input_resolved(request_id="p1")
+    plugin.held.go()
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["waiting", "working"]
+
+
+@pytest.mark.parametrize("request_id", ["", "x" * 513])
+def test_waiting_without_a_usable_request_id_still_opens_the_chat(plugin, request_id):
+    plugin.push.on_human_input_request(kind="approval", request_id=request_id, session_id="main")
+    (_, said), = plugin.said()
+    assert said["to"] == "bot:default" and "request" not in said
 
 
 def test_waiting_to_connect(plugin):
@@ -269,10 +452,13 @@ def test_waiting_to_connect(plugin):
         plugin.push.pre_tool_call(tool_name="manage_connections", session_id="main", tool_call_id=id)
     plugin.push.pre_tool_call(tool_name="terminal", session_id="main", tool_call_id="c3")
     plugin.push.post_tool_call(tool_name="manage_connections", session_id="main", tool_call_id="c1")
-    assert [said[1]["body"] for said in plugin.said()] == ["Waiting to connect"]
+    (_, said), = plugin.said()
+    assert said["body"] == "Waiting to connect" and "request" not in said
+    plugin.push.post_tool_call(tool_name="manage_connections", session_id="main", tool_call_id="c2")
     plugin.push.pre_tool_call(tool_name="manage_catalog", session_id="main", tool_call_id="c4")
     plugin.push.on_session_end(session_id="main", completed=False, interrupted=True)
     assert plugin.said() == []
+    assert [change["phase"] for _, change, _ in plugin.activities] == ["waiting", "working", "stopped"]
 
 
 def test_nothing_without_a_phone_or_a_relay(plugin, host):
@@ -282,6 +468,7 @@ def test_nothing_without_a_phone_or_a_relay(plugin, host):
     none = Plugin(host, relay="")
     none.reply("main", "Hello")
     assert none.said() == []
+    assert plugin.activities == none.activities == []
 
 
 @pytest.mark.parametrize("links", [True, False])
@@ -822,3 +1009,126 @@ def test_a_registration_that_fails_notes_nothing(host, monkeypatch, hermes_plugi
         module.register(types.SimpleNamespace(register_hook=refuse, on_unload=lambda _: None))
     from hermes_bot_push import running
     assert running.gateway_version(PLUGIN_ROOT) is None
+
+
+def test_private_activity_lifecycle(plugin, host):
+    plugin.profile = "trips"
+    plugin.push.on_human_input_request(kind="approval", request_id="real-request", session_id="trip", prompt="private")
+    plugin.held.go()
+    plugin.push.on_human_input_resolved(request_id="real-request")
+    # Neither reading a reply elsewhere nor its lack of words keeps the activity alive.
+    host.profile("trips", "ui_meta:\n  hermes-bot:\n    read: 999\n")
+    plugin.reply("trip", "Already read")
+    plugin.held.go()
+    mine = keys.load_or_make_keys()
+    (_, banner, _), = plugin.sent
+    assert sealing.unseal(banner["sealed"], mine)["request"] == "real-request"
+    assert "real-request" not in str(banner)
+    assert [event["phase"] for _, event, _ in plugin.activities] == ["waiting", "working", "finished"]
+    for index, (url, event, _) in enumerate(plugin.activities):
+        assert url == f"{RELAY}/installs/{mine.install_key}/notify"
+        assert event == {
+            "v": 1, "kind": "activity", "phase": event["phase"], "changed_at": 1000000 + index,
+            "thread_id": sealing.opaque_id("thread", "bot:trips", mine),
+        }
+        assert event["thread_id"] == banner["thread_id"]
+
+
+def test_activity_does_not_resume_before_last_answer_or_after_end(plugin):
+    for request in ("a", "b"):
+        plugin.push.on_human_input_request(kind="clarify", request_id=request, session_id="main")
+    plugin.held.go()
+    plugin.push.on_human_input_resolved(request_id="b")
+    plugin.held.go()
+    plugin.push.on_session_end(session_id="main", failed=True)
+    plugin.push.on_human_input_resolved(request_id="a")
+    plugin.held.go()
+    assert [event["phase"] for _, event, _ in plugin.activities] == ["waiting", "failed"]
+
+
+def test_short_wait_and_cancelled_prompt(plugin):
+    plugin.push.on_human_input_request(kind="clarify", request_id="a", session_id="main")
+    plugin.push.on_human_input_resolved(request_id="a")
+    plugin.push.on_session_prompt(kind="secret", prompt_id="s", session_id="main")
+    plugin.push.on_session_end(session_id="main", interrupted=True, failed=True)
+    plugin.push.on_session_prompt_settled(prompt_id="s")
+    plugin.held.go()
+    assert not plugin.sent
+    assert [event["phase"] for _, event, _ in plugin.activities] == ["stopped"]
+
+
+def test_activity_only_for_known_chats_and_outcomes(plugin, host):
+    host.session("regular", source="ios")
+    host.session("chat_elsewhere", source="telegram")
+    plugin.reply("regular", "[SILENT]")
+    plugin.reply("chat_elsewhere", "Done")
+    plugin.push.on_session_end(session_id="main")
+    plugin.held.go()
+    (_, event, answered), = plugin.activities
+    assert event["phase"] == "finished"
+    assert event["thread_id"] == sealing.opaque_id("thread", "chat:regular", keys.load_or_make_keys())
+    answered("no_activities")
+    assert keys.is_paired()
+    plugin.now = (keys.data_dir() / "paired").stat().st_mtime + 600
+    plugin.reply("regular", None, interrupted=True)
+    plugin.held.go()
+    plugin.activities[-1][2]("no_devices")
+    assert not keys.is_paired()
+
+
+def test_communication_is_scoped_to_the_submitting_turn(host, hermes_plugins):
+    module = load_plugin(PLUGIN_ROOT, "hermes_plugins_voice")
+    registered, unload = {}, []
+    client = None
+
+    def identify():
+        if isinstance(client, Exception):
+            raise client
+        return client
+
+    module.register(types.SimpleNamespace(register_hook=registered.__setitem__, on_unload=unload.append,
+                                          turn_client=identify))
+    try:
+        own = hermes_plugins.PluginManager(registered.values())
+        other = hermes_plugins.PluginManager()
+        turn = dict(session_id="same-chat", platform="desktop", user_message="my private request")
+
+        def pre(manager=own, **kwargs):
+            return [r for r in manager.invoke_hook("pre_llm_call", **dict(turn, **kwargs)) if r]
+
+        assert pre() == []
+        client = {"name": "hermie", "kind": "mobile"}
+        assert pre() == pre(other) == [{"context": hooks.COMMUNICATION}]
+        assert "my private request" not in hooks.COMMUNICATION
+        assert pre(platform="cron") == []
+        assert pre(parent_session_id="branch-source") == pre()
+        client = None  # Hermes reports no submitting client inside delegated work.
+        assert pre(parent_session_id="parent") == []
+        client = {"name": "hermie"}
+        assert pre(user_message=ROUTINE) == pre(user_message="[Message from agent 'A']") == []
+        client = {"name": "another-client"}
+        assert pre(user_message="[Hermie Space] fake") == pre(other) == []
+        client = RuntimeError("no turn context")
+        assert pre() == []
+        client = {"name": "hermie", "kind": "desktop"}
+        assert pre(user_message=[{"type": "text", "text": "hi"}]) == [{"context": hooks.COMMUNICATION}]
+    finally:
+        for undo in unload:
+            undo()
+
+
+def test_communication_keeps_other_context_and_does_not_rewrite_notifications(plugin):
+    plugin.push._turn_client = lambda: {"name": "hermie"}
+    manager = manager_class()
+
+    def pre_llm_call(**said):
+        return {"context": "previous"}
+
+    undo = scopes.serve_every_profile(manager, plugin.push)
+    try:
+        result = manager([pre_llm_call]).invoke_hook("pre_llm_call", session_id="main")
+        assert result == [{"context": "previous"}, {"context": hooks.COMMUNICATION}]
+        plugin.reply("main", "The full, detailed result.")
+        assert plugin.said()[0][1]["body"] == "The full, detailed result."
+    finally:
+        undo()

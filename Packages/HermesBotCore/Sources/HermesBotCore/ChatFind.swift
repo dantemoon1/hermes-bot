@@ -6,6 +6,10 @@ import SwiftUI
 /// Finding words in the chat showing: only what has been read in and is on screen. The
 /// gateway has no way to search a chat, so nothing older than that is looked through.
 public enum ChatFind {
+    /// Where to scroll for a part of a message: one of its blocks. Every chat screen tags
+    /// blocks with it, so a find, a card link or a decision lands on the same row.
+    public static func partID(_ item: TranscriptItem.ID, _ block: Int) -> String { "\(item)#\(block)" }
+
     /// One place the words were found: in which message, which block of it, which cell
     /// of a table if it is one, and which of the finds in that text.
     public struct Match: Equatable, Hashable, Sendable {
@@ -56,7 +60,7 @@ public enum ChatFind {
                     for (cell, text) in block.cells.joined().enumerated() {
                         found += ranges(of: query, in: text).indices.map { Match(item: message.id, block: block.id, cell: cell, index: $0) }
                     }
-                case .rule, .file, .page:
+                case .rule, .file, .page, .wallet:
                     break
                 }
             }
@@ -88,6 +92,7 @@ public enum ChatFind {
             let here = current.flatMap { $0.item == item && $0.block == block.id ? $0 : nil }
             switch block.kind {
             case .table:
+                block.showsSearchMatches = block.presentation != nil
                 var at = 0
                 block.cells = block.cells.map { row in
                     row.map { cell in
@@ -95,7 +100,7 @@ public enum ChatFind {
                         return marked(cell, query: query, current: here?.cell == at ? here?.index : nil, theme: theme)
                     }
                 }
-            case .rule, .file, .page:
+            case .rule, .file, .page, .wallet:
                 break
             default:
                 block.text = marked(block.text, query: query, current: here?.cell == nil ? here?.index : nil, theme: theme)
@@ -120,7 +125,9 @@ public enum ChatFind {
         switch item {
         case .bot(_, let said): text = said
         // As the bubble has it: a stored message without what was attached.
-        case .user(let id, let sent): text = id < 0 ? sent : chat.parts(of: sent).words
+        case .user(let id, let sent):
+            let words = id < 0 ? sent : chat.parts(of: sent).words
+            text = ChatRequest.split(words)?.body ?? words
         case .fromBot(_, let message): text = message.words
         case .date, .activity, .notice: return nil
         }

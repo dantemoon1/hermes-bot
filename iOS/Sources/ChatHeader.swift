@@ -14,10 +14,10 @@ enum ChatHeader {
     /// about nine tenths of its frame), its middle on their line.
     static let face: CGFloat = 58
     /// A group's faces, in a row, smaller so that three and how many more still fit between
-    /// the buttons.
+    /// the buttons (Neon).
     static let groupFace: CGFloat = 40
     /// The name's pill under a face, and how far it lies over the face's foot: further over a
-    /// bot's, whose drawn shape stops short of its frame.
+    /// bot's, whose drawn shape stops short of its frame (Neon).
     static let pill: CGFloat = 30
     static let overlap: CGFloat = 9
     static let groupOverlap: CGFloat = 6

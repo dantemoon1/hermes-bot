@@ -91,7 +91,7 @@ refuses "BUNDLE_ID must be" env BUNDLE_ID='x</string><key>SUFeedURL</key><string
 
 echo "make-app.sh with updates on (builds the app)"
 ARCHS=arm64 VERSION=9.8.7 BUILD=41 SPARKLE_PUBLIC_ED_KEY="$PUBLIC" Tools/make-app.sh >"$WORK/build.log" 2>&1 || { cat "$WORK/build.log"; no "make-app.sh"; }
-APP="build/Hermes Bot.app"
+APP="build/Hermie.app"
 plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"; }
 [ "$(plist CFBundleVersion)" = 41 ] && ok || no "CFBundleVersion"
 [ "$(plist CFBundleShortVersionString)" = 9.8.7 ] && ok || no "CFBundleShortVersionString"
@@ -143,11 +143,11 @@ fi
 echo "make-appcast.sh"
 STAGE="$WORK/stage"
 mkdir "$STAGE"
-ditto "$APP" "$STAGE/Hermes Bot.app"
-hdiutil create -quiet -volname "Hermes Bot" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$WORK/Hermes Bot.dmg"
+ditto "$APP" "$STAGE/Hermie.app"
+hdiutil create -quiet -volname "Hermie" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$WORK/Hermie.dmg"
 # Never the real feed: none published unless a case gives one (PUBLISHED_FEED), and an
 # ad hoc app in an image that is not notarised taken as it is (TEST_IMAGE).
-appcast() { env OUT="$WORK/appcast.xml" SPARKLE_KEY_FILE="$WORK/key" PUBLISHED_FEED=missing PUBLISHED_BUILD=3 TEST_IMAGE=1 NOTES="Installs updates itself." "$@" Tools/make-appcast.sh "$WORK/Hermes Bot.dmg"; }
+appcast() { env OUT="$WORK/appcast.xml" SPARKLE_KEY_FILE="$WORK/key" PUBLISHED_FEED=missing PUBLISHED_BUILD=3 TEST_IMAGE=1 NOTES="Installs updates itself." "$@" Tools/make-appcast.sh "$WORK/Hermie.dmg"; }
 refuses "not signed with a Developer ID" appcast TEST_IMAGE=
 refuses "No feed is published" appcast PUBLISHED_BUILD=
 refuses "NOTES" appcast NOTES=
@@ -161,11 +161,11 @@ xmllint --noout "$FEED" && ok || no "feed XML"
 grep -q "<sparkle:version>41</sparkle:version>" "$FEED" && ok || no "sparkle:version"
 grep -q "<sparkle:shortVersionString>9.8.7</sparkle:shortVersionString>" "$FEED" && ok || no "shortVersionString"
 grep -q "<sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>" "$FEED" && ok || no "minimumSystemVersion"
-grep -q 'url="https://github.com/dantemoon1/hermes-bot/releases/download/v9.8.7/Hermes.Bot.dmg"' "$FEED" && ok || no "enclosure url"
-grep -q "length=\"$(stat -f %z "$WORK/Hermes Bot.dmg")\"" "$FEED" && ok || no "enclosure length"
+grep -q 'url="https://github.com/dantemoon1/hermes-bot/releases/download/v9.8.7/Hermie.dmg"' "$FEED" && ok || no "enclosure url"
+grep -q "length=\"$(stat -f %z "$WORK/Hermie.dmg")\"" "$FEED" && ok || no "enclosure length"
 grep -q "sparkle-signatures" "$FEED" && ok || no "the feed is not signed"
 SIGNATURE="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' "$FEED")"
-App/.build/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file "$WORK/key" --verify "$WORK/Hermes Bot.dmg" "$SIGNATURE" >/dev/null && ok || no "image signature"
+App/.build/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file "$WORK/key" --verify "$WORK/Hermie.dmg" "$SIGNATURE" >/dev/null && ok || no "image signature"
 App/.build/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file "$WORK/key" --verify "$FEED" >/dev/null && ok || no "feed signature"
 # A feed changed after signing no longer checks.
 sed 's/Installs updates itself/Something else/' "$FEED" >"$WORK/changed.xml"
@@ -191,10 +191,10 @@ refuses "not signed with this key" appcast PUBLISHED_FEED="$WORK/other.xml"
 refuses "not signed with this key" appcast PUBLISHED_FEED="$WORK/unsigned.xml"
 # An app built without updates is refused.
 ARCHS=arm64 BUILD=42 Tools/make-app.sh >"$WORK/build2.log" 2>&1 || { cat "$WORK/build2.log"; no "make-app.sh without a key"; }
-rm -rf "$STAGE/Hermes Bot.app"
-ditto "build/Hermes Bot.app" "$STAGE/Hermes Bot.app"
-hdiutil create -quiet -volname "Hermes Bot" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$WORK/Hermes Bot.dmg"
+rm -rf "$STAGE/Hermie.app"
+ditto "build/Hermie.app" "$STAGE/Hermie.app"
+hdiutil create -quiet -volname "Hermie" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$WORK/Hermie.dmg"
 refuses "updates off" appcast
-[ -z "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "build/Hermes Bot.app/Contents/Info.plist" 2>/dev/null)" ] && ok || no "a build without a key has a feed"
+[ -z "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "build/Hermie.app/Contents/Info.plist" 2>/dev/null)" ] && ok || no "a build without a key has a feed"
 
 echo "All $passed checks passed."

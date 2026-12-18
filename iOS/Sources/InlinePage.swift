@@ -33,7 +33,7 @@ struct InlinePage: View {
     var isSettled = true
 
     /// The coordinate space the chat's clear part and each page's line are measured in.
-    static let pane = "chat-pane"
+    nonisolated static let pane = "chat-pane"
     /// The most a page may weigh to be shown. Anything larger is a file.
     static let limit = 2_000_000
 
@@ -104,6 +104,7 @@ struct InlinePage: View {
                                 case .ended: if chat.holdsPages { heldCard = true } else { showsCard = true }
                                 }
                             }
+                            .clipShape(.rect(cornerRadius: target.bot?.spacePanels.contains(where: { $0.path == path }) == true ? 14 : 0, style: .continuous))
                             .opacity(height == nil ? 0 : 1)
                         }
                     }
@@ -116,6 +117,9 @@ struct InlinePage: View {
                     }
                 }
                 .padding(.top, 2)
+            }
+            if isSettled, !showsCard, height != nil, let bot = target.bot {
+                KeepInSpaces(roster: roster, bot: bot, path: path)
             }
             // Where the line is, all of it however many lines it takes.
             if let line = chat.pageLines[key] {
@@ -305,6 +309,8 @@ struct PageFrame: UIViewRepresentable {
     var files = PageFiles()
     let rules: WKContentRuleList
     let store: WKWebsiteDataStore
+    var isSpace = false
+    var capture: SpaceCapture?
     var sends: PageKeeper.Sends?
     var lineInSight = false
     var heldAt: CGFloat?
@@ -336,7 +342,7 @@ struct PageFrame: UIViewRepresentable {
         return view
     }
 
-    func makeCoordinator() -> Keeper { Keeper() }
+    func makeCoordinator() -> Keeper { Keeper(isSpace: isSpace) }
 
     func makeUIView(context: Context) -> PageView {
         let view = Self.makeView(rules: rules, store: store, keeper: context.coordinator)
@@ -346,9 +352,11 @@ struct PageFrame: UIViewRepresentable {
 
     func updateUIView(_ view: PageView, context: Context) {
         context.coordinator.tell = tell
-        context.coordinator.sends = sends
+        context.coordinator.sends = isSpace ? nil : sends
         context.coordinator.lineInSight = lineInSight
         context.coordinator.heldAt = heldAt
+        view.accessibilityElementsHidden = capture != nil
+        capture?.view = view
         context.coordinator.view = view
         context.coordinator.show(html, besides: files, in: view)
     }
@@ -366,8 +374,13 @@ struct PageFrame: UIViewRepresentable {
     /// presented over it.
     @MainActor
     final class Keeper: PageKeeper {
-        override init() {
+        private let isSpace: Bool
+        override var supportsChat: Bool { !isSpace }
+
+        init(isSpace: Bool = false) {
+            self.isSpace = isSpace
             super.init()
+            guard !isSpace else { return }
             opens = { url in
                 guard PageKeeper.isOnTheWeb(url) else { return }
                 UIApplication.shared.open(url)

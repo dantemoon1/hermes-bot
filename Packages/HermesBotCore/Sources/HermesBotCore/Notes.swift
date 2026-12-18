@@ -8,6 +8,7 @@ import HermesKit
 struct NotesChange {
     var title: String?
     var look: AvatarLook?
+    var starter: BotStarter?
     /// How far the bot's chat has been read.
     var read: Date?
     var pinned: Bool?
@@ -16,6 +17,9 @@ struct NotesChange {
     var groups: GroupNotes.Change?
     /// On the main bot only: the person's name for the gateway.
     var gatewayName: GatewayNaming?
+    var panel: SpacePanel.Change?
+    /// On the main bot only, relative to the bookmarks in the fresh listing.
+    var spaceMove: SpacePanel.Move?
 
     /// A name for the gateway: one just given here (or, with nil, taken away), or one from when
     /// each device kept its own, for a gateway that has none.
@@ -27,8 +31,10 @@ struct NotesChange {
     /// Names and faces, for saying what did not stay.
     var isNameOrFace: Bool { title != nil || look != nil }
 
-    @MainActor
-    func apply(to ours: inout [String: JSONValue]) {
+    @MainActor @discardableResult
+    func apply(to ours: inout [String: JSONValue], bots: [Bot] = []) -> Bool {
+        if let spaceMove, !spaceMove.apply(to: &ours, bots: bots) { return false }
+        if let starter { ours["starter"] = .string(starter.rawValue) }
         if let title { ours["title"] = .string(title) }
         if let look {
             ours["avatar"] = .object(["shape": .string(look.shape.rawValue), "color": .string(look.color.rawValue)])
@@ -42,11 +48,13 @@ struct NotesChange {
         if let pinned { ours["pinned"] = pinned ? .bool(true) : nil }
         if let mark { RosterModel.apply(mark, to: &ours) }
         groups?.apply(to: &ours)
+        panel?.apply(to: &ours)
         switch gatewayName {
         case .asked(let name): ours[Bot.gatewayNameKey] = name.map(JSONValue.string)
         case .ifUnnamed(let name): if Bot.gatewayName(in: .object(ours)) == nil { ours[Bot.gatewayNameKey] = .string(name) }
         case nil: break
         }
+        return true
     }
 }
 

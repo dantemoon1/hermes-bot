@@ -88,6 +88,20 @@ public final class PushModel {
         if let step { return step != .looking }
         return registration != nil && permission ?? .allowed == .allowed && problem != .refused
     }
+    /// Only hand an ActivityKit token to the current gateway after this load has verified
+    /// and registered its pairing. A saved registration may belong to an earlier gateway.
+    public var activityRegistration: PushRegistration? {
+        guard let registration, checkedLoad == roster.loadCount, checked == registration.gateway,
+              permission == .allowed, problem != .refused else { return nil }
+        return registration
+    }
+
+    /// Whether the current gateway connection still needs a full `connected()` registration check
+    /// (new gateway load or a previous launch/connect check never finished registering).
+    public var needsConnectionCheck: Bool {
+        store.registration != nil && (checked == nil || checkedLoad != roster.loadCount)
+    }
+
     /// Whether the switch can be moved.
     public var isBusy: Bool { step != nil }
     /// Whether this copy of the app knows where a gateway gets the plugin, and which one;
@@ -107,12 +121,15 @@ public final class PushModel {
     /// A look asked for while another was under way: whether it was the connection's, which
     /// registers and may turn off, or only the app coming to the front.
     private var checkAgain: Bool?
+    /// Callers waiting for an in-flight check (and any queued connection retry) to finish.
+    private var checkWaiters: [CheckedContinuation<Void, Never>] = []
     /// A newer plugin is being put on the gateway behind the switch, which stays as it is: the
     /// count of times turned off when it began. One begun before a turn off writes nothing more.
     private var updating: Int?
-    /// The gateway that notifications have been seen to be on for in this run, by the id they
-    /// are kept by: what the app coming to the front looks at again.
+    /// The gateway that notifications have been verified and registered for in this run, by the
+    /// id they are kept by, and the roster load that proved it.
     private var checked: String?
+    private var checkedLoad: Int?
     /// The gateway on which a restart is owed, by the same id.
     private var owedOn: String?
     /// The gateway on which Hermes, answering this app's own install of the plugin in this run,
@@ -197,16 +214,17 @@ public final class PushModel {
         problem = nil
         asksToInstall = false
         step = .looking
-        let begun = offs
+        let begun = offs, load = roster.loadCount
         var failure = Problem.notReached
         do {
             await refreshPermission()
-            let gateway = try await client.install() ?? address
-            try goesOn(begun, with: address)
+            let install = try await client.install()
+            let gateway = install ?? address
+            try await goesOn(begun, since: load, install: install)
             guard !isDenied else { return finish() }
             let (found, isOutdated) = try await lookAtPlugin(on: client, plugin)
             var pairing = found?.pairing
-            try goesOn(begun, with: address)
+            try await goesOn(begun, since: load, install: install)
             // One this put there before and did not see taken up: done, where the plugin proves it.
             if plugin.isRunning(found?.said), [gateway, address].contains(store.unfinished) { try store.keep(unfinished: nil) }
             let isUnfinished = [gateway, address].contains(store.unfinished) || plugin.owesRestart(found?.said)
@@ -218,7 +236,7 @@ public final class PushModel {
             step = .permission
             let isAllowed = await phone.askPermission()
             await refreshPermission()
-            try goesOn(begun, with: address)
+            try await goesOn(begun, since: load, install: install)
             guard isAllowed else { return finish() }
             if isOutdated || isUnfinished || pairing == nil {
                 var installed: PluginInstalled?
@@ -230,7 +248,7 @@ public final class PushModel {
                     step = .installing
                     failure = .notInstalled
                     let again = try await lookAtPlugin(on: client, plugin)
-                    try goesOn(begun, with: address)
+                    try await goesOn(begun, since: load, install: install)
                     isStillOutdated = again.isOutdated
                     if !isStillOutdated, let found = again.found {
                         // Someone else brought it up to date meanwhile: restarted only for what
@@ -247,26 +265,28 @@ public final class PushModel {
                         gateway: gateway, reference: plugin.source.reference, tried: now(),
                         isAsked: updateNote(on: gateway, for: plugin)?.isAsked ?? false))
                     installed = try await plugin.install(on: client)
-                    try goesOn(begun, with: address)
+                    try await goesOn(begun, since: load, install: install)
                     // Its own web side takes up a plugin at once. What else of Hermes runs bots,
                     // if anything does, may have to be started again to.
                     do { pairing = try await self.pushPlugin(from: client)?.pairing } catch let none as NoRelay { throw none } catch {}
                 }
                 let needsRestart = await plugin.needsRestart(after: installed, on: client)
-                try goesOn(begun, with: address)
+                try await goesOn(begun, since: load, install: install)
                 if pairing == nil || isOwed && needsRestart {
                     step = .restarting
                     failure = .didNotComeBack
                     pairing = try await plugin.restart(on: client, delays: restartDelays) { try? await client.pushPairing() }
-                    try goesOn(begun, with: address)
+                    try await goesOn(begun, since: load, install: install)
                 }
                 try store.keep(unfinished: nil)
             }
             guard let pairing else { throw GatewayError.unexpectedReply(method: "push.pairing") }
             step = .registering
             failure = .notReached
-            try await register(pairing, for: gateway, at: address, begun: begun)
+            try await register(pairing, for: gateway, since: load, install: install, begun: begun)
+            try await goesOn(begun, since: load, install: install)
             checked = gateway
+            checkedLoad = roster.loadCount
             owedOn = nil
             saidOwedOn = nil
             finish()
@@ -298,16 +318,23 @@ public final class PushModel {
         } catch GatewayError.rejected(code: 409, _) { throw NoRelay() }
     }
 
-    /// Throws where what was begun is not to go on: turned off since, or another gateway's.
-    private func goesOn(_ begun: Int, with address: String) throws {
-        guard begun == offs, roster.gatewayAddress == address, roster.phase != .needsSetup else { throw Stopped() }
+    /// Throws where what was begun is not to go on: turned off since, or another gateway's. The
+    /// same gateway reached at another address (LAN ↔ Tailscale) goes on: within one load the
+    /// roster only ever moves to an address proved to be the same install, and after a reload it
+    /// goes on where the new connection proves the install it began on.
+    private func goesOn(_ begun: Int, since load: Int, install: String?) async throws {
+        guard begun == offs, roster.phase != .needsSetup else { throw Stopped() }
+        if roster.loadCount != load {
+            guard let install, let client = roster.webClient, await client.installID == install,
+                  begun == offs, roster.phase != .needsSetup else { throw Stopped() }
+        }
         try Task.checkCancellation()
     }
 
-    private func register(_ pairing: PushPairing, for gateway: String, at address: String, begun: Int) async throws {
+    private func register(_ pairing: PushPairing, for gateway: String, since load: Int, install: String?, begun: Int) async throws {
         let token = try await phone.token()
         await farewells?.value
-        try goesOn(begun, with: address)
+        try await goesOn(begun, since: load, install: install)
         let new = PushRegistration(pairing: pairing, gateway: gateway, token: token)
         // Kept before the relay is asked, so a phone it has registered always knows of it.
         if let old = registration, !Self.same(old, new) { try noteLeft(old) }
@@ -325,9 +352,12 @@ public final class PushModel {
             }
             throw error
         }
-        guard begun == offs else {
+        do {
+            try await goesOn(begun, since: load, install: install)
+        } catch {
+            if begun == offs, registration != new { try? store.keep(registration) }
             turnedOffWhileRegistering(new)
-            throw Stopped()
+            throw error
         }
         registration = new
         sayFarewells()
@@ -347,6 +377,7 @@ public final class PushModel {
         problem = nil
         asksToInstall = false
         checked = nil
+        checkedLoad = nil
         owedOn = nil
         saidOwedOn = nil
         restartFailed = nil
@@ -372,9 +403,16 @@ public final class PushModel {
         sayFarewells()
         await refreshPermission()
         leaveIfNeverAsked()
+        guard let kept = store.registration else { return }
+        // Not yet registered on this load: the initial check failed (gateway or relay unreachable
+        // at launch) or the roster switched gateways, so try the full connection check again.
+        guard checked != nil, checkedLoad == roster.loadCount else {
+            guard roster.phase == .loaded else { return }
+            return await check(isConnection: true)
+        }
         // On a gateway seen to in this run: an update put off for a while is tried when its time
         // has come, and a restart made some other way meanwhile is seen.
-        guard let kept = store.registration, checked == kept.gateway else { return }
+        guard checked == kept.gateway else { return }
         await check(isConnection: false)
     }
 
@@ -393,14 +431,34 @@ public final class PushModel {
         await check(isConnection: true)
     }
 
+    /// Re-registers the phone with the relay (e.g. after a Live Activity `404 unknown_device`),
+    /// awaiting any in-flight check and the queued registration so callers never retry early.
+    public func ensureRegisteredForActivity() async -> PushRegistration? {
+        await refreshPermission()
+        leaveIfNeverAsked()
+        sayFarewells()
+        await check(isConnection: true, awaitCompletion: true)
+        return activityRegistration
+    }
+
     /// One look at a time: one asked for while another is under way is made after it, since
     /// what it would see may have changed, and is the connection's if either asked was.
-    private func check(isConnection: Bool) async {
-        guard !isChecking else { return checkAgain = isConnection || checkAgain == true }
+    /// Pass `awaitCompletion: true` when the caller must wait for the queued registration to land.
+    private func check(isConnection: Bool, awaitCompletion: Bool = false) async {
+        if isChecking {
+            checkAgain = isConnection || checkAgain == true
+            if awaitCompletion {
+                await withCheckedContinuation { checkWaiters.append($0) }
+            }
+            return
+        }
         isChecking = true
         defer {
             isChecking = false
             noteWhatWaits()
+            let waiters = checkWaiters
+            checkWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
         }
         var isConnection = isConnection
         repeat {
@@ -416,14 +474,15 @@ public final class PushModel {
     private func lookAgain() async {
         guard step == nil, let kept = store.registration,
               let client = roster.webClient, let address = roster.gatewayAddress else { return }
-        let begun = offs
+        let begun = offs, load = roster.loadCount
         do {
-            let gateway = try await client.install() ?? address
-            try goesOn(begun, with: address)
+            let install = try await client.install()
+            let gateway = install ?? address
+            try await goesOn(begun, since: load, install: install)
             guard step == nil, [gateway, address].contains(kept.gateway),
                   let found = try await pushPlugin(from: client), found.pairing == kept.pairing
             else { return }
-            try goesOn(begun, with: address)
+            try await goesOn(begun, since: load, install: install)
             await keepUpToDate(on: client, gateway: kept.gateway, found: found, begun: begun)
         } catch {
             // As it was, until the next time.
@@ -433,23 +492,26 @@ public final class PushModel {
     private func checkOnce() async {
         guard step == nil, let kept = store.registration,
               let client = roster.webClient, let address = roster.gatewayAddress else { return }
-        let begun = offs
+        let begun = offs, load = roster.loadCount
         do {
-            let gateway = try await client.install() ?? address
-            try goesOn(begun, with: address)
+            let install = try await client.install()
+            let gateway = install ?? address
+            try await goesOn(begun, since: load, install: install)
             guard step == nil else { return }
             // Left on from a gateway since left: the app was closed before it could be turned
             // off. One that gave no id when it was turned on may give one now.
             guard [gateway, address].contains(kept.gateway) else { return turnOff() }
-            checked = kept.gateway
             let found = try await pushPlugin(from: client)
-            try goesOn(begun, with: address)
+            try await goesOn(begun, since: load, install: install)
             guard step == nil else { return }
             // The plugin has been taken off the gateway.
             guard let found else { return turnOff() }
-            try await register(found.pairing, for: gateway, at: address, begun: begun)
-            // Kept now by the id it gives, where it gave none before.
+            try await register(found.pairing, for: gateway, since: load, install: install, begun: begun)
+            try await goesOn(begun, since: load, install: install)
+            // Kept now by the id it gives, where it gave none before. Only mark checked once
+            // plugin lookup, relay registration, and gateway identity have all succeeded for this load.
             checked = gateway
+            checkedLoad = roster.loadCount
             if step == nil, problem == .refused || problem == .notReached { problem = nil }
             await keepUpToDate(on: client, gateway: gateway, found: found, begun: begun)
         } catch PushRelay.Failure.refused {
@@ -520,19 +582,20 @@ public final class PushModel {
         restartFailed = nil
         noteAsked()
         step = .restarting
-        let begun = offs
+        let begun = offs, load = roster.loadCount
         var failure = Problem.notReached
         do {
             // Only the gateway it is owed on, as it is now: the app may be pointed elsewhere.
-            let gateway = try await client.install() ?? address
-            try goesOn(begun, with: address)
+            let install = try await client.install()
+            let gateway = install ?? address
+            try await goesOn(begun, since: load, install: install)
             guard [gateway, address].contains(kept.gateway) else { throw Stopped() }
             // On the host the phone was paired with. A plugin taken off since, or one with other
             // keys, was put there by someone else, who has seen to it: nothing is said. Hermes not
             // answering here has most likely not come back from a restart before.
             failure = .didNotComeBack
             guard let now = try await client.pushPlugin(), now.pairing.installKey == kept.pairing.installKey else { throw Stopped() }
-            try goesOn(begun, with: address)
+            try await goesOn(begun, since: load, install: install)
             let pairing: PushPairing
             if now.running == nil, saidOwedOn == kept.gateway {
                 let installKey = kept.pairing.installKey
@@ -548,12 +611,12 @@ public final class PushModel {
                 }
                 pairing = try await plugin.restartForUpdate(on: client, delays: restartDelays, installKey: kept.pairing.installKey)
             }
-            try goesOn(begun, with: address)
+            try await goesOn(begun, since: load, install: install)
             owedOn = nil
             saidOwedOn = nil
             step = .registering
             failure = .notReached
-            try await register(pairing, for: kept.gateway, at: address, begun: begun)
+            try await register(pairing, for: kept.gateway, since: load, install: install, begun: begun)
             finish()
         } catch {
             if begun == offs {

@@ -1,4 +1,5 @@
 import CoreImage.CIFilterBuiltins
+import HermesBotCore
 import HermesBotUI
 import HermesKit
 import SwiftUI
@@ -6,6 +7,7 @@ import SwiftUI
 /// The code an iPhone scans to connect to this gateway, in plain view.
 struct PairingCodeView: View {
     let code: PairingCode
+    let roster: RosterModel
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -26,6 +28,9 @@ struct PairingCodeView: View {
                 .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+            if NearbySharing.ownAddress(code.address) != nil {
+                NearbySharing(roster: roster, address: code.address)
+            }
         }
         .padding(18)
         .frame(width: 276)

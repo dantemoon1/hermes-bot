@@ -43,7 +43,7 @@ struct HeldOffers {
     }
 }
 
-/// What a long press on a message offers, in a sheet: the six
+/// What a long press on a message offers, as the reference's sheet does (`005`): the six
 /// reactions along its top for a bot's reply, then Retry or Undo on the latest turn, then
 /// Copy. Read from the chat as it is now, so a turn that moved on while the sheet is up
 /// takes its action away.
@@ -92,7 +92,7 @@ struct MessageActionsSheet: View {
             }
             if offers.canCopy {
                 group(theme) {
-                    row("doc.on.doc", "Copy", theme) { UIPasteboard.general.string = held.text }
+                    row("doc.on.doc", "Copy", theme) { UIPasteboard.general.string = held.isReply ? ReplyFormat.copyText(held.text) : held.text }
                 }
             }
         }

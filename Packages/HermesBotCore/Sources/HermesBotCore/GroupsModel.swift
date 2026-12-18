@@ -47,9 +47,23 @@ public final class GroupRoom {
     let id: String
     private(set) var events: [GroupEvent] = []
     public private(set) var items: [GroupItem] = []
-    public var status = GroupStatus()
+    /// A handoff to the next member continues the same discussion.
+    private(set) var workBegan: Date?
+    public var status = GroupStatus() {
+        didSet {
+            if status.isWorking || !status.work.isEmpty || !status.approvals.isEmpty {
+                if workBegan == nil { workBegan = .now }
+            } else {
+                workBegan = nil
+            }
+        }
+    }
     public var phase: Phase = .loading
-    public var draft = ""
+    @ObservationIgnored public var shareReview: ShareReview?
+    @ObservationIgnored private var submittedShares: [String: ShareReview] = [:]
+    public var draft = "" {
+        didSet { if draft.isEmpty && attachments.isEmpty { shareReview = nil } }
+    }
     /// How the sending of something said here stands.
     public enum Going: Equatable {
         /// On its way.
@@ -82,10 +96,15 @@ public final class GroupRoom {
     /// Said here and not yet in the log as read, oldest first. Each keeps the id it is sent
     /// under, so trying again says it once.
     private(set) var sending: [Outgoing] = []
+
+    /// An outbound group message is still awaiting gateway acknowledgement.
+    public var isSubmitting: Bool { sending.contains { $0.going == .sending } }
     /// Why the last message did not go, or the last change did not stay.
     public var problem: String?
     /// Approvals whose answer is on its way.
     public var answering: Set<String> = []
+    /// A card carried across a disconnect must be confirmed before answering on a new socket.
+    @ObservationIgnored weak var statusClient: GatewayClient?
     /// Approvals the gateway has taken an answer to, and until when a reading that began
     /// before then says nothing of them (`noteAnswered`).
     @ObservationIgnored private var answered: [String: ContinuousClock.Instant] = [:]
@@ -156,8 +175,9 @@ public final class GroupRoom {
     }
     var isWorking: Bool { status.isWorking || sending.contains { $0.going == .sending } }
 
-    func queue(_ text: String, with picked: [PickedFile] = []) -> String {
+    func queue(_ text: String, with picked: [PickedFile] = [], review: ShareReview? = nil) -> String {
         let id = UUID().uuidString.lowercased()
+        submittedShares[id] = review
         sending.append(Outgoing(id: id, text: text, picked: picked, going: .sending))
         rebuild(members: lastMembers)
         return id
@@ -199,7 +219,9 @@ public final class GroupRoom {
 
     // MARK: Files picked to go with the next message
 
-    public var attachments: [PickedFile] = []
+    public var attachments: [PickedFile] = [] {
+        didSet { if draft.isEmpty && attachments.isEmpty { shareReview = nil } }
+    }
     public var attachProblem: String?
     public var filesBeingRead = 0
     public var canAttach: Bool { attachments.count + filesBeingRead < GroupFile.mostPerMessage }
@@ -275,6 +297,7 @@ public final class GroupRoom {
     /// past (or nowhere the gateway named), it is done.
     func set(_ id: String, _ going: Going) {
         guard let place = sending.firstIndex(where: { $0.id == id }) else { return }
+        if case .said = going { submittedShares.removeValue(forKey: id)?.finish(true) }
         sending[place].going = going
         settle()
         rebuild(members: lastMembers)
@@ -282,6 +305,7 @@ public final class GroupRoom {
 
     /// Takes a message out: sent and read back, or given up on.
     func drop(_ id: String) {
+        submittedShares.removeValue(forKey: id)?.finish(true)
         sending.removeAll { $0.id == id }
         rebuild(members: lastMembers)
     }
@@ -296,6 +320,8 @@ public final class GroupRoom {
             let message = sending.remove(at: place)
             draft = message.text
             attachments = message.picked
+            shareReview = submittedShares.removeValue(forKey: id)
+            shareReview?.finish(false)
         } else {
             sending[place].going = .refused
         }
@@ -309,6 +335,9 @@ public final class GroupRoom {
         // A message opens a thread named by the id it was sent under, which the log keeps
         // (`payload.thread_id`): that is this message come back, whatever its receipt said.
         let threads = Set(events.filter { $0.kind == "message.user" }.compactMap { $0.payload["thread_id"]?.stringValue })
+        for id in Array(submittedShares.keys) where threads.contains(id) {
+            submittedShares.removeValue(forKey: id)?.finish(true)
+        }
         let before = sending.count
         sending.removeAll { message in
             if threads.contains(message.id) { return true }
@@ -449,7 +478,13 @@ public final class GroupsState {
     @ObservationIgnored var tickingLoad: Int?
     @ObservationIgnored var lastListed: ContinuousClock.Instant?
     /// A list has been read on this gateway. Until one has, it is asked for more often.
-    @ObservationIgnored var listedOnce = false
+    var listedOnce = false
+
+    /// A missing group is conclusive only after the first usable list or a
+    /// definite answer that this gateway cannot run groups.
+    public var awaitingGroupList: Bool {
+        phase == .unknown || (phase == .loaded && support?.runsGroups == true && !listedOnce)
+    }
     /// Approvals already seen on this gateway, so each is told of once.
     @ObservationIgnored var alerted: Set<String> = []
     @ObservationIgnored var keepsShowing = false
@@ -698,21 +733,6 @@ extension RosterModel {
         group.members.first { $0.id == id }.flatMap { bot(in: $0) }.map { look(for: $0) }
     }
 
-    /// What a bot at work in a group is doing: the tool it is using where the gateway says.
-    public func workLine(_ work: GroupStatus.Work, in group: GroupChat, isStopping: Bool) -> String {
-        if isStopping || work.status == "stopping" { return "Stopping…" }
-        let name = name(ofMember: work.memberID, in: group)
-        guard let tool = work.tool, !tool.isEmpty else { return "\(name) is working…" }
-        return "\(name) · \(ShownText.visible(tool, oneLine: true))…"
-    }
-
-    /// Those whose turn has not come, as one quiet line; nil when there are none.
-    public func turnLine(_ status: GroupStatus, in group: GroupChat) -> String? {
-        let queued = status.work.filter { $0.status == "queued" }.map { name(ofMember: $0.memberID, in: group) }
-        guard !queued.isEmpty else { return nil }
-        return "\(queued.formatted(.list(type: .and))) \(queued.count == 1 ? "is" : "are") waiting for a turn"
-    }
-
     // MARK: Reading
 
     /// Whether the gateway runs a group's bots. Without it a group can be read, not spoken in.
@@ -772,13 +792,13 @@ extension RosterModel {
                 groupState.lastListed = .now
                 guard let client = try? await self.client(in: thisLoad),
                       let listed = try? await client.groupList(), thisLoad == loadCount else { break }
-                groupState.listedOnce = true
                 // A group was made, renamed or deleted here meanwhile: this list is older.
                 if made != groupState.mutations {
                     groupState.listAgain = true
                     continue
                 }
                 take(groups: listed.groups, inPages: listed.inPages)
+                groupState.listedOnce = true
                 await askWhetherEnded(on: client, in: thisLoad)
             } while groupState.listAgain && thisLoad == loadCount
             if groupState.listingToken == token {
@@ -818,7 +838,7 @@ extension RosterModel {
             if isNew { groupState.noteFirstSight(of: group.id, at: group.latestSeq) }
             groupState.rooms[group.id]?.rebuild(members: group.members)
             // One with something new is read in, so its row can say what and its dot is true.
-            if everything || isNew || group.id == groupState.selectedID
+            if everything || isNew || group.id == groupState.selectedID || groupState.rooms[group.id]?.workBegan != nil
                 || group.latestSeq > (groupState.rooms[group.id]?.lastSeq ?? groupState.seen(group.id) ?? 0) {
                 read(group)
             }
@@ -895,8 +915,10 @@ extension RosterModel {
                     async let state = client.groupState(group.id)
                     let (new, now) = try await (events, state)
                     guard thisLoad == loadCount, !Task.isCancelled, groupState.rooms[group.id] === room else { break }
+                    guard client === webClient else { continue }
                     // How often a discussion may be continued decides which pauses are open.
                     let limitMoved = room.status.mostContinues != now.status.mostContinues
+                    room.statusClient = client
                     room.take(now.status, begun: begun)
                     room.take(new)
                     if limitMoved { room.rebuild(members: group.members) }
@@ -1072,7 +1094,7 @@ extension RosterModel {
     // MARK: Changing
 
     /// Says what is in the box. Returns nothing: what went wrong shows over the box.
-    public func send(in group: GroupChat) {
+    public func send(in group: GroupChat, onAccepted: (@MainActor () -> Void)? = nil) {
         guard runsGroups else { return }
         let room = room(for: group)
         let text = room.draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1086,17 +1108,23 @@ extension RosterModel {
             room.problem = "Earlier messages with files haven't gone yet. Try them again or remove them first."
             return
         }
+        let review = room.shareReview
+        do { try review?.begin() } catch {
+            room.problem = "Couldn’t save this share. Open Hermie and check your connection."
+            return
+        }
         room.draft = ""
         room.attachments = []
         room.attachProblem = nil
         room.problem = nil
-        deliver(room.queue(text, with: picked), in: group)
+        deliver(room.queue(text, with: picked, review: review), in: group, onAccepted: onAccepted)
     }
 
     /// Sends a message said here, or sends it again: always under the id it was first sent
     /// with, so the gateway says it once however often it is asked.
-    public func deliver(_ id: String, in group: GroupChat) {
+    public func deliver(_ id: String, in group: GroupChat, onAccepted: (@MainActor () -> Void)? = nil) {
         guard runsGroups, let room = groupState.rooms[group.id], let message = room.outgoing(id) else { return }
+        noteOutboundSendStarted()
         room.set(id, .sending)
         room.problem = nil
         let thisLoad = loadCount
@@ -1106,6 +1134,16 @@ extension RosterModel {
             // Whether every try so far, this time and before, is known to have left nothing
             // with the gateway.
             var nothingTaken = !message.mayHaveLanded
+            // A reload can overtake the request, even before it gets a client.
+            // If this room survived, leave an explicit retry under the same id.
+            // A room left with its gateway must never send on the new connection.
+            var submitting = false
+            defer {
+                if groupState.rooms[group.id] === room, room.outgoing(id)?.going == .sending {
+                    if submitting { room.noteMayHaveLanded(id) }
+                    room.set(id, submitting || !nothingTaken ? .unsure : .refused)
+                }
+            }
             // No answer is not a refusal: asked once more, on whatever connection this
             // gateway then has.
             for attempt in 0..<2 {
@@ -1135,6 +1173,8 @@ extension RosterModel {
                         }
                         room.noteFiles(files, of: id)
                     }
+                    guard thisLoad == loadCount, groupState.rooms[group.id] === room else { return }
+                    submitting = true
                     said = try await client.say(message.text, with: files, inGroup: group.id, eventID: id)
                     failure = nil
                     break
@@ -1151,7 +1191,7 @@ extension RosterModel {
                     guard attempt == 0, Self.gotNoAnswer(error) else { break }
                 }
             }
-            guard thisLoad == loadCount, groupState.rooms[group.id] === room else { return }
+            guard thisLoad == loadCount, groupState.rooms[group.id] === room, room.outgoing(id) != nil else { return }
             if let failure {
                 if nothingTaken {
                     // Refused outright: the words are the person's to change and send again.
@@ -1166,10 +1206,9 @@ extension RosterModel {
                 }
                 // A group deleted elsewhere is refused too, and the list says so.
                 refreshGroups()
-            } else if let said {
-                room.set(id, .said(seq: said.seq))
             } else {
-                room.drop(id)
+                if let said { room.set(id, .said(seq: said.seq)) } else { room.drop(id) }
+                onAccepted?()
             }
             read(group)
         }
@@ -1218,14 +1257,30 @@ extension RosterModel {
 
     public func answer(_ approval: GroupApproval, in group: GroupChat, allow: Bool) {
         // Leave is given only for what could be read.
-        guard allow ? approval.canAllow : approval.offersDeny, isListed(group) else { return }
+        guard allow ? approval.canAllow : approval.offersDeny, isListed(group), !groupState.deleting.contains(group.id) else { return }
         let room = room(for: group)
-        guard room.answering.insert(approval.id).inserted else { return }
+        // A tap can outlive the card. Require the very same details and choices it showed,
+        // both now and after getting the connection (which may have to be made afresh).
+        guard room.status.approvals.contains(approval), room.answering.insert(approval.id).inserted else { return }
         let thisLoad = loadCount
         Task {
             var problem: String?
             do {
-                try await self.client(in: thisLoad).answer(approval, inGroup: group.id, allow: allow)
+                let client = try await self.client(in: thisLoad)
+                if room.statusClient !== client {
+                    let fresh = try await client.groupState(group.id)
+                    guard fresh.status.approvals.contains(approval) else {
+                        room.answering.remove(approval.id)
+                        if thisLoad == loadCount, groupState.rooms[group.id] === room { read(group) }
+                        return
+                    }
+                }
+                guard thisLoad == loadCount, groupState.rooms[group.id] === room, !groupState.deleting.contains(group.id),
+                      room.status.approvals.contains(approval) else {
+                    room.answering.remove(approval.id)
+                    return
+                }
+                try await client.answer(approval, inGroup: group.id, allow: allow)
             } catch is CancellationError {
                 room.answering.remove(approval.id)
                 return
@@ -1237,6 +1292,8 @@ extension RosterModel {
             room.answering.remove(approval.id)
             guard thisLoad == loadCount, groupState.rooms[group.id] === room else { return }
             if let problem {
+                // The answer may have reached Hermes. Don't take a retry on the old reading.
+                room.statusClient = nil
                 room.problem = problem
                 return read(group)
             }

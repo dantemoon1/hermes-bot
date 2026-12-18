@@ -1,0 +1,70 @@
+[
+  [
+    "Which would you keep for reading?",
+    "I’d keep the One. It has a bigger screen and weighs less.\n\n::compare{}\n| Feature | Field One | Field Flip |\n| --- | --- | --- |\n| Screen | 3.9″ AMOLED | 2.8″ OLED |\n| Typing | Touchscreen | Physical keys |\n| Weight | 124 g | 160 g |\n| Thickness | 12 mm | 19 mm folded |\n| Body | Aluminum | Plastic |\n| Storage | 128 GB | 64 GB |\n| Charging | USB-C | USB-C |"
+  ],
+  [
+    "How are orders at the bakery trending?",
+    "Orders peaked on Saturday, nearly double Monday’s count.\n\n::trend{}\n| Day | Orders |\n| --- | --- |\n| Mon | 62 |\n| Tue | 78 |\n| Wed | 71 |\n| Thu | 92 |\n| Fri | 103 |\n| Sat | 121 |\n| Sun | 96 |"
+  ],
+  [
+    "How did the fundraiser go?",
+    "You cleared your goal by $480.\n\n::metrics{}\n| Metric | Value | Detail |\n| --- | --- | --- |\n| Raised | $5,480 | Goal of $5,000 |\n| Donors | 87 | 31 first-time donors |\n| Average gift | $63 | Up $8 from last year |"
+  ],
+  [
+    "What’s the plan for Saturday?",
+    "You have 45 minutes between the ferry and lunch.\n\n::timeline{}\n| Time | Plan | Details |\n| --- | --- | --- |\n| 9:15 AM | Meet at the pier | Gate 4 · Bring your passes |\n| 10:00 AM | Island ferry | Arrive at 10:45 AM |\n| 11:30 AM | Lunch at Salt House | Table for four on the terrace |\n| 2:00 PM | Lighthouse tour | North entrance |\n| 4:15 PM | Ferry home | Pier 2 |"
+  ],
+  [
+    "Where could we stretch our legs in Chicago?",
+    "I’d start at the gardens if you want a quieter walk.\n\n::places{}\n| Place | Address | Note |\n| --- | --- | --- |\n| Lurie Garden | Millennium Park, Chicago | Short paths through native plants |\n| Chicago Riverwalk | Chicago Riverwalk, Chicago | Longer walk along the water |\n\nMEDIA:/demo/garden.jpg\nMEDIA:/demo/river.jpg"
+  ],
+  [
+    "Which bag would fit a 14-inch laptop?",
+    "I’d get the Daypack. The smaller bag only fits a 13-inch laptop.\n\n::products{}\n| Bag | Price | Details |\n| --- | --- | --- |\n| Daypack 18 L | $89 | 15-inch sleeve · Navy |\n| Mini 12 L | $65 | 13-inch sleeve · Berry |\n\nMEDIA:/demo/daypack.jpg\nMEDIA:/demo/mini.jpg"
+  ],
+  [
+    "Can you cancel my preorder?",
+    "Field takes cancellations by email.\n\n::email{id=field4821}\n| To | Subject | Message |\n| --- | --- | --- |\n| support@field.example | Cancel preorder #4821 | Hi Field team,<br><br>Please cancel my Field Flip preorder and refund $329 to my original payment method.<br><br>Thanks,<br>Alex |"
+  ],
+  [
+    "What does the garden look like?",
+    "Here’s the skyline from Lurie Garden. I put the walking route in a two-page guide.\n\nMEDIA:/demo/garden.jpg\n\nMEDIA:\"/demo/Garden walk.pdf\""
+  ],
+  [
+    "Show me three faces for our bots.",
+    "I’d use the winged face for your main bot.\n\nMEDIA:/demo/hermie.webp\nMEDIA:/demo/flower.webp\nMEDIA:/demo/wedge.webp"
+  ],
+  [
+    "Which walk has better views?",
+    "The Riverwalk gets you closer to the water. The garden has the best skyline view.\n\nMEDIA:/demo/garden.jpg\nMEDIA:/demo/river.jpg\nMEDIA:/demo/quay.jpg\nMEDIA:/demo/hedge.jpg\nMEDIA:/demo/steps.jpg\nMEDIA:/demo/millennium.jpg"
+  ],
+  [
+    "Block half an hour on January 8 at 10 AM for the garden plan.",
+    "::schedule{id=garden}\n| Event | Start | Minutes |\n| --- | --- | --- |\n| Garden planning | 2027-01-08T10:00:00-06:00 | 30 |"
+  ],
+  [
+    "Can you get us a table for two at Cedar on January 8 at 7 PM?",
+    "::reservation{id=cedar}\n| Place | Start | Guests |\n| --- | --- | --- |\n| Cedar, Chicago | 2027-01-08T19:00:00-06:00 | 2 |"
+  ],
+  [
+    "Order the hardcover of The Quiet Garden for me.",
+    "It’ll arrive tomorrow. The total includes tax and free shipping.\n\n::purchase{id=book}\n| Merchant | Items | Delivery | Payment | Terms | Total |\n|---|---|---|---|---|---|\n| field.example | 1 × The Quiet Garden · Hardcover | Home · Tomorrow | Visa 4242 | Free shipping · Tax USD 1.84 | USD 19.33 |"
+  ],
+  [
+    "Order the hardcover of The Quiet Garden for me.",
+    "It’ll arrive tomorrow. The total includes tax and free shipping.\n\n::purchase{id=book}\n| Merchant | Items | Delivery | Payment | Terms | Total |\n|---|---|---|---|---|---|\n| harbor.example | 1 × The Quiet Garden · Hardcover | Home · Tomorrow | Visa 4242 | Free shipping · Tax USD 1.84 | USD 19.33 |"
+  ],
+  [
+    "Order the hardcover of The Quiet Garden for me.",
+    "It’ll arrive tomorrow. The total includes tax and free shipping.\n\n::purchase{id=book}\n| Merchant | Items | Delivery | Payment | Terms | Total |\n|---|---|---|---|---|---|\n| oak.example | 1 × The Quiet Garden · Hardcover | Home · Tomorrow | Visa 4242 | Free shipping · Tax USD 1.84 | USD 19.33 |"
+  ],
+  [
+    "Order the hardcover of The Quiet Garden for me.",
+    "It’ll arrive tomorrow. The total includes tax and free shipping.\n\n::purchase{id=book}\n| Merchant | Items | Delivery | Payment | Terms | Total |\n|---|---|---|---|---|---|\n| grove.example | 1 × The Quiet Garden · Hardcover | Home · Tomorrow | Visa 4242 | Free shipping · Tax USD 1.84 | USD 19.33 |"
+  ],
+  [
+    "Order the hardcover of The Quiet Garden for me.",
+    "It’ll arrive tomorrow. The total includes tax and free shipping.\n\n::purchase{id=book}\n| Merchant | Items | Delivery | Payment | Terms | Total |\n|---|---|---|---|---|---|\n| ridge.example | 1 × The Quiet Garden · Hardcover | Home · Tomorrow | Visa 4242 | Free shipping · Tax USD 1.84 | USD 19.33 |"
+  ]
+]

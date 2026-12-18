@@ -111,7 +111,7 @@ struct ShortcutTests {
 
     @Test func theShortcutsListedAreTheOnesTheAppHas() {
         let titles = (ShortcutList.left + ShortcutList.right).flatMap(\.shortcuts).map(\.title)
-        // Nothing this app does not do: voice, skills, connected apps.
+        // Nothing the reference has and this app does not: voice, skills, connected apps.
         for absent in ["Dictate", "Skills", "Connect apps", "Switch Bots", "Add selection to chat"] {
             #expect(!titles.contains(absent))
         }

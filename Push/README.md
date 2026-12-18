@@ -14,6 +14,36 @@ what kind it was (an answer, a question) and how long its words are; not which b
 Both come from [hermex-push](https://github.com/uzairansaruzi/hermex-push) by Uzair Ansar, which
 does the same for [Hermex](https://github.com/uzairansaruzi/hermex). MIT: see [LICENSE](LICENSE).
 
+## How Hermie asks for progress
+
+General chat guidance requires plugin 0.5.0 or later, a gateway that identifies
+the client for each turn, and an app that sends the label. An app update alone
+leaves general chat unchanged on a host running plugin 0.4.0.
+
+The app announces `client.name = hermie` with `client.capabilities` on chat connections
+using the session authority. Hermes stamps the submitting client onto each turn.
+The plugin reads `ctx.turn_client()` in `pre_llm_call` and returns a short writing guide
+only for a matching turn. That label grants no permissions. The guide works without a
+paired phone. It never travels through the push relay.
+
+Quick questions can go straight to the answer. For longer work the guide encourages
+updates at meaningful milestones, then a verified result, with the detail the person
+requested. The model still chooses what to say. No extra model call, output filtering
+or stream buffering is involved. Hermes may replay model context in later turns,
+so the guide explicitly limits itself to the current turn.
+
+Without attribution, including on older gateways, the plugin leaves the prompt alone.
+A chat created by Hermie can be used by another client immediately. Never infer the
+sender from a profile, chat owner, past message or session creator. Space and routine
+requests carry their own instructions so those actions also work without the plugin.
+Scheduled deliveries and messages from other bots keep their existing handling.
+
+To check a release, alternate clients in the same chat. Compare a quick question,
+a longer task with progress, an explicit request for implementation details and an
+unavailable source. Check the actual returned text, the stored user message and
+the notification separately. The pretend gateway checks presentation and delivery
+with scripted replies and cannot predict a particular model's wording.
+
 ## What is sent
 
 A host has two keys, made the first time its plugin is asked for them and given to a phone over
@@ -30,6 +60,76 @@ as, where it has gone on in another). Sealed, they are base64 of a 12-byte nonce
 ciphertext and a 16-byte tag: AES-256-GCM, with `hermes-bot-preview-v1:<SHA-256 of the install
 key in hex>` as associated data. [`tests/fixtures/sealed.json`](tests/fixtures/sealed.json)
 has examples, which the plugin's tests and the phone's both read.
+
+From plugin 0.3.0 an approval, question or input notification can also carry `request` inside
+those sealed words. It is the original nonempty request or prompt id (up to 512 UTF-8 bytes).
+An inferred wait such as a slow connection tool has no prompt id. A phone can always fall back
+to opening the chat.
+
+A turn about an order, booking, email or event (a reply with a `::purchase`, `::reservation`,
+`::schedule`, `::email` or `::outcome` card, or the app's own `Hermie action`, `Hermie status` or
+`Hermie checkout change` request) never shows its reply: the body is fixed words such as
+“Order ready to review” or “Update on your request”, so no total, address, order number or card
+reaches a locked phone. When the turn names its card, the sealed words also carry `card`, the
+app's 12 lowercase hex reference, so a tap can open on that card. A phone ignores any other value.
+
+## Routine results
+
+For a routine that should tell someone about a change, create the job on the owning
+profile and set `deliver="bot-chat"`. Have the job return only `[SILENT]` when there is
+nothing to report. For example, a tracker can refresh its panel on every run and report
+only a fare below the requested price. The bot or routine decides which changes matter.
+
+Hermes runs the job first. After applying its delivery rules, it may submit the result
+as an inbound turn in the receiving profile's Bot Chat. Only that chat's reply can ring
+the phone. `bot-chat:<name>` explicitly routes to a different profile. A tap opens the
+receiving chat, even if the job name mentions another bot. A local file update alone,
+a cron worker failure or a report sent only to an external destination produces no push.
+
+The plugin recognises the scheduled input to **restrict** delivery. The hook's profile
+home and exact session id must identify an app Bot Chat, including a continuation after
+compression. Hermes 1.x stores gateway sessions as `source='local'` and records the original
+surface in `created_source`; the plugin reads either, and older databases without that column. Job names, tags, and report contents never choose the destination. The
+ordinary six-second read check applies. Silence markers, empty previews, bare acknowledgements
+such as “Done” or “Panel refreshed”, and diagnostics Hermes mutes in the turn stay quiet.
+Longer or differently worded acknowledgements can still ring, so use `[SILENT]` at the
+source. A failed Bot Chat turn uses the existing failure message. The sealed envelope
+and relay contract are unchanged. No job, panel or report fields are added.
+
+Checked against hermes-agent `v0.21.6`, `v0.23.4`, `v1.0.2` and `e9bd3ce18`.
+`cron/scheduler_delivery.py` constructs the input, `agent/turn_finalizer.py` emits
+`post_llm_call` and `on_session_end`, and `gateway/response_filters.py` defines
+autonomous silence. A host that changes the input format can lose the extra filtering.
+No scheduled session is opened or polled by this plugin.
+
+## Live Activities
+
+The phone starts an activity locally after eight seconds, on a question or when leaving the app and registers its ActivityKit token
+with the [relay](relay/README.md). It uses the same opaque thread id as a banner. While the
+app is suspended, Apple can update the activity directly. Its entire content state is one
+phase. The relay and Apple can see this phase and timing. No chat title, text, request id,
+destination or sealed preview is in an activity push.
+
+* A question still open after the ordinary six-second hold changes the activity to `waiting`.
+  The existing ten-second check applies to tools that can ask for a connection or secret.
+  Once all the outstanding requests settle, the plugin sends `working`. Session prompts for
+  secrets, sudo passwords and the vault's unlock, code and save-login cards wait the same way.
+* An explicit completed, failed or interrupted turn ends it as `finished`, `failed` or
+  `stopped`, including replies already read elsewhere and turns without a banner. A new
+  model call within six seconds of an interruption cancels the pending stop. While a
+  non-group turn stays running, a quiet `working` keepalive refreshes it every 10 minutes.
+* In a group the first approval pauses the activity and the last resolution resumes it, with
+  waits shared across the profiles' plugin copies. When a member ends, the plugin checks the
+  room's shared state after the ordinary hold and ends the activity once the room has
+  finished or been stopped and no wait remains open. The app still reconciles on return.
+
+Activities use the existing pairing and an independent send queue. An older relay ignores
+the new event kind and an older plugin sends banners as before. Both updates are needed for
+remote activity changes. The app still needs to reconcile on return. Delivery can be delayed
+or missed, the host can restart mid-turn, and the plugin only sees hooks Hermes provides.
+An activity follows one opaque chat address. A regular chat continuing under another session
+id needs a new registration. The protocol cannot distinguish two turns in that conversation
+that overlap or start and end in the same millisecond, or correct clocks that disagree about their order.
 
 ## Versions and updates
 

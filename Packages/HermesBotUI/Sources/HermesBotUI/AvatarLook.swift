@@ -342,7 +342,8 @@ enum FaceParts {
     /// The comma of light at the top left, stroked.
     static let highlight = AvatarSilhouette.svg("M27,27 Q35,21 44,21")
 
-    /// Each shape's own band of shade and comma of light: the band follows the shape's own bottom, about as deep on every shape,
+    /// Each shape's own band of shade and comma of light (owner, 2026-12-11; Neon's
+    /// placements): the band follows the shape's own bottom, about as deep on every shape,
     /// and the comma its own top-left curve, inside the outline and clear of the eyes, so no
     /// point or lobe is swallowed and no comma falls in a gap. The blob and Hermie keep the
     /// ones above.

@@ -162,6 +162,7 @@ public actor LocalHermes: TicketSource {
     }
 
     private let command: URL
+    nonisolated var executablePath: String { command.standardizedFileURL.path }
     private let patience: Duration
     private var process: Process?
     private var input: FileHandle?

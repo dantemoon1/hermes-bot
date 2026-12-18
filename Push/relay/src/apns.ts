@@ -1,5 +1,5 @@
 // From hermex-push (MIT, (c) 2026 Uzair Ansar), cut down to what Hermes Bot uses: see ../../LICENSE.
-import type { Device, PushEvent } from './contract';
+import type { Change, Device, PushEvent } from './contract';
 
 export interface ApnsSecrets {
   APNS_KEY_ID: string;
@@ -9,7 +9,10 @@ export interface ApnsSecrets {
   APNS_ORIGIN?: string;
 }
 /** `expiration` is the UNIX second until which APNs stores the push for an offline phone; 0 tries once and never stores. */
-export interface Push { token: string; topic: string; environment: Device['environment']; expiration: number; collapseId: string; payload: object }
+export interface Push {
+  token: string; topic: string; environment: Device['environment']; expiration: number; payload: object;
+  type: 'alert' | 'liveactivity'; collapseId?: string;
+}
 export type SendResult = 'sent' | 'invalid-token' | 'retry' | 'rejected';
 const encoder = new TextEncoder();
 
@@ -60,8 +63,9 @@ export class ApnsSender {
         method: 'POST', redirect: 'manual', signal: deadline.signal,
         headers: {
           authorization: `bearer ${await this.authorization()}`, 'content-type': 'application/json',
-          'apns-topic': push.topic, 'apns-push-type': 'alert', 'apns-priority': '10',
-          'apns-expiration': String(push.expiration), 'apns-collapse-id': push.collapseId,
+          'apns-topic': push.topic, 'apns-push-type': push.type, 'apns-priority': '10',
+          'apns-expiration': String(push.expiration),
+          ...(push.collapseId ? { 'apns-collapse-id': push.collapseId } : {}),
         },
         body: JSON.stringify(push.payload),
       });
@@ -108,7 +112,7 @@ export function bannerPush(event: PushEvent, device: Device, installHash: string
   const waiting = event.kind === 'approval' || event.kind === 'clarify' || event.kind === 'input';
   const payload = {
     aps: {
-      alert: { title: 'Hermes Bot', body: 'New message' }, sound: 'default',
+      alert: { title: 'Hermie', body: 'New message' }, sound: 'default',
       'mutable-content': 1, 'thread-id': event.thread_id,
       // A bot stopped until the person answers may come through a Focus that allows it.
       'interruption-level': waiting ? 'time-sensitive' : 'active',
@@ -118,5 +122,22 @@ export function bannerPush(event: PushEvent, device: Device, installHash: string
   };
   // Apple takes 4 KiB: words too long to send are not sent.
   if (encoder.encode(JSON.stringify(payload)).length > 4096) payload.sealed = null;
-  return { token: device.device_token, topic: device.bundle_id, environment: device.environment, expiration: now + held[event.kind], collapseId: event.collapse_id, payload };
+  return { type: 'alert', token: device.device_token, topic: device.bundle_id, environment: device.environment, expiration: now + held[event.kind], collapseId: event.collapse_id, payload };
+}
+
+export function isEnd(phase: Change['phase']): boolean {
+  return phase !== 'working' && phase !== 'waiting';
+}
+
+/** No banner, identifiers or sealed extras. Only the app can start an activity. */
+export function activityPush(device: Device, token: string, phase: Change['phase'], timestamp: number): Push {
+  const end = isEnd(phase);
+  return {
+    type: 'liveactivity', token, topic: device.bundle_id + '.push-type.liveactivity', environment: device.environment,
+    expiration: timestamp + (end ? 3600 : 300),
+    payload: { aps: {
+      timestamp, event: end ? 'end' : 'update', 'content-state': { phase },
+      ...(end ? { 'dismissal-date': timestamp + 900 } : { 'stale-date': timestamp + 1800 }),
+    } },
+  };
 }

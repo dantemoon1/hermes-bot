@@ -27,6 +27,18 @@ struct SelectionTests {
         #expect(ChatView.stretches(of: []).isEmpty)
     }
 
+    @Test func galleryKeepsPicturesTogetherAndSurroundingProseSelectable() {
+        let blocks = [
+            block(0, .paragraph, "First"), block(1, .paragraph, "Second"),
+            block(2, .file, "/a.png"), block(3, .file, "/b.webp"), block(4, .file, "/c.pdf"),
+            block(5, .paragraph, "Last"),
+        ]
+        let grouped = ChatView.stretches(of: blocks, galleries: true)
+        #expect(grouped.map { $0.blocks.map(\.id) } == [[0, 1], [2, 3], [4], [5]])
+        #expect(grouped.map(\.flows) == [true, false, false, true])
+        #expect(ChatView.stretches(of: blocks).map(\.id) == [0, 2, 3, 4, 5])
+    }
+
     @Test func onePieceHoldsEveryBlocksWordsInOrderWithItsMarkers() {
         var bold = AttributedString("castle")
         bold.inlinePresentationIntent = .stronglyEmphasized

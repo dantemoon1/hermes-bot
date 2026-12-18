@@ -117,12 +117,16 @@ public struct BackgroundNotice: Sendable, Equatable {
     /// mean something else and are left as they were.
     static let kind = "process_complete"
 
+    static func normalized(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// The notice a user row holds, or nil for anything the person could have typed. Unmarked,
     /// it must open as one of Hermes's own and close with its bracket, as Hermes's app
     /// requires; a row the gateway marked as a finished job is one whatever it says, even cut
     /// short (Hermes keeps only the head of a long row, `session_stored_reads.py`).
     public static func read(_ text: String, kind: String? = nil) -> BackgroundNotice? {
-        let text = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = normalized(text)
         let marked = kind == Self.kind
         guard let summary = summary(of: text), marked || text.hasSuffix("]") else {
             return marked ? title(text) : nil

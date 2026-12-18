@@ -245,7 +245,7 @@ struct ChatView: View {
             // afterwards does not land exactly on its end.
             if chat.phase == .loaded {
                 let finds = isFinding ? findsIn(chat) : []
-                let items = chat.items
+                let items = chat.transcript
                 // Each command's note after what the chat ended with when it ran; at the end
                 // when that is no longer shown.
                 let shownIDs = Set(items.map(\.id))
@@ -289,13 +289,22 @@ struct ChatView: View {
                                 .disabled(isCovered)
                                 .id("question-\(asked.id)")
                         }
-                        if chat.isWaitingForWords {
-                            WorkingMark(targetLook, status: chat.waitingStatus, work: chat.work)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, 6)
-                                .padding(.top, 4)
+                        if chat.browserWatch.isVisibleInChat || chat.browserWatch.mode == .fullScreen {
+                            BrowserWatchView(
+                                snapshot: chat.browserWatch.snapshot,
+                                actions: chat.browserWatch.viewActions,
+                                activity: chat.browserWatchActivity
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        if let problem = chat.sendProblem {
+                        if let progress = chat.progress, !chat.absorbsLiveBrowserNarration {
+                            WorkingMark(progress)
+                                .id(progress.began)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let bot = target.bot, let item = chat.unsentSpace {
+                            SpaceRecovery(roster: roster, bot: bot, chat: chat, item: item)
+                        } else if let problem = chat.sendProblem {
                             notice(problem, theme)
                                 .padding(.top, 4)
                         }
@@ -463,7 +472,38 @@ struct ChatView: View {
         .overlay {
             switch chat.phase {
             case .loaded:
-                if target.isDraft, chat.items.isEmpty, chat.notes.isEmpty,
+                if let bot = target.bot, let starter = bot.starter, let targetLook, chat.offersStarterIdeas {
+                    VStack(spacing: 9) {
+                        BotAvatar(targetLook, size: 84)
+                        Text(verbatim: bot.title).font(.title2.bold())
+                        if !bot.description.isEmpty {
+                            Text(verbatim: bot.description).foregroundStyle(theme.secondaryText)
+                                .multilineTextAlignment(.center).lineLimit(3)
+                        }
+                        VStack(spacing: 2) {
+                            ForEach(starter.ideas, id: \.icon) { idea in
+                                WhenHovered { hovered in
+                                    Button { chat.suggest(idea.action, for: bot, in: roster) } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: idea.icon).frame(width: 20).foregroundStyle(theme.secondaryText)
+                                            Text(idea.label)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 12).frame(minHeight: 38)
+                                        .background(theme.hover.opacity(hovered ? 1 : 0), in: .rect(cornerRadius: 10))
+                                        .contentShape(Rectangle())
+                                    }.buttonStyle(.plain).help("Fill in an editable message")
+                                }
+                            }
+                        }
+                        .padding(7).background(theme.raised, in: .rect(cornerRadius: 16))
+                        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(theme.hairline))
+                        .padding(.top, 12)
+                    }
+                    .frame(maxWidth: 308).foregroundStyle(theme.text)
+                    .padding(.horizontal, 24).padding(.bottom, composerHeight)
+                    .allowsHitTesting(!isCovered)
+                } else if target.isDraft, chat.items.isEmpty, chat.notes.isEmpty,
                    !chat.isWorking, chat.questions.cards.isEmpty, chat.sendProblem == nil {
                     DraftChatEmptyState(roster: roster)
                         .padding(.horizontal, 24)
@@ -530,6 +570,24 @@ struct ChatView: View {
             await chat.load(target, from: roster)
             new.place(in: chat)
         }
+        .task(id: "\(chat.viewID):\(roster.loadCount):\(roster.connectionGeneration):\(chat.browserWatchSessionID ?? ""):\(chat.isWorking):\(chat.isUsingBrowser)") {
+            await chat.browserWatch.observe(chat: chat, target: target, roster: roster)
+        }
+        // On Mac, keep watching when the window stays visible beside another app; pause when hidden or off-screen.
+        .onAppear {
+            chat.browserWatch.setSceneActive(!NSApp.isHidden)
+        }
+        .onDisappear {
+            if chat.browserWatch.mode != .fullScreen {
+                chat.browserWatch.setSceneActive(false)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
+            chat.browserWatch.setSceneActive(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
+            chat.browserWatch.setSceneActive(true)
+        }
         // The history may be read in by another reading than that one.
         .onChange(of: chat.shows) { new.place(in: chat) }
         // Older messages read in may hold the first one said since it was read.
@@ -574,11 +632,11 @@ struct ChatView: View {
     private func chat(for target: ChatTarget) -> ChatModel { roster.chat(for: target) }
 
     /// A part of a message, by its first block, to scroll to.
-    static func partID(_ item: TranscriptItem.ID, _ stretch: Int) -> String { "\(item)#\(stretch)" }
+    static func partID(_ item: TranscriptItem.ID, _ stretch: Int) -> String { ChatFind.partID(item, stretch) }
 
     /// Every find in what the chat has on screen, from the top down.
     private func findsIn(_ chat: ChatModel) -> [ChatFind.Match] {
-        ChatFind.matches(of: findQuery, in: chat.items.compactMap { item in
+        ChatFind.matches(of: findQuery, in: chat.transcript.compactMap { item in
             Self.shownBlocks(of: item, in: chat).map { (item.id, mentioned($0, in: item)) }
         })
     }
@@ -601,7 +659,10 @@ struct ChatView: View {
     private func look(of item: TranscriptItem, in chat: ChatModel) -> RowLook {
         var look = RowLook(zoom: TextZoom.clamped(zoom))
         switch item {
-        case .date, .activity:
+        case .activity(let id, _):
+            if let transfers = chat.handoffs[id] { look.team = roster.activity(for: transfers) }
+            return look
+        case .date:
             return look
         case .notice(_, let notice):
             // A message to another bot coming back: said with that bot's name and face.
@@ -629,7 +690,17 @@ struct ChatView: View {
             if id >= 0 { look.parts = chat.parts(of: text) }
             if id == chat.sentAttachmentsRow { look.onItsWay = chat.sentAttachments }
             look.bubble = sentBubble
-            look.blocks = shownMarked(item, id < 0 ? text : look.parts.words, in: chat, on: sentBubble)
+            let words = id < 0 ? text : look.parts.words
+            let parsed = ChatRequest.split(words)
+            if let bot = target.bot, let parsed {
+                look.requestTitle = parsed.request.title(for: bot, in: roster)
+                look.requestSymbol = parsed.request.symbol
+            }
+            if !isFinding, let summary = chat.replyActions.summary(words) {
+                look.blocks = [StyledBlock(id: 0, kind: .paragraph, raw: summary, text: AttributedString(summary))]
+            } else {
+                look.blocks = shownMarked(item, parsed?.body ?? words, in: chat, on: sentBubble)
+            }
         case .fromBot(let id, let message):
             // What this bot made of it shows on it, as on the person's messages.
             look.reactions = chat.reactions[id] ?? []
@@ -679,17 +750,18 @@ struct ChatView: View {
     static func flows(_ kind: ReplyBlock.Kind) -> Bool {
         switch kind {
         case .paragraph, .heading, .item: true
-        case .code, .table, .quote, .rule, .file, .page: false
+        case .code, .table, .quote, .rule, .file, .page, .wallet: false
         }
     }
 
-    static func stretches(of blocks: [StyledBlock]) -> [Stretch] {
+    static func stretches(of blocks: [StyledBlock], galleries: Bool = false) -> [Stretch] {
         var found: [Stretch] = []
-        for block in blocks {
+        for run in ReplyRun.group(blocks, galleries: galleries) {
+            let block = run.first
             if flows(block.kind), let last = found.last, last.flows {
                 found[found.count - 1] = Stretch(blocks: last.blocks + [block], flows: true)
             } else {
-                found.append(Stretch(blocks: [block], flows: flows(block.kind)))
+                found.append(Stretch(blocks: Array(run.blocks), flows: flows(block.kind)))
             }
         }
         return found
@@ -799,6 +871,9 @@ struct ChatView: View {
 /// What one row of the chat shows, worked out by the chat once per redraw. A row is drawn
 /// again only when this changes.
 struct RowLook: Equatable {
+    var team: [TeamActivity.Entry] = []
+    var requestTitle: String?
+    var requestSymbol: String?
     /// The blocks its words are shown in, with any finds marked. Nil for a date or a line
     /// about tools used.
     var blocks: [StyledBlock]?
@@ -868,12 +943,15 @@ struct MessageRow: View, Equatable {
                 .padding(.top, 14)
                 .padding(.bottom, 6)
         case .activity(_, let tools):
-            Text(ToolSummary.text(for: tools))
-                .font(.system(size: 12))
-                .foregroundStyle(theme.secondaryText)
-                .lineLimit(1)
-                .padding(.top, 4)
-                .padding(.bottom, -4)
+            let other = look.team.isEmpty ? tools : tools.filter { $0 != "message_agent" }
+            VStack(alignment: .leading, spacing: 0) {
+                if !other.isEmpty { CompletedWork(other.map { ShownText.visible($0, oneLine: true) }) }
+                if !look.team.isEmpty {
+                    TeamActivity(look.team) { id in roster.selectedID = id }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
         case .notice(_, let notice):
             // Hermes telling the bot its background work moved on: a quiet line, as Hermes's
             // own app shows it, never the person's bubble. The command it ran is on hover.
@@ -968,10 +1046,15 @@ struct MessageRow: View, Equatable {
             // Only a stored message is read for what went with it. One on its way is the
             // words as typed, whatever they say.
             let parts = look.parts
-            let words = id < 0 ? text : parts.words
+            let sent = id < 0 ? text : parts.words
+            let words = ChatRequest.split(sent)?.body ?? sent
             // The one on its way shows what was picked; a stored one, what the gateway has.
             let onItsWay = look.onItsWay
             VStack(alignment: .trailing, spacing: 6) {
+                if let title = look.requestTitle, let symbol = look.requestSymbol {
+                    Label(title, systemImage: symbol).font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.secondaryText).lineLimit(1)
+                }
                 if !onItsWay.isEmpty || !parts.images.isEmpty || !parts.files.isEmpty {
                     if words.isEmpty {
                         // A message that was only what went with it still takes Undo.
@@ -1014,7 +1097,7 @@ struct MessageRow: View, Equatable {
         let zoom = look.zoom
         // Paragraphs, headings and list items that follow one another are one piece of
         // text, so a drag selects across them. Code, tables, quotes and rules stand apart.
-        let stretches = ChatView.stretches(of: blocks)
+        let stretches = ChatView.stretches(of: blocks, galleries: target != nil && look.isSettled)
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(stretches.enumerated()), id: \.element.id) { index, stretch in
                 ReplyPart(blocks: stretch.blocks, flows: stretch.flows, zoom: zoom, isSettled: look.isSettled,
@@ -1066,6 +1149,18 @@ struct ReplyPart: View, Equatable {
             if flows {
                 let flowing = ChatView.flowingText(blocks, theme, zoom: zoom, on: bubble)
                 FlowingText(flowing.text, grey: flowing.grey, selection: bubble == nil ? nil : .init(ground: theme.findCurrent, words: theme.text))
+            } else if blocks.count > 1, let target {
+                let picture: (String) -> AnyView = { path in
+                    AnyView(HandedFile(path: path, target: target, roster: roster, tile: true).id(path))
+                }
+                if let format = blocks[0].presentation {
+                    ReplyTableCard(format, table: blocks[0].raw, theme: theme, picture: { picture(blocks[$0 + 1].raw) })
+                        .measureReply(.card(format))
+                        .id(blocks[0].raw)
+                } else {
+                    ReplyGallery(paths: blocks.map(\.raw), picture: picture)
+                        .measureReply(.gallery)
+                }
             } else {
                 block(blocks[0], theme, zoom: zoom)
             }
@@ -1094,6 +1189,12 @@ struct ReplyPart: View, Equatable {
     @ViewBuilder
     private func block(_ block: StyledBlock, _ theme: Theme, zoom: CGFloat = 1) -> some View {
         switch block.kind {
+        case .wallet(let kind):
+            if isSettled, let target, let chat, bubble == nil {
+                WalletButton(access: roster.walletAccess(for: target, chat: chat, prompt: itemID), kind: kind)
+            } else {
+                Text(block.text)
+            }
         case .paragraph:
             Text(block.text)
         case .heading(let level):
@@ -1118,28 +1219,54 @@ struct ReplyPart: View, Equatable {
                     .padding(.vertical, 9)
             }
         case .table:
-            wide(theme, fill: .clear, edge: theme.hairline) {
-                Grid(alignment: .topLeading, horizontalSpacing: 18, verticalSpacing: 0) {
-                    ForEach(Array(block.cells.enumerated()), id: \.offset) { index, row in
-                        if index > 0 {
-                            // Across every column, however many there are.
-                            theme.hairline.frame(height: 1)
-                                .gridCellUnsizedAxes(.horizontal)
-                                .gridCellColumns(max(row.count, 1))
-                        }
-                        GridRow {
-                            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                NoWiderThan(width: 240) {
-                                    Text(cell).fontWeight(index == 0 ? .semibold : .regular)
+            if isSettled, !block.showsSearchMatches, let format = block.presentation, format.isAction,
+               let chat, let target, bubble == nil,
+               let action = chat.replyActions.state(itemID, block: block.id) {
+                switch action {
+                case .earlier, .updated:
+                    Label(action == .earlier ? (format == .purchase ? "Earlier quote" : "Earlier " + format.preview.lowercased()) : "Updated above",
+                          systemImage: format.actionSymbol)
+                        .font(.footnote).foregroundStyle(theme.secondaryText)
+                case .ready(let proposal), .requested(let proposal):
+                    MacActionCardBlock(
+                        format: format,
+                        proposal: proposal,
+                        requested: action == .requested(proposal),
+                        itemID: itemID,
+                        blockID: block.id,
+                        target: target,
+                        chat: chat,
+                        roster: roster,
+                        theme: theme
+                    )
+                }
+            } else if isSettled, !block.showsSearchMatches, let format = block.presentation,
+               let card = ReplyTableCard(format, table: block.raw, theme: theme) {
+                card.measureReply(.card(format)).id(block.raw)
+            } else {
+                wide(theme, fill: .clear, edge: theme.hairline) {
+                    Grid(alignment: .topLeading, horizontalSpacing: 18, verticalSpacing: 0) {
+                        ForEach(Array(block.cells.enumerated()), id: \.offset) { index, row in
+                            if index > 0 {
+                                // Across every column, however many there are.
+                                theme.hairline.frame(height: 1)
+                                    .gridCellUnsizedAxes(.horizontal)
+                                    .gridCellColumns(max(row.count, 1))
+                            }
+                            GridRow {
+                                ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                    NoWiderThan(width: 240) {
+                                        Text(cell).fontWeight(index == 0 ? .semibold : .regular)
+                                    }
+                                    .gridColumnAlignment(.leading)
+                                    .padding(.vertical, 7)
                                 }
-                                .gridColumnAlignment(.leading)
-                                .padding(.vertical, 7)
                             }
                         }
                     }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 2)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 2)
             }
         case .quote:
             Text(block.text)
@@ -1187,8 +1314,8 @@ private struct NoWiderThan: Layout {
     }
 }
 
-/// A message with small buttons beside it, shown while the pointer is on the message's row.
-/// Copy takes the whole message as written
+/// A message with small buttons beside it, shown while the pointer is on the message's row,
+/// as the reference shows its message actions. Copy takes the whole message as written
 /// (selecting with the pointer takes one block of a reply at a time). On a bot's reply, Add
 /// reaction; on the latest turn, Retry or Undo.
 struct WithActions<Bubble: View>: View {
@@ -1247,7 +1374,7 @@ struct WithActions<Bubble: View>: View {
         }
     }
 
-    /// From the bubble outward: a reply's Add reaction, then Retry,
+    /// From the bubble outward, as the sketches have them: a reply's Add reaction, then Retry,
     /// then Copy; Copy, then Undo, before the person's message.
     private func buttons(_ theme: Theme) -> some View {
         HStack(spacing: 2) {
@@ -1306,7 +1433,7 @@ struct WithActions<Bubble: View>: View {
     private func copyButtonItself(_ theme: Theme) -> some View {
         ActionButton(symbol: showsCopied ? "checkmark" : "square.on.square", label: showsCopied ? "Copied" : "Copy message") {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            NSPasteboard.general.setString(isLeading ? ReplyFormat.copyText(text) : text, forType: .string)
             copied += 1
         }
     }
@@ -1327,7 +1454,7 @@ private struct ActionButton: View {
         let theme = Theme(scheme)
         Button(action: action) {
             Group {
-                // The system's smiley comes filled here whatever is asked; the other
+                // The system's smiley comes filled here whatever is asked; the reference's
                 // icons are all outlines, so this one is drawn.
                 if symbol == "smiley" { SmileyIcon() } else { Image(systemName: symbol).font(.system(size: size, weight: .medium)) }
             }
@@ -1639,7 +1766,10 @@ private struct Composer: View {
     }
 
     private var canSend: Bool {
-        let hasWords = !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let reference = chat.draftReference(for: target)
+        let hasWords = !(reference?.body ?? chat.draft).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if reference != nil && !hasWords { return false }
+        if reference?.request.team != nil && chat.isWorking { return false }
         // Words can join an answer under way; what is attached needs a message of its own.
         guard chat.filesBeingRead == 0 else { return false }
         // Not while a command is opening the chat: a fresh message would wait on it.
@@ -1685,6 +1815,31 @@ private struct Composer: View {
     var body: some View {
         let theme = Theme(scheme)
         VStack(alignment: .leading, spacing: 0) {
+        if let bot = target.bot, let reference = chat.draftReference(for: target) {
+            HStack(spacing: 6) {
+                Image(systemName: reference.request.symbol)
+                Text(verbatim: reference.request.title(for: bot, in: roster)).lineLimit(1)
+                Button {
+                    chat.draft = reference.request.removingTeam(from: reference.body)
+                    isFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain)
+                .disabled(isCovered)
+                .help(reference.request.clearLabel)
+                .accessibilityLabel(reference.request.clearLabel)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(theme.secondaryText)
+            .padding(.leading, chat.cannotAttach ? 0 : 38)
+            .padding(.top, 12)
+            .task(id: reference.request) {
+                // Undo can restore a phone request before Details has loaded here.
+                guard case .routine = reference.request, roster.routineTitles[bot.id] == nil else { return }
+                _ = await roster.routines(of: bot)
+            }
+        }
         if !chat.attachments.isEmpty || chat.attachProblem != nil {
             VStack(alignment: .leading, spacing: 6) {
                 if !chat.attachments.isEmpty {
@@ -1727,7 +1882,7 @@ private struct Composer: View {
                 .accessibilityLabel("Attach files")
                 .padding(.bottom, 8)
             }
-            TextField(placeholder, text: $chat.draft, axis: .vertical)
+            TextField(placeholder, text: chat.draftText(for: target), axis: .vertical)
                 .textFieldStyle(.plain)
                 // Under a panel the field takes no keys, however focus might reach it.
                 .disabled(isCovered || clarifyAnswering)

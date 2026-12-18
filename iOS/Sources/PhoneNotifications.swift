@@ -12,6 +12,73 @@ final class PhoneNotifications: NSObject {
 
     /// The chat of a notification tapped, until it has been opened.
     var tapped: PushTarget?
+    var catchUpRequested: ContinuousClock.Instant?
+    /// Kept after navigation until the chat can match the live question or card, or another tap takes its place.
+    struct PendingDecision: Equatable, Sendable {
+        enum Destination: Equatable, Sendable {
+            case decision(String)
+            case card(String)
+            /// Catch Up tap on a bot whose history needs a fresh read: resolves the newest
+            /// settled card newer than the pre-open read mark once `chat.shows > afterShow`.
+            case latestSettledCard(since: Date?, afterShow: Int)
+        }
+
+        let target: PushTarget
+        let destination: Destination
+
+        var request: String? {
+            if case .decision(let id) = destination { return id }
+            return nil
+        }
+
+        var card: String? {
+            if case .card(let ref) = destination { return ref }
+            return nil
+        }
+
+        var isLatestSettledCard: Bool {
+            if case .latestSettledCard = destination { return true }
+            return false
+        }
+
+        var needsCardResolution: Bool {
+            switch destination {
+            case .card, .latestSettledCard: true
+            case .decision: false
+            }
+        }
+
+        init(target: PushTarget, request: String) {
+            self.target = target
+            self.destination = .decision(request)
+        }
+
+        init(target: PushTarget, card: String) {
+            self.target = target
+            self.destination = .card(card)
+        }
+
+        init(target: PushTarget, latestSettledCardSince mark: Date?, afterShow: Int) {
+            self.target = target
+            self.destination = .latestSettledCard(since: mark, afterShow: afterShow)
+        }
+    }
+    var pendingDecision: PendingDecision?
+
+    func receiveTap(_ words: PushWords) {
+        guard let target = words.target else { return }
+        catchUpRequested = nil
+        ShareBridge.shared.cancelShortcut()
+        if let request = words.request {
+            pendingDecision = PendingDecision(target: target, request: request)
+        } else if let card = words.card {
+            pendingDecision = PendingDecision(target: target, card: card)
+        } else {
+            pendingDecision = nil
+        }
+        tapped = target
+    }
+
     /// The chat in front of the person, whose notifications are not shown, and go.
     var showing: PushTarget? {
         didSet { if let showing, showing != oldValue { clear(showing) } }
@@ -21,7 +88,12 @@ final class PhoneNotifications: NSObject {
 
     /// Where the keys are, for the app and its notification extension alike.
     nonisolated static var store: PushKeychain {
-        PushKeychain(group: Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String)
+        #if DEBUG && targetEnvironment(simulator)
+        if (1024...65535).contains(UserDefaults.standard.integer(forKey: "pretendPort")) {
+            return PushKeychain(service: "Hermie pretend notifications", group: nil)
+        }
+        #endif
+        return PushKeychain(group: Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String)
     }
 
     /// What the app's model of notifications asks of the phone.
@@ -34,7 +106,7 @@ final class PhoneNotifications: NSObject {
                 default: .allowed
                 }
             },
-            askPermission: { (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false },
+            askPermission: { (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false },
             token: { try await self.token() },
             forgetToken: { UIApplication.shared.unregisterForRemoteNotifications() },
             app: Bundle.main.bundleIdentifier ?? "", isSandbox: Self.isSandbox)
@@ -150,10 +222,11 @@ extension PhoneNotifications: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void
     ) {
-        let target = response.actionIdentifier == UNNotificationDefaultActionIdentifier ? Self.target(of: response.notification) : nil
+        let words = response.actionIdentifier == UNNotificationDefaultActionIdentifier
+            ? PushWords(in: response.notification.request.content.userInfo, from: Self.store) : nil
         nonisolated(unsafe) let done = done
         DispatchQueue.main.async {
-            if let target { self.tapped = target }
+            if let words { self.receiveTap(words) }
             done()
         }
     }
@@ -256,7 +329,7 @@ extension View {
     }
 }
 
-/// What is said when a restart asked for in the alert went wrong. Only OK: trying
+/// What is said when a restart asked for in the alert went wrong (Neon's words). Only OK: trying
 /// again at once would interrupt the bots again, and is in Settings where a restart is still owed.
 @MainActor enum RestartFailed {
     static let title = "Notification update didn't finish"
