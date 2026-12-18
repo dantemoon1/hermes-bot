@@ -1,5 +1,5 @@
 // From hermex-push (MIT, (c) 2026 Uzair Ansar), cut down to what Hermes Bot uses: see ../../LICENSE.
-import { deviceSchema, eventSchema, kinds, sha256, tokenSchema, type Command } from './contract';
+import { activitySchema, changeSchema, deviceSchema, eventSchema, kinds, sha256, tokenSchema, type Command } from './contract';
 import type { Env } from './install';
 export { Install } from './install';
 
@@ -37,7 +37,7 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/health' && request.method === 'GET') return response(200, 'ok');
     if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return response(400, 'https_required');
-    const match = /^\/installs\/([a-f0-9]{64})\/(notify|devices)(?:\/([^/]+))?$/.exec(url.pathname);
+    const match = /^\/installs\/([a-f0-9]{64})\/(notify|devices|activities)(?:\/([^/]+))?$/.exec(url.pathname);
     const [, installKey, route, token] = match ?? [];
     if (!installKey) return response(404, 'not_found');
     const from = request.headers.get('cf-connecting-ip');
@@ -46,9 +46,17 @@ export default {
     try {
       if (route === 'notify' && !token && request.method === 'POST') {
         const body = await readBody(request);
-        // A kind from a newer plugin is no mistake of the host's.
-        if (body && typeof body === 'object' && 'kind' in body && typeof body.kind === 'string' && !(kinds as readonly string[]).includes(body.kind)) return response(200, 'ignored');
-        command = { action: 'notify', event: eventSchema.parse(body) };
+        const kind = body && typeof body === 'object' && 'kind' in body ? body.kind : undefined;
+        if (kind === 'activity') {
+          command = { action: 'change', change: changeSchema.parse(body) };
+        } else {
+          if (typeof kind === 'string' && !(kinds as readonly string[]).includes(kind)) return response(200, 'ignored');
+          command = { action: 'notify', event: eventSchema.parse(body) };
+        }
+      } else if (route === 'activities' && !token && request.method === 'POST') {
+        command = { action: 'track', activity: activitySchema.parse(await readBody(request)) };
+      } else if (route === 'activities' && token && request.method === 'DELETE') {
+        command = { action: 'untrack', token: tokenSchema.parse(token) };
       } else if (route === 'devices' && !token && request.method === 'POST') {
         const device = deviceSchema.parse(await readBody(request));
         if (!mayPush(device.bundle_id, env)) return response(400, 'bundle_not_allowed');

@@ -74,7 +74,7 @@ extension GatewayClient {
                 "session_id": .string(chat.sessionID),
                 "profile": .string(profile),
                 "text": .string(question),
-            ]))
+            ]), timeout: min(.seconds(30), wait))
         }
         guard let task = result["task_id"]?.stringValue, !task.isEmpty else { throw GatewayError.unexpectedReply(method: "prompt.btw") }
         let answer = try await withThrowingTaskGroup(of: String.self) { group in

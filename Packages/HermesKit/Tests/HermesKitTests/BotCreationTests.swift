@@ -40,6 +40,19 @@ struct BotCreationTests {
         #expect(try bot(#"{"hermes-bot":{"title":""}}"#).title == "Display")
     }
 
+    @Test(arguments: [#"{"ok":false}"#, #"{"ok":true,"name":"other"}"#])
+    func conflictingCreationReceiptsAreNotConfirmation(_ result: String) async throws {
+        let (gateway, endpoint) = try await FakeGateway.start { id, _ in
+            [#"{"jsonrpc":"2.0","id":\#(id),"result":\#(result)}"#]
+        }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "t")
+        await client.connect()
+        await #expect(throws: GatewayError.unexpectedReply(method: "profiles.create")) {
+            try await client.createBot(id: "garden")
+        }
+    }
+
     @Test func aBotIsMadeThenGivenItsNameAndFaceUnderOurKeyOnly() async throws {
         let seen = Seen()
         let (gateway, endpoint) = try await FakeGateway.start(respond: seen.record)

@@ -1,59 +1,153 @@
 import Foundation
 
-/// Something a bot does on a schedule. Bots make and change these themselves when asked in
-/// chat; this app only shows them.
+/// The scheduler reports the outcome, but not the text delivered to a chat. Don't
+/// surface raw cron errors, which can contain paths, addresses or credentials.
 public struct Routine: Sendable, Equatable, Identifiable, Decodable {
-    public let id: String
-    /// The name to show, without the tag Hermes's own app puts in front to say whose it is.
-    public let name: String
-    /// The profile named in that tag. Nil for a routine that carries none.
-    public let taggedBot: String?
-    /// When it runs, as the gateway holds it: five cron fields, or words like `every 30m`.
-    public let schedule: String
-    public let isEnabled: Bool
+    public enum Outcome: Sendable, Equatable {
+        case completed, failed, cancelled, deliveryFailed, deliveryUnconfirmed, missed
+    }
 
-    enum CodingKeys: String, CodingKey {
-        case id = "job_id"
-        case name, schedule
-        case isEnabled = "enabled"
+    public let id: String
+    public let name: String
+    public let taggedBot: String?
+    public let schedule: String
+    public let timeZone: String?
+    public let isEnabled: Bool
+    public let state: String?
+    public let nextRun: Date?
+    public let lastRun: Date?
+    public let outcome: Outcome?
+    public let skills: [String]
+
+    /// Set only by a list that named the profile it actually read. An old gateway's
+    /// tag or boolean flag suffices for display, never for addressing a job.
+    public fileprivate(set) var profile: String?
+    fileprivate let hasEnabled: Bool
+    public var canChange: Bool {
+        profile != nil && hasEnabled && (state == nil || state == (isEnabled ? "scheduled" : "paused"))
     }
 
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        var given = ((try? container.decodeIfPresent(String.self, forKey: .name)) ?? nil) ?? ""
-        // "[bot:writer] Morning digest" is writer's "Morning digest".
+        let job = try JSONValue(from: decoder)
+        func field(_ key: String) -> String? {
+            guard let value = job[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { return nil }
+            return value
+        }
+        func date(_ key: String) -> Date? {
+            guard let value = field(key) else { return nil }
+            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+                ?? (try? Date.ISO8601FormatStyle().parse(value))
+        }
+        guard let key = field("job_id"), key == job["job_id"]?.stringValue else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Missing job ID"))
+        }
+        id = key
+        var given = field("name") ?? ""
         if given.hasPrefix("[bot:"), let end = given.firstIndex(of: "]") {
             taggedBot = String(given[given.index(given.startIndex, offsetBy: 5)..<end])
-            given = String(given[given.index(after: end)...])
+            given = String(given[given.index(after: end)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             taggedBot = nil
         }
-        given = given.trimmingCharacters(in: .whitespacesAndNewlines)
         name = given.isEmpty ? "Routine" : given
-        schedule = ((try? container.decodeIfPresent(String.self, forKey: .schedule)) ?? nil) ?? ""
-        isEnabled = ((try? container.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? nil) ?? true
+        schedule = field("schedule") ?? ""
+        timeZone = field("timezone")
+        state = field("state")
+        if case .bool(let enabled) = job["enabled"] {
+            hasEnabled = true
+            isEnabled = enabled
+        } else {
+            hasEnabled = false
+            isEnabled = state != "paused"
+        }
+        nextRun = isEnabled && state != "completed" && state != "error" ? date("next_run_at") : nil
+        lastRun = date("last_run_at")
+        if case .array(let values) = job["skills"], !values.isEmpty {
+            skills = values.compactMap(\.stringValue).filter { !$0.isEmpty }
+        } else {
+            skills = field("skill").map { [$0] } ?? []
+        }
+
+        let status = field("last_status")
+        if field("last_fire_error") != nil || job["last_fire_error"]?["at"]?.stringValue != nil {
+            outcome = .missed
+        } else if status == "cancelled" {
+            outcome = .cancelled
+        } else if status == "error" || field("last_error") != nil {
+            outcome = .failed
+        } else if status == "delivery_failed" || field("last_delivery_error") != nil {
+            outcome = .deliveryFailed
+        } else if case .array(let recipients) = job["last_delivery_unverified"], !recipients.isEmpty {
+            outcome = .deliveryUnconfirmed
+        } else {
+            outcome = status == "ok" ? .completed : nil
+        }
     }
 }
 
 extension GatewayClient {
-    /// A bot's routines, paused ones included. Read-only.
-    public func routines(of profile: String, isMain: Bool = false) async throws -> [Routine] {
+    public func routines(of profile: String, isMain: Bool = false, requireComplete: Bool = false) async throws -> [Routine] {
         let result = try await request("cron.manage", .object([
             "action": .string("list"),
             "profile": .string(profile),
             "include_disabled": .bool(true),
         ]))
-        if result["success"] == .bool(false) {
+        if result["success"] == .bool(false) || result["error"]?.stringValue != nil {
             throw GatewayError.rejected(code: 0, message: result["error"]?.stringValue ?? "")
         }
-        guard case .array(let jobs)? = result["jobs"] else { return [] }
+        guard case .array(let jobs)? = result["jobs"] else { throw GatewayError.unexpectedReply(method: "cron.manage") }
+        let scoped = result["scoped"]
+        if let owner = scoped?.stringValue, owner != profile { throw GatewayError.unexpectedReply(method: "cron.manage") }
         let all = jobs.compactMap { try? $0.decode(Routine.self) }
-        // A gateway that kept to the bot asked for says so. An older one answers with every
-        // bot's routines, told apart by their tags; one without a tag is the main bot's.
-        if result["scoped"]?.stringValue == profile || result["scoped"] == .bool(true) { return all }
-        return all.filter { routine in
-            routine.taggedBot.map { $0.lowercased() == profile.lowercased() } ?? isMain
+        let byID = Dictionary(grouping: all, by: \.id)
+        let rows: [Routine] = all.compactMap { routine in
+            // Ambiguous IDs cannot address a single job or identify a single row.
+            guard byID[routine.id]?.count == 1 else { return nil }
+            if let tag = routine.taggedBot {
+                guard tag.lowercased() == profile.lowercased() else { return nil }
+            } else if scoped != .string(profile), scoped != .bool(true), !isMain {
+                return nil
+            }
+            var row = routine
+            if scoped == .string(profile), result["success"] == .bool(true), Self.isBotID(profile),
+               row.id != "unknown", row.id.wholeMatch(of: /[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}/) != nil {
+                row.profile = profile
+            }
+            return row
+        }
+        // A partial read can still show useful rows. It cannot prove a job
+        // disappeared or provide a safe baseline for changes in chat.
+        if requireComplete {
+            guard scoped == .string(profile), result["success"] == .bool(true),
+                  rows.count == jobs.count, rows.allSatisfy({ $0.profile == profile && $0.hasEnabled }),
+                  result["count"] == nil || result["count"] == .number(Double(rows.count)) else {
+                throw GatewayError.unexpectedReply(method: "cron.manage")
+            }
+        }
+        return rows
+    }
+
+    /// cron.manage takes the ID in "name". Check the current socket's scope and
+    /// the intended job again before writing. Never retry an uncertain write.
+    public func setRoutine(_ routine: Routine, enabled: Bool, of profile: String) async throws {
+        let socket = sockets
+        guard routine.profile == profile, routine.canChange, routine.isEnabled != enabled,
+              let current = try await routines(of: profile).first(where: { $0.id == routine.id }),
+              sockets == socket, current.profile == profile, current.canChange, current.isEnabled != enabled,
+              current.name == routine.name, current.schedule == routine.schedule, current.timeZone == routine.timeZone else {
+            throw GatewayError.unexpectedReply(method: "cron.manage")
+        }
+        try Task.checkCancellation()
+        let result = try await request("cron.manage", .object([
+            "action": .string(enabled ? "resume" : "pause"),
+            "name": .string(routine.id),
+            "profile": .string(profile),
+        ]))
+        guard result["success"] == .bool(true), result["error"]?.stringValue == nil,
+              result["job"]?["job_id"] == .string(routine.id),
+              result["job"]?["enabled"] == .bool(enabled) else {
+            throw GatewayError.unexpectedReply(method: "cron.manage")
         }
     }
 

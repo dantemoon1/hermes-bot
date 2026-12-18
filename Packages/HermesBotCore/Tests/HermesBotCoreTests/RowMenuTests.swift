@@ -170,8 +170,8 @@ struct RowMenuTests {
     }
 
     /// Another device marks a bot, and this one has not read the roster since: Mark as Read
-    /// here still takes that mark off, since it was made before the ask. (It was once kept, and the dot came
-    /// back.)
+    /// here still takes that mark off, since it was made before the ask. (Found by Codex on
+    /// PR 34: it was kept, and the dot came back.)
     @Test func markAsReadTakesOffAMarkThisDeviceHadNotHeardOf() async throws {
         let pretend = try await Pretend()
         let roster = try await open(pretend)
@@ -189,8 +189,8 @@ struct RowMenuTests {
     }
 
     /// A gateway that answers but says it kept nothing: a pin the person asked for is
-    /// refused and said, and pins, marks and names are no longer offered. (Once, only a gateway
-    /// without the method put them away.) Taking a mark off, the app's
+    /// refused and said, and pins, marks and names are no longer offered. (Found by Codex on
+    /// PR 34: only a gateway without the method put them away.) Taking a mark off, the app's
     /// own doing, puts nothing away.
     @Test func aGatewayThatSaysItKeptNothingPutsEditingAwayOnlyWhenAsked() async throws {
         let pretend = try await Pretend(whenBusy: "not-kept")

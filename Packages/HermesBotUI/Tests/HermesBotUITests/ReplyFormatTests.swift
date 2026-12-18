@@ -171,6 +171,7 @@ import Testing
         ReplyFormat.blocks(of: text).map { block in
             switch block.kind {
             case .file: "file(\(block.text))"
+            case .wallet: "wallet"
             case .page: "page(\(block.text))"
             case .paragraph: "words(\(block.text))"
             case .code: "code(\(block.text))"

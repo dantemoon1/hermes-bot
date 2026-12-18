@@ -12,6 +12,8 @@ struct ChatsSidebarView: View {
     let rename: (RegularChat) -> Void
     let delete: (RegularChat) -> Void
     var report: (_ what: String, _ why: String) -> Void = { _, _ in }
+    @Environment(\.isCovered) private var isCovered
+    @Environment(\.openSpaces) private var openSpaces
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -19,6 +21,8 @@ struct ChatsSidebarView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Spacer()
+                RoundButton(symbol: "square.stack", label: "Spaces") { openSpaces(nil) }
+                    .disabled(roster.phase != .loaded)
                 RoundButton(symbol: "magnifyingglass", label: "Search", action: search)
                 RoundButton(symbol: "square.and.pencil", label: "New Chat") {
                     roster.startNewRegularChat()
@@ -67,6 +71,7 @@ struct ChatsSidebarView: View {
                 }
             }
 
+            if !isCovered { ConnectionStatus(roster: roster) }
             SidebarFooter(gateway: roster.gatewayName, openSettings: openSettings) {
                 ModeIconsToggle(roster: roster)
             }

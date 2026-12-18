@@ -9,6 +9,10 @@ public struct ChatMessage: Sendable, Identifiable, Equatable, Decodable {
     public let date: Date?
     /// The tools an assistant row asked for.
     public let toolCalls: [String]
+    /// Only the addressing information for a bot handoff. Never keep the tool arguments.
+    let handoffCalls: [Handoff.Call]
+    let handoffResultID: String?
+    let isHandoffEvidence: Bool
     /// What the gateway marks a row as beyond its role: `hidden` for a turn no person typed
     /// (such as a page talking to its bot), `steer` for words sent mid-answer, and others.
     public let displayKind: String?
@@ -24,6 +28,9 @@ public struct ChatMessage: Sendable, Identifiable, Equatable, Decodable {
         self.text = text
         self.date = date
         self.toolCalls = toolCalls
+        self.handoffCalls = []
+        self.handoffResultID = nil
+        self.isHandoffEvidence = role == "user" && displayKind == BackgroundNotice.kind && id >= 0
         self.displayKind = displayKind
         self.reactions = reactions
     }
@@ -45,6 +52,9 @@ public struct ChatMessage: Sendable, Identifiable, Equatable, Decodable {
         case id, role, content, timestamp
         case displayContent = "display_content"
         case toolCalls = "tool_calls"
+        case toolCallID = "tool_call_id"
+        case toolName = "tool_name"
+        case name
         case displayKind = "display_kind"
         case displayMetadata = "display_metadata"
     }
@@ -66,6 +76,17 @@ public struct ChatMessage: Sendable, Identifiable, Equatable, Decodable {
         let calls = (try? container.decodeIfPresent([JSONValue].self, forKey: .toolCalls)) ?? nil
         toolCalls = (calls ?? []).compactMap { $0["function"]?["name"]?.stringValue }
         displayKind = (try? container.decodeIfPresent(String.self, forKey: .displayKind)) ?? nil
+        handoffCalls = role == "assistant" && id >= 0 && displayKind != "hidden"
+            ? Handoff.calls(in: calls ?? []) : []
+        // A conflicting tool name still counts toward an ambiguous ID. A display-only
+        // replacement for a tool result or process notice cannot vouch for its content.
+        handoffResultID = role == "tool" ? try? container.decode(String.self, forKey: .toolCallID) : nil
+        let marked = role == "user" && displayKind == BackgroundNotice.kind
+        let result = handoffResultID != nil && [.toolName, .name].allSatisfy { key in
+            !container.contains(key) || (try? container.decodeNil(forKey: key)) == true
+                || (try? container.decode(String.self, forKey: key)) == "message_agent"
+        }
+        isHandoffEvidence = (marked || result) && id >= 0 && displayKind != "hidden" && text == content?.stringValue
         // Kept as an object, or by older stores as that object written out as a string.
         var metadata = (try? container.decodeIfPresent(JSONValue.self, forKey: .displayMetadata)) ?? nil
         if case .string(let written)? = metadata {

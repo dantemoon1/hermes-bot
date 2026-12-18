@@ -19,7 +19,7 @@ struct GatewayKeeperTests {
         let (store, cleanUp) = store()
         defer { cleanUp() }
         let gateway = SavedGateway(address: "http://nas.example:9119", token: "saved-token")
-        try store.save(gateway, plainHTTPChosen: true)
+        try store.save(gateway)
         store.setNickname("Home NAS")
         let keeper = SavedGatewayKeeper(store: store)
 
@@ -27,7 +27,6 @@ struct GatewayKeeperTests {
         #expect(store.read() == .thisMac)
         #expect(await keeper.undoThisMac(saved))
         #expect(store.read() == .gateway(gateway))
-        #expect(store.plainHTTPChosen)
         #expect(store.nickname == "Home NAS")
     }
 
@@ -63,7 +62,7 @@ struct GatewayKeeperTests {
         let keeper = SavedGatewayKeeper(store: store)
         let saved = try await keeper.saveThisMac()
 
-        _ = try await keeper.save(other, plainHTTPChosen: false)
+        _ = try await keeper.save(other)
         #expect(await !keeper.undoThisMac(saved))
         #expect(store.read() == .gateway(other))
     }

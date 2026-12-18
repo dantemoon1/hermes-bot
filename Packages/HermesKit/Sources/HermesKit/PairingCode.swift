@@ -70,7 +70,7 @@ public struct PairingCode: Sendable, Equatable, CustomStringConvertible, CustomD
         guard let host = URL(string: address)?.host()?.lowercased() else { return false }
         // However it is spelled: "localhost." and "[0:0:0:0:0:0:0:1]" lead there too.
         let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
-        if let address = IPv6Address(bare) { return address.isLoopback || address.asIPv4?.isLoopback == true }
+        if let address = IPv6Address(bare) { return address == .any || address.isLoopback || address.asIPv4?.isLoopback == true }
         return bare == "0.0.0.0" || bare == "localhost" || bare.hasSuffix(".localhost") || bare == "::1" || bare.hasPrefix("127.")
     }
 

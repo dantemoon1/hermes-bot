@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { Activities } from './activities';
 import { bannerPush, senderFor, type ApnsSecrets } from './apns';
 import type { Command, Device, PushEvent } from './contract';
 
@@ -22,11 +23,11 @@ const MOST_SENDS = 500;
  * One for each install, named by the hash of its key: the phones it notifies, and what was
  * sent to each in the last ten minutes. Nothing is kept for an install without phones.
  *
- * Reading and writing its storage never waits, so two requests cannot come between a check
- * and the write that follows it: only a send to Apple waits.
+ * Synchronous SQL keeps checks and writes together. Alarms and sends to Apple can wait.
  */
 export class Install extends DurableObject<Env> {
   private sql = this.ctx.storage.sql;
+  private activities = new Activities(this.sql, this.env);
   /** What is being sent, so that the same asked again meanwhile is answered as it turns out. */
   private sending = new Map<string, Promise<Outcome>>();
 
@@ -35,6 +36,21 @@ export class Install extends DurableObject<Env> {
       switch (command.action) {
         case 'register': return this.register(command.device);
         case 'forget': return await this.forget(command.token);
+        case 'untrack': return this.activities.forget(command.token);
+        case 'track':
+        case 'change': {
+          const now = Date.now();
+          const devices = this.isKept ? this.devices() : [];
+          if (!devices.length) return command.action === 'change' ? ok('no_devices') : { status: 404, result: 'unknown_device' };
+          // Keep a burst of activity changes from starving ordinary notifications.
+          if (!this.maySend(now, 'activity_sends')) return { status: 429, result: 'event_limit' };
+          this.activities.prepare(now);
+          const result = command.action === 'change'
+            ? this.activities.change(now, command.change, devices)
+            : this.activities.track(now, command.activity, devices);
+          const [outcome] = await Promise.all([result, this.wakeBy(this.activities.nextExpiry())]);
+          return outcome;
+        }
         case 'notify': {
           const id = command.event.event_id;
           const sending = this.sending.get(id) ?? this.notify(installHash, command.event).finally(() => this.sending.delete(id));
@@ -82,12 +98,13 @@ export class Install extends DurableObject<Env> {
   }
 
   /** Counts one more, whether or not Apple will take it. */
-  private maySend(now: number): boolean {
-    this.sql.exec('DELETE FROM sends WHERE until <= ?', now);
-    const [sends] = this.sql.exec<{ count: number }>('SELECT count FROM sends').toArray();
-    if (!sends) this.sql.exec('INSERT INTO sends (until, count) VALUES (?, 1)', now + REMEMBERED);
+  private maySend(now: number, table: 'sends' | 'activity_sends' = 'sends'): boolean {
+    if (table === 'activity_sends') this.sql.exec('CREATE TABLE IF NOT EXISTS activity_sends (until INTEGER NOT NULL, count INTEGER NOT NULL)');
+    this.sql.exec(`DELETE FROM ${table} WHERE until <= ?`, now);
+    const [sends] = this.sql.exec<{ count: number }>(`SELECT count FROM ${table}`).toArray();
+    if (!sends) this.sql.exec(`INSERT INTO ${table} (until, count) VALUES (?, 1)`, now + REMEMBERED);
     else if (sends.count >= MOST_SENDS) return false;
-    else this.sql.exec('UPDATE sends SET count = count + 1');
+    else this.sql.exec(`UPDATE ${table} SET count = count + 1`);
     return true;
   }
 
@@ -105,7 +122,7 @@ export class Install extends DurableObject<Env> {
     for (const device of devices) {
       this.sql.exec('INSERT OR REPLACE INTO sent (event, token, until) VALUES (?, ?, ?)', event.event_id, device.device_token, now + REMEMBERED);
     }
-    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(now + REMEMBERED);
+    await this.wakeBy(now + REMEMBERED);
 
     // All at once, so one slow send does not hold the rest past the host's patience.
     const sender = senderFor(this.env);
@@ -113,6 +130,7 @@ export class Install extends DurableObject<Env> {
       device, result: await sender.send(bannerPush(event, device, installHash, Math.floor(now / 1000))),
     })));
     let problem: Outcome | undefined;
+    if (!this.isKept) return ok('no_devices');
     for (const { device, result } of sends) {
       // Apple no longer knows the phone (the app was removed), and not one registered since
       // for another app or environment.
@@ -132,12 +150,20 @@ export class Install extends DurableObject<Env> {
     return problem ?? ok('accepted');
   }
 
-  /** Lets go of events old enough to be forgotten. */
+  /** Share one alarm between banner deduplication, late registration and activity expiry. */
+  private async wakeBy(due: number): Promise<void> {
+    if (!Number.isFinite(due)) return;
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || due < alarm) await this.ctx.storage.setAlarm(due);
+  }
+
   override async alarm(): Promise<void> {
     if (!this.isKept) return;
     const now = Date.now();
     this.sql.exec('DELETE FROM sent WHERE until <= ?', now);
-    const [next] = this.sql.exec<{ until: number }>('SELECT until FROM sent ORDER BY until DESC LIMIT 1').toArray();
-    if (next) await this.ctx.storage.setAlarm(next.until);
+    const [next] = this.sql.exec<{ until: number }>('SELECT until FROM sent ORDER BY until LIMIT 1').toArray();
+    const active = this.activities.exists;
+    if (active) this.activities.expire(now);
+    await this.wakeBy(Math.min(next?.until ?? Infinity, active ? this.activities.nextExpiry() : Infinity));
   }
 }

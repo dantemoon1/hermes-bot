@@ -4,8 +4,8 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// The round plus beside a message box: a menu of where to attach from,
-/// for a bot's chat and a group's alike. What is picked is handed on as files
+/// The round plus beside a message box: a menu of where to attach from, in the reference's
+/// words (`047`), for a bot's chat and a group's alike. What is picked is handed on as files
 /// to read; their places are held from the moment they are chosen, so Send waits for them.
 struct AttachPlus: View {
     let canAttach: Bool

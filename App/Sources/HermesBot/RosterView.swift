@@ -18,12 +18,13 @@ struct RosterView: View {
     var toggleCompact: () -> Void = {}
     /// Says what change from a row's menu did not stay, and why.
     var report: (_ what: String, _ why: String) -> Void = { _, _ in }
+    @Environment(\.openSpaces) private var openSpaces
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isCovered) private var isCovered
     /// A menu is open, a face's own or one of the menu bar's.
     @State private var hasMenuOpen = false
 
-    /// How wide the roster is, open and as a rail.
+    /// How wide the roster is, open and as a rail. The rail's width is the reference's.
     static let width: CGFloat = 264
     static let compactWidth: CGFloat = 88
 
@@ -36,7 +37,7 @@ struct RosterView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in hasMenuOpen = false }
     }
 
-    /// A bot's menu: Pin, Mark as Unread, Rename Bot, Delete. The main
+    /// A bot's menu, as the reference's: Pin, Mark as Unread, Rename Bot, Delete. The main
     /// bot is already at the top and can't be deleted, so it has neither.
     @ViewBuilder
     private func menu(for bot: Bot) -> some View {
@@ -143,6 +144,7 @@ struct RosterView: View {
                 ProgressView().controlSize(.small).padding(.bottom, 20)
             }
             VStack(spacing: 6) {
+                if !isCovered, roster.connectionIssue != nil { ConnectionStatus(roster: roster, compact: true) }
                 RailButton(symbol: "sidebar.left", label: "Expand Sidebar", action: toggleCompact)
                 RailButton(symbol: "bubble.left.and.bubble.right", label: "Chats (⌃⇥)") {
                     roster.appMode = .chats
@@ -155,6 +157,8 @@ struct RosterView: View {
                             .accessibilityLabel("Unread chats")
                     }
                 }
+                RailButton(symbol: "square.stack", label: "Spaces") { openSpaces(nil) }
+                    .disabled(roster.phase != .loaded)
                 RailButton(symbol: "magnifyingglass", label: "Search", action: search)
                 if !roster.cannotMakeBots {
                     RailButton(symbol: "plus", label: "New Bot", action: newBot)
@@ -176,6 +180,8 @@ struct RosterView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Spacer()
+                RoundButton(symbol: "square.stack", label: "Spaces") { openSpaces(nil) }
+                    .disabled(roster.phase != .loaded)
                 RoundButton(symbol: "magnifyingglass", label: "Search", action: search)
                 // Not offered at all on a gateway found unable to make bots.
                 if !roster.cannotMakeBots {
@@ -194,6 +200,20 @@ struct RosterView: View {
 
             ScrollView {
                 LazyVStack(spacing: 0) {
+                    if roster.phase == .loaded, roster.mainBot != nil, roster.otherBots.isEmpty, !roster.cannotMakeBots {
+                        Button(action: newBot) {
+                            HStack(spacing: 10) {
+                                HStack(spacing: -5) {
+                                    ForEach(BotStarter.allCases.prefix(3)) { BotAvatar($0.look, size: 22) }
+                                }
+                                Text("Add a bot").fontWeight(.medium)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(theme.secondaryText)
+                            }
+                            .padding(12).background(theme.raised, in: .rect(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.hairline))
+                        }.buttonStyle(.plain).padding(.horizontal, 12)
+                    }
                     ForEach(roster.otherBots) { bot in
                         BotRow(
                             title: bot.title, look: roster.look(for: bot), preview: roster.rowPreview(for: bot),
@@ -274,6 +294,7 @@ struct RosterView: View {
                 .padding(16)
             }
 
+            if !isCovered { ConnectionStatus(roster: roster) }
             SidebarFooter(gateway: roster.gatewayName, openSettings: openSettings) {
                 ModeIconsToggle(roster: roster)
             }
@@ -313,5 +334,33 @@ extension ModeIconsToggle {
         self.init(
             showsBots: roster.appMode == .bots, botsNeedAttention: roster.botsNeedAttention, chatsNeedAttention: roster.chatsNeedAttention
         ) { roster.appMode = $0 ? .bots : .chats }
+    }
+}
+
+struct ConnectionStatus: View {
+    let roster: RosterModel
+    var compact = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 6) {
+            switch roster.connectionIssue {
+            case .reconnecting:
+                ProgressView().controlSize(.small).accessibilityLabel("Reconnecting")
+                if !compact { Text("Reconnecting…") }
+            case .offline:
+                if !compact { Text("Can’t reach Hermes") }
+                Button {
+                    Task { await roster.retryConnection() }
+                } label: {
+                    if compact { Image(systemName: "arrow.clockwise").frame(width: 32, height: 32) }
+                    else { Text("Try Again") }
+                }
+                .buttonStyle(.borderless).foregroundStyle(Theme(scheme).unread)
+                .fontWeight(.medium).help("Can’t reach Hermes. Try Again")
+                .accessibilityLabel("Can’t reach Hermes. Try Again")
+            case nil: EmptyView()
+            }
+        }.font(.system(size: 12)).foregroundStyle(Theme(scheme).secondaryText)
     }
 }

@@ -1,10 +1,12 @@
 import Foundation
+import HermesKit
 
 /// One piece of a bot's reply, as it is laid out: a paragraph, a heading, a list item and
 /// so on. Bold, italics, links and code inside a line are left in `text` for the view.
 public struct ReplyBlock: Equatable, Identifiable, Sendable {
     public enum Kind: Equatable, Sendable {
         case paragraph
+        case wallet(WalletKind)
         /// 1 is the largest.
         case heading(Int)
         /// `marker` is what stands before the item: a bullet, or the number as typed.
@@ -30,7 +32,12 @@ public struct ReplyBlock: Equatable, Identifiable, Sendable {
     public let kind: Kind
     public let text: String
 
-    public init(id: Int, kind: Kind, text: String) {
+    public let presentation: ReplyPresentation?
+    public let actionID: String?
+
+    public init(id: Int, kind: Kind, text: String, presentation: ReplyPresentation? = nil, actionID: String? = nil) {
+        self.presentation = presentation
+        self.actionID = actionID
         self.id = id
         self.kind = kind
         self.text = text
@@ -41,12 +48,28 @@ public enum ReplyFormat {
     /// Splits a reply into its blocks. Text that is still arriving is read as far as it
     /// goes: a code block not yet closed runs to the end.
     public static func blocks(of text: String) -> [ReplyBlock] {
+        var markers = Set<Int>()
+        return parse(text, markers: &markers)
+    }
+
+    /// Copy the author's Markdown, omitting only actual display markers. A
+    /// snippet that explains the syntax, even an indented one, stays intact.
+    public static func copyText(_ text: String) -> String {
+        guard text.contains("::") else { return text }
+        var markers = Set<Int>()
+        _ = parse(text, markers: &markers)
+        guard !markers.isEmpty else { return text }
+        return text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+            .enumerated().compactMap { markers.contains($0.offset) ? nil : $0.element }.joined(separator: "\n")
+    }
+
+    private static func parse(_ text: String, markers: inout Set<Int>) -> [ReplyBlock] {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var marked = lines.map { $0.trimmingCharacters(in: .whitespaces) }
         func hasTag(_ line: String) -> Bool { line.contains("MEDIA:") || line.contains("::") }
         var apart = [Bool](repeating: false, count: lines.count)
         // Nearly every reply hands over nothing, and is read once.
-        guard marked.contains(where: hasTag) else { return read(lines, marked: nil, apart: &apart) }
+        guard marked.contains(where: hasTag) else { return read(lines, marked: nil, apart: &apart, markers: &markers) }
         // Code may open on one line and close on a later one, in a paragraph or across the
         // lines of a list, and a tag shown in such code is not a file. Which lines are
         // text and which are blocks of code or tables is for the reading itself to say,
@@ -55,7 +78,7 @@ public enum ReplyFormat {
         // is read again with that. Where a file's standing apart would have changed
         // what a later line is, the first reading takes that line for text: at worst a
         // tag is hidden that was a file, never one fetched that was only shown.
-        _ = read(lines, marked: nil, apart: &apart)
+        _ = read(lines, marked: nil, apart: &apart, markers: &markers)
         var from = 0
         while from < marked.count {
             guard !marked[from].isEmpty, !apart[from] else {
@@ -75,14 +98,17 @@ public enum ReplyFormat {
             from = to
         }
         var unused = [Bool](repeating: false, count: lines.count)
-        return read(lines, marked: marked, apart: &unused)
+        return read(lines, marked: marked, apart: &unused, markers: &markers)
     }
 
     /// Reads the lines of a reply into blocks. `marked` is each line with tags shown in
     /// code hidden, or nil to take no tag for a file; `apart` is set for every line taken
     /// as a block of code or a table.
-    private static func read(_ lines: [String], marked: [String]?, apart: inout [Bool]) -> [ReplyBlock] {
+    private static func read(_ lines: [String], marked: [String]?, apart: inout [Bool], markers: inout Set<Int>) -> [ReplyBlock] {
         var blocks: [(ReplyBlock.Kind, String)] = []
+        var pending: (line: Int, format: ReplyPresentation, actionID: String)?
+        var identifiers: [Int: String] = [:]
+        var formats: [Int: ReplyPresentation] = [:]
         var paragraph: [String] = []
         var quote: [String] = []
         /// How far in each open list's markers stand, outermost first.
@@ -184,6 +210,18 @@ public enum ReplyFormat {
                 blocks.append((.code, code.joined(separator: "\n")))
                 continue
             }
+            // A common two-column draft has labels down the left and no
+            // Markdown rule. Require all three fields and an explicit marker.
+            if pending?.line == index - 1, pending?.format == .email,
+               let draft = verticalDraft(lines, start: index - 1) {
+                flush()
+                endList()
+                formats[blocks.count] = .email
+                identifiers[blocks.count] = pending?.actionID
+                blocks.append((.table, draft))
+                index += 2
+                continue
+            }
             if isTableHeading(trimmed, over: index < lines.count ? lines[index] : "") {
                 flush()
                 endList()
@@ -209,7 +247,13 @@ public enum ReplyFormat {
                     rows.append(row)
                     index += 1
                 }
-                blocks.append((.table, rows.joined(separator: "\n")))
+                let table = rows.joined(separator: "\n")
+                if let pending, pending.line == began, rows.count <= 33, table.utf8.count <= 8192,
+                   pending.format.accepts(rowsWithoutPadding(table)) {
+                    formats[blocks.count] = pending.format
+                    if pending.format.isAction { identifiers[blocks.count] = pending.actionID }
+                }
+                blocks.append((.table, table))
                 continue
             }
             // A block of code that opens on a list item's own line, or on that of an item
@@ -227,8 +271,31 @@ public enum ReplyFormat {
                 }
             }
             // A line that is wholly `::name{...}` is for something added to Hermes's own
-            // app to draw. Only a page is drawn here; any other says nothing to a person.
-            if let marked, let named = directive(marked[index - 1]), named.name != "preview" {
+            // app to draw. A presentation hint binds only to the very next line.
+            // The table remains intact for history, search and older readers.
+            if let marked, let named = replyDirective(marked, at: index - 1), named.name != "preview" {
+                let id = named.attributes.first?.value ?? ""
+                let isActionID = ReplyPresentation(rawValue: named.name)?.isAction == true && named.attributes.count == 1 &&
+                    named.attributes.first?.key == "id" && id.wholeMatch(of: /[a-zA-Z0-9_-]{1,64}/) != nil
+                // A marker can offer navigation only. Its author cannot name an
+                // account, destination, field, selected item or transaction.
+                if named.name == "wallet", named.attributes.count == 1,
+                   named.attributes.first?.key == "kind", let kind = WalletKind(rawValue: id) {
+                    flush()
+                    endList()
+                    markers.insert(index - 1)
+                    blocks.append((.wallet(kind), kind == .card ? "Payment cards" : "Shipping addresses"))
+                    continue
+                }
+                if named.name == "outcome" { markers.insert(index - 1) }
+                if named.attributes.isEmpty || isActionID, let format = ReplyPresentation(rawValue: named.name),
+                   format != .purchase || isActionID {
+                    markers.insert(index - 1)
+                    // Markdown authors and models routinely separate a directive from its
+                    // table with a single blank line; allow one empty line, never more.
+                    let gap = index < marked.count && marked[index].isEmpty
+                    pending = (gap ? index + 1 : index, format, id)
+                }
                 flush()
                 continue
             }
@@ -301,19 +368,40 @@ public enum ReplyFormat {
         }
         setDownFiles()
         flush()
-        return blocks.enumerated().map { ReplyBlock(id: $0.offset, kind: $0.element.0, text: $0.element.1) }
+        return blocks.enumerated().map { ReplyBlock(id: $0.offset, kind: $0.element.0, text: $0.element.1, presentation: formats[$0.offset], actionID: identifiers[$0.offset]) }
     }
 
     /// The cells of a table block, row by row, headings first. Every row has as many cells
     /// as the longest, so nothing written in a row is left out.
-    public static func rows(ofTable text: String) -> [[String]] {
+    private static func rowsWithoutPadding(_ text: String) -> [[String]] {
         var rows: [[String]] = []
         // The second line is the rule under the headings, and only that one.
         for (number, line) in text.components(separatedBy: "\n").enumerated() where number != 1 {
             rows.append(tableCells(line))
         }
+        return rows
+    }
+
+    public static func rows(ofTable text: String) -> [[String]] {
+        let rows = rowsWithoutPadding(text)
         let width = rows.map(\.count).max() ?? 0
         return rows.map { $0 + Array(repeating: "", count: width - $0.count) }
+    }
+
+    private static func verticalDraft(_ lines: [String], start: Int) -> String? {
+        guard start + 3 <= lines.count,
+              start + 3 == lines.count || !lines[start + 3].trimmingCharacters(in: .whitespaces).hasPrefix("|")
+        else { return nil }
+        let fields = lines[start..<(start + 3)].map { $0.trimmingCharacters(in: .whitespaces) }
+        guard fields.allSatisfy({ $0.hasPrefix("|") && $0.hasSuffix("|") && $0.utf8.count < 600 }) else { return nil }
+        let rows = fields.map(tableCells)
+        guard rows.allSatisfy({ $0.count == 2 }) else { return nil }
+        let values = rows.map { $0[1] }
+        guard ReplyPresentation.email.accepts([rows.map { $0[0] }, values]) else { return nil }
+        let encoded = values.map { $0.replacingOccurrences(of: "|", with: "\\|") }.joined(separator: " | ")
+        let table = "| To | Subject | Message |\n| --- | --- | --- |\n| " + encoded + " |"
+        guard rowsWithoutPadding(table).last == values else { return nil }
+        return table
     }
 
     /// A row split at its bars. A bar written \\| or inside `code` is part of its cell.
@@ -381,6 +469,27 @@ public enum ReplyFormat {
         return tableCells(line).count == tableCells(next).count
     }
 
+    /// Some models echo the table headings after a display marker. Ignore only
+    /// that redundant list, never arbitrary prose or arguments to an action.
+    private static func replyDirective(_ lines: [String], at index: Int)
+        -> (name: String, attributes: [(key: String, value: String)])? {
+        let line = lines[index].trimmingCharacters(in: .whitespaces)
+        if let exact = directive(line) { return exact }
+        guard line.hasPrefix("::"), line.utf8.count <= 512, index + 2 < lines.count,
+              let echo = line.wholeMatch(of: /::([a-z]+)\{\}[ \t]+(.+)/),
+              let format = ReplyPresentation(rawValue: String(echo.1)), !format.isAction else { return nil }
+        let next = lines[index + 1].trimmingCharacters(in: .whitespaces)
+        guard isTableHeading(next, over: lines[index + 2]) else { return nil }
+        let headings = tableCells(next).map { $0.lowercased() }
+        var labels = echo.2.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        if format.allowsDetail, labels.count == 3, labels[2].hasSuffix("?") {
+            labels[2].removeLast()
+        }
+        guard labels == headings, !labels.contains("") else { return nil }
+        return (format.rawValue, [])
+    }
+
     /// A quote, heading, list item or code fence: never a row of a table without end bars.
     private static func startsAnotherBlock(_ line: String) -> Bool {
         line.hasPrefix(">") || heading(line) != nil || listItem(line) != nil || fence(opening: line) != nil
@@ -388,7 +497,38 @@ public enum ReplyFormat {
 
     /// A reply as one plain line, for a preview: without the marks that lay it out.
     public static func preview(of text: String) -> String {
+        // A gateway may return a single flattened, truncated line while an action runs.
+        if text.hasPrefix("Hermie "), text.firstMatch(of: /^Hermie (action|status) [0-9a-f]{12}(?:\s|$)/) != nil {
+            return text.hasPrefix("Hermie status") ? "Checking status" : "Action requested"
+        }
+        if !text.contains(where: \.isNewline), text.contains("::"),
+           let match = text.firstMatch(of: /(?:^|\s)::(purchase|email|schedule|reservation|outcome)\{id=[^{}]*(?:\}.*)?$/) {
+            let lead = text[..<match.range.lowerBound].trimmingCharacters(in: .whitespaces)
+            if !lead.isEmpty { return preview(of: lead) }
+            if let format = ReplyPresentation(rawValue: String(match.1)) { return format.preview }
+        }
         // Only as far as a preview can show.
+        if text.contains("::") {
+            // Session lists can flatten and truncate a table before it reaches us.
+            // Recognize its heading here only. Rendering still needs the original lines.
+            if !text.contains(where: \.isNewline),
+               let match = text.firstMatch(of: /(?:^|[ \t])(::[a-z]+\{[^{}]*\})[ \t]+\|[^|]+\|[^|]+\|/),
+               let name = directive(String(match.1))?.name, let format = ReplyPresentation(rawValue: name) {
+                let lead = text[..<match.range.lowerBound].trimmingCharacters(in: .whitespaces)
+                return lead.isEmpty ? format.preview : preview(of: lead)
+            }
+            var markers = Set<Int>()
+            _ = parse(text, markers: &markers)
+            if let marker = markers.min() {
+                let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+                let summary = lines.prefix(marker).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !summary.isEmpty { return preview(of: summary) }
+                if let name = replyDirective(lines, at: marker)?.name,
+                   let format = ReplyPresentation(rawValue: name) {
+                    return format.preview
+                }
+            }
+        }
         var length = 0
         return blocks(of: text).prefix { block in
             defer { length += block.text.count }

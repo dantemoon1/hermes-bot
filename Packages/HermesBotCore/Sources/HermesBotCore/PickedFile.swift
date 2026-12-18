@@ -23,6 +23,10 @@ public struct PickedFile: Identifiable, Equatable, Sendable {
     /// The most a picture may weigh to be fetched for showing. Anything larger is a file.
     public nonisolated static let pictureLimit = 15_000_000
 
+    public nonisolated static func readShare(_ urls: [URL]) throws -> [PickedFile] {
+        try urls.map { try read($0).get() }
+    }
+
     enum Problem: Error {
         case tooLarge(String)
         case unreadable(String)

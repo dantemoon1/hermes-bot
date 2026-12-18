@@ -4,7 +4,7 @@ import HermesKit
 import SwiftUI
 
 /// The menu above the message box while a slash command is being typed, in the look of the
-/// 146mention menu: a floating card of rows, grouped. A tap chooses.
+/// reference's @-mention menu (`043`): a floating card of rows, grouped. A tap chooses.
 struct SlashMenu: View {
     let commands: [SlashCommand]
     var isRegular = false
@@ -80,7 +80,7 @@ struct SlashMenu: View {
 }
 
 /// The other bots to name, while a handle is typed at the end of the box: a floating card of
-/// faces and names. A tap puts the handle in.
+/// faces and names, as the reference's (`043`). A tap puts the handle in.
 struct MentionMenu: View {
     let bots: [Bot]
     let roster: RosterModel

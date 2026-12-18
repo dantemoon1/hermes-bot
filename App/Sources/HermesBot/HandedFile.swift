@@ -4,14 +4,16 @@ import HermesBotUI
 import HermesKit
 import SwiftUI
 
-/// A file a bot handed over in its chat: a picture shown where it stands, anything else as
-/// a card with its name and a way to keep it.
-///
-/// The file is on the gateway, where the bot put it, and is read from there. Nothing a bot
-/// hands over is ever run: a picture is drawn, and any other file is only saved, marked as
-/// having come from elsewhere so that macOS asks before it is first opened.
+/// Files stay scoped to the conversation. Raster images can open larger, PDFs
+/// show rendered pages, and other documents keep their existing export path.
 struct HandedFile: View {
     let path: String
+    var tile = false
+    @State private var document: Data?
+    private var isPDF: Bool {
+        !isOwn && !isGone && why == nil && (path as NSString).pathExtension.lowercased() == "pdf"
+    }
+
     let target: ChatTarget
     let roster: RosterModel
     /// The reply it stands in is finished. Until then the name may be only partly
@@ -25,8 +27,9 @@ struct HandedFile: View {
     /// folder): there is nothing to save, so no Save is offered.
     var isGone = false
 
-    init(path: String, target: ChatTarget, roster: RosterModel, isSettled: Bool = true, isOwn: Bool = false, why: String? = nil, isGone: Bool = false) {
+    init(path: String, target: ChatTarget, roster: RosterModel, isSettled: Bool = true, isOwn: Bool = false, why: String? = nil, isGone: Bool = false, tile: Bool = false) {
         self.path = path
+        self.tile = tile
         self.target = target
         self.roster = roster
         self.isSettled = isSettled
@@ -40,6 +43,7 @@ struct HandedFile: View {
     }
     /// On screen, or near it. A picture far up a long chat is not fetched until it is.
     @State private var isInSight = false
+    @State private var expanded = false
     @State private var picture: NSImage?
     /// It could not be shown as a picture, and is a file like any other from then on,
     /// whatever is said about saving it.
@@ -56,42 +60,65 @@ struct HandedFile: View {
     /// Kinds this app draws itself. Never by what a file says it is, only by its name:
     /// a vector picture can carry a script, and is kept as a file.
     nonisolated static func isPicture(_ path: String) -> Bool {
-        ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "tiff", "tif"].contains((path as NSString).pathExtension.lowercased())
+        ReplyRun.isPicture(path)
     }
 
     var body: some View {
         let theme = Theme(scheme)
         Group {
-            if Self.isPicture(path), !showsCard {
+            if let document, isPDF {
+                VStack(alignment: .leading) {
+                    ReplyPDF(name: name, theme: theme, data: document, saving: isSaving, saved: saved, save: save)
+                        .measureReply(.pdf)
+                    if let problem { Text(problem).font(.footnote).foregroundStyle(theme.secondaryText) }
+                }
+            } else if isPDF && !showsCard {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 96)
+            } else if Self.isPicture(path), !showsCard {
                 if let picture {
-                    Image(nsImage: picture)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: min(picture.size.width, 420), maxHeight: 420, alignment: .leading)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.bubbleEdge))
+                    ReplyImageButton(action: { expanded = true }) {
+                        ReplyPicture(image: Image(nsImage: picture), path: path, tile: tile, theme: theme,
+                                     width: 440, height: 440)
+                    }.buttonStyle(.plain)
+                        .measureReply(tile || isOwn ? nil : .image)
+                        .sheet(isPresented: $expanded) {
+                            VStack {
+                                Image(nsImage: picture).resizable().scaledToFit()
+                                HStack {
+                                    Button("Save Picture…") { save() }
+                                    Spacer()
+                                    Button("Done") { expanded = false }.keyboardShortcut(.cancelAction)
+                                }
+                            }.padding().frame(width: 620, height: 560)
+                        }
                         .contextMenu { Button("Save Picture…") { save() } }
                         .accessibilityLabel("Picture, \(name)")
                 } else {
                     RoundedRectangle(cornerRadius: 10)
                         .fill(theme.codeBlock)
-                        .frame(width: 220, height: 140)
+                        .frame(width: tile ? nil : 220, height: tile ? nil : 140)
                         .overlay(ProgressView().controlSize(.small))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.bubbleEdge))
                         .accessibilityLabel("Loading picture, \(name)")
                 }
+            } else if tile {
+                Button { save() } label: {
+                    Image(systemName: "photo.badge.exclamationmark").frame(maxWidth: .infinity, maxHeight: .infinity)
+                }.buttonStyle(.plain).disabled(foundGone || isGone || isSaving || !isSettled)
+                    .accessibilityLabel("Image unavailable, save \(name)")
             } else {
                 card(theme)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, tile ? 0 : 2)
         .onScrollVisibilityChange(threshold: 0.01) { isInSight = $0 }
         // Fetched once the reply is finished and the picture is in sight, and once only.
         .task(id: isSettled && isInSight) {
-            guard isSettled, isInSight, Self.isPicture(path), picture == nil, !showsCard else { return }
+            guard isSettled, isInSight, Self.isPicture(path) || isPDF, picture == nil, document == nil, !showsCard else { return }
             do {
                 let file = try await roster.file(at: path, from: target, limit: Self.pictureLimit)
                 guard !Task.isCancelled else { return }
+                if isPDF { document = file.data; return }
                 // Read off the main thread: decoding is the costly part.
                 let image = await PictureMaker.shared.picture(from: file.data)
                 guard !Task.isCancelled else { return }
@@ -192,10 +219,12 @@ struct HandedFile: View {
         Task {
             defer { isSaving = false }
             do {
-                let file = try await roster.file(at: path, from: target)
+                let bytes: Data
+                if let document { bytes = document }
+                else { bytes = try await roster.file(at: path, from: target).data }
                 let name = name
                 // Written off the main thread: it may be tens of megabytes.
-                let place = try await Task.detached { try Self.write(file.data, named: name) }.value
+                let place = try await Task.detached { try Self.write(bytes, named: name) }.value
                 saved = true
                 NSWorkspace.shared.activateFileViewerSelecting([place])
             } catch is CancellationError {

@@ -1,5 +1,114 @@
 import Foundation
 
+/// Structured parameters for a Mac tool call from the gateway plugin.
+public struct MacToolRequest: Sendable, Equatable {
+    public let source: String
+    public let query: String
+    public let start: String?
+    public let end: String?
+    public let limit: Int?
+    public let filter: String?
+    public let cwd: String?
+    public let timeout: Int?
+    public let action: String?
+    public let payload: JSONValue?
+    public let call: UUID
+
+    public init(
+        source: String,
+        query: String = "",
+        start: String? = nil,
+        end: String? = nil,
+        limit: Int? = nil,
+        filter: String? = nil,
+        cwd: String? = nil,
+        timeout: Int? = nil,
+        action: String? = nil,
+        payload: JSONValue? = nil,
+        call: UUID
+    ) {
+        self.source = source
+        self.query = query
+        self.start = start
+        self.end = end
+        self.limit = limit
+        self.filter = filter
+        self.cwd = cwd
+        self.timeout = timeout
+        self.action = action
+        self.payload = payload
+        self.call = call
+    }
+}
+
+/// Capability for one manual chat turn. Only the submitting client can answer.
+public struct MacTool: Sendable {
+    public static let maxAnswerBytes = 65_536
+    public let id = UUID().uuidString
+    let execute: @MainActor @Sendable (MacToolRequest) async -> String?
+    public init(execute: @escaping @MainActor @Sendable (MacToolRequest) async -> String?) {
+        self.execute = execute
+    }
+}
+
+/// Structured parameters for an iPhone/iPad tool call from the gateway plugin.
+public struct PhoneToolRequest: Sendable, Equatable {
+    public let source: String
+    public let query: String
+    public let start: String?
+    public let end: String?
+    public let limit: Int?
+    public let filter: String?
+    public let action: String?
+    public let payload: JSONValue?
+    public let call: UUID
+
+    public init(
+        source: String,
+        query: String = "",
+        start: String? = nil,
+        end: String? = nil,
+        limit: Int? = nil,
+        filter: String? = nil,
+        action: String? = nil,
+        payload: JSONValue? = nil,
+        call: UUID
+    ) {
+        self.source = source
+        self.query = query
+        self.start = start
+        self.end = end
+        self.limit = limit
+        self.filter = filter
+        self.action = action
+        self.payload = payload
+        self.call = call
+    }
+}
+
+/// Capability for one visible chat turn on iPhone/iPad. Only the submitting device can answer.
+public struct PhoneTool: Sendable {
+    public static let maxAnswerBytes = 65_536
+    public let id: String
+    let execute: @MainActor @Sendable (PhoneToolRequest) async -> String?
+    public init(id: String = UUID().uuidString, execute: @escaping @MainActor @Sendable (PhoneToolRequest) async -> String?) {
+        self.id = id
+        self.execute = execute
+    }
+}
+
+/// Never encoded in the prompt. Only a matching request on the original
+/// websocket can take the short-lived answer.
+public struct DeviceRead: Sendable {
+    public let id = UUID().uuidString
+    public let policy: JSONValue
+    let take: @MainActor @Sendable () -> String?
+    public init(policy: JSONValue, take: @escaping @MainActor @Sendable () -> String?) {
+        self.policy = policy
+        self.take = take
+    }
+}
+
 /// A bot's chat, opened so that messages can be sent to it and its replies followed.
 public struct LiveChat: Sendable, Equatable {
     /// The gateway's id for the open chat. It is not the stored chat's id, and it does not
@@ -151,6 +260,11 @@ public struct LiveTurn: Sendable, Equatable {
 
     public var isWorking: Bool { outcome == nil }
 
+    /// Parts belonging to the current turn (excluding earlier replies kept across `carryOn()`).
+    public var currentParts: ArraySlice<Part> {
+        parts[min(turnStart, parts.count)...]
+    }
+
     /// The parts without their ids.
     public var contents: [Content] { parts.map(\.content) }
 
@@ -281,6 +395,7 @@ extension GatewayClient {
         let kind = await interfaceKindOnceGreeted()
         // Questions asked in a chat go to the connections that had said they answer them.
         await questionsAdvertised()
+        let route = privateRoute
         let result = try await request("session.resume", .object([
             "session_id": .string(chat.liveID),
             "profile": .string(profile),
@@ -291,7 +406,10 @@ extension GatewayClient {
         guard let sessionID = result["session_id"]?.stringValue, !sessionID.isEmpty else {
             throw GatewayError.unexpectedReply(method: "session.resume")
         }
-        return LiveChat(sessionID: sessionID, waiting: takeWaiting(in: result, sessionID: sessionID))
+        guard route == privateRoute else { throw GatewayError.notConnected }
+        let waiting = await takeWaiting(in: result, sessionID: sessionID)
+        guard route == privateRoute else { throw GatewayError.notConnected }
+        return LiveChat(sessionID: sessionID, waiting: waiting)
     }
 
     /// The chats whose bots are at work on the gateway just now (`session.active_list`), each
@@ -322,7 +440,7 @@ extension GatewayClient {
     @discardableResult
     public func send(
         _ text: String, in chat: LiveChat, profile: String, pictures: [StagedPicture] = [], hidden: Bool = false,
-        rewinding: Rewind? = nil, fence: RewindFence? = nil
+        rewinding: Rewind? = nil, fence: RewindFence? = nil, deviceOffer: JSONValue? = nil, deviceRead: DeviceRead? = nil, deviceGuide: Bool = false, macTool: MacTool? = nil, phoneTool: PhoneTool? = nil
     ) async throws -> SendReceipt {
         if let rewinding, usesSessionAuthority { try await authorityRewind(rewinding, fence: fence, in: chat, profile: profile) }
         var params: [String: JSONValue] = [
@@ -336,7 +454,38 @@ extension GatewayClient {
         }
         // The session authority refuses a message without an id of its own. The older route
         // does not know the field, so it is sent only where the gateway said it is wanted.
-        if usesSessionAuthority { params["submission_id"] = .string(UUID().uuidString) }
+        let attachedMac = (usesSessionAuthority && !hidden) ? macTool : nil
+        let attachedPhone = (usesSessionAuthority && !hidden) ? phoneTool : nil
+        if let read = deviceRead {
+            guard usesSessionAuthority else { throw GatewayError.unsupported(method: "plugin.hermie-device.describe") }
+            var submission = "hermie-device-v1:" + read.id
+            if let attachedPhone { submission += "+phone:" + attachedPhone.id }
+            if let attachedMac { submission += "+mac:" + attachedMac.id }
+            params["submission_id"] = .string(submission)
+            deviceReads[read.id] = (chat.sessionID, profile, read)
+            if let attachedPhone { phoneTurns[attachedPhone.id] = (chat.sessionID, profile, attachedPhone, []) }
+            if let attachedMac { macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, []) }
+        } else if usesSessionAuthority {
+            if deviceGuide {
+                var submission = "hermie-guide-v1:" + UUID().uuidString
+                if let attachedPhone { submission += "+phone:" + attachedPhone.id }
+                if let attachedMac { submission += "+mac:" + attachedMac.id }
+                params["submission_id"] = .string(submission)
+                if let attachedPhone { phoneTurns[attachedPhone.id] = (chat.sessionID, profile, attachedPhone, []) }
+                if let attachedMac { macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, []) }
+            } else if let attachedPhone {
+                var submission = "hermie-phone-v1:" + attachedPhone.id
+                if let attachedMac { submission += "+mac:" + attachedMac.id }
+                params["submission_id"] = .string(submission)
+                phoneTurns[attachedPhone.id] = (chat.sessionID, profile, attachedPhone, [])
+                if let attachedMac { macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, []) }
+            } else if let attachedMac {
+                params["submission_id"] = .string("hermie-mac-v1:" + attachedMac.id)
+                macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, [])
+            } else {
+                params["submission_id"] = .string(UUID().uuidString)
+            }
+        }
         // A bot's clarifying questions come as one set, as they do on the older route, where
         // the gateway said it can: a gateway that cannot refuses the field.
         if usesSessionAuthority, asksQuestionsTogether { params["clarify_batch"] = .bool(true) }
@@ -344,7 +493,24 @@ extension GatewayClient {
             params["attachments"] = .array(pictures.map { .object(["path": .string($0.path), "mime": .string($0.mime)]) })
         }
         if let rewinding, !usesSessionAuthority { params.merge(rewinding.submitFields) { $1 } }
-        let result = try await request("prompt.submit", .object(params))
+        #if DEBUG
+        if let deviceOffer { params["hermie_device"] = deviceOffer }
+        #endif
+        let result: JSONValue
+        do { result = try await request("prompt.submit", .object(params)) }
+        catch {
+            if let attachedMac { expireMacTool(attachedMac.id) }
+            if let attachedPhone { expirePhoneTool(attachedPhone.id) }
+            if let deviceRead { deviceReads[deviceRead.id] = nil }
+            throw error
+        }
+        // The authority can acknowledge a queued admission before its hook runs.
+        if let deviceRead, result["voice_stopped"] == .bool(true) || result["status"] == .string("steered") ||
+            result["status"] == .string("redirected") { deviceReads[deviceRead.id] = nil }
+        if let attachedMac, result["voice_stopped"] == .bool(true) || result["status"] == .string("steered") ||
+            result["status"] == .string("redirected") { expireMacTool(attachedMac.id) }
+        if let attachedPhone, result["voice_stopped"] == .bool(true) || result["status"] == .string("steered") ||
+            result["status"] == .string("redirected") { expirePhoneTool(attachedPhone.id) }
         // The bot's voice chat was ended instead, and nothing was queued.
         if result["voice_stopped"] == .bool(true) {
             throw GatewayError.rejected(code: 4090, message: "The bot's voice chat was ended instead. Nothing was sent.")

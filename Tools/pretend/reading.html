@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reading</title>
+<style>
+* { box-sizing:border-box }
+body {
+  margin:0; font:14px -apple-system,system-ui,sans-serif; letter-spacing:-.25px;
+  -webkit-text-size-adjust:100%;
+  --width:var(--space-width,100vw);
+  --inset:clamp(12px,calc(var(--width) * .055),19px);
+  --ink:light-dark(#38232a,#fff6ec);
+  --muted:light-dark(#76534f,#cfb8b3);
+}
+main.twilight { --paper:light-dark(#ddeaf5,#2c343d) }
+main {
+  overflow:hidden; color:var(--ink);
+  background:linear-gradient(115deg,var(--paper,light-dark(#ffe8df,#372a30)),light-dark(#f8f0ec,#262124) 65%);
+}
+header, .progress { display:flex; align-items:center; justify-content:space-between }
+header { padding:17px var(--inset) 0; font-size:15px; font-weight:550; letter-spacing:-.4px }
+time { color:var(--muted); font-size:13px; letter-spacing:0; font-weight:420 }
+article { display:flex; align-items:center; padding:14px var(--inset) 15px; gap:clamp(10px,calc(var(--width) * .045),16px) }
+.cover {
+  width:67px; height:97px; flex:none; position:relative; overflow:hidden;
+  background:radial-gradient(ellipse at 60% 72%,#ffdd9b 2%,#eb7143 15%,transparent 45%),
+    linear-gradient(165deg,#393c67 10%,#9b618d 40%,#f48b46 78%);
+  border-radius:3px 6px 6px 3px; box-shadow:0 4px 8px #0005,inset 3px 0 #0003,inset 5px 0 #ffffff30;
+  color:#fff9d8; text-align:center; font:15px/.95 Georgia,serif; padding-top:10px; letter-spacing:-.4px;
+}
+.cover:before, .cover:after {
+  content:""; position:absolute; width:180%; height:63%; border-radius:100%; background:#57343e;
+  left:-40%; bottom:-38%; transform:rotate(-14deg);
+}
+.cover:after { transform:rotate(14deg); bottom:-44%; background:#2a202e }
+section { flex:1 }
+h1 { font:clamp(18px,calc(var(--width) * .066),23px) Georgia,serif; margin:0; letter-spacing:-.6px }
+.author { margin-top:4px; color:var(--muted) }
+.track { height:5px; background:light-dark(#38232a22,#ffffff22); border-radius:10px; margin:14px 0 7px }
+.track:before { content:""; display:block; height:100%; width:61%; border-radius:inherit; background:light-dark(#b75533,#f3b297) }
+.progress { font-size:13px; color:light-dark(#684338,#ebd5cc); gap:4px }
+.next { border-top:1px solid light-dark(#38232a20,#ffffff16); margin:0 var(--inset); padding:12px 0 14px; color:var(--muted) }
+.next span { margin-left:10px; color:var(--ink); font-weight:470 }
+.queue { display:none }
+html[data-space-view="card"] main { max-height:var(--space-max-height,280px) }
+html[data-space-view="detail"] header, html[data-space-view="detail"] .next { display:none }
+html[data-space-view="detail"] article { padding-block:24px }
+html[data-space-view="detail"] .queue {
+  display:block; padding:22px var(--inset); background:var(--card,Canvas); color:var(--foreground,CanvasText);
+}
+h2 { font-size:16px; margin:0 }
+p { font-size:16px; margin:0; padding:15px 0; border-bottom:1px solid color-mix(in srgb,currentColor 10%,transparent) }
+small { display:block; font-size:13px; margin-top:5px; color:var(--muted-foreground,GrayText) }
+.queue time { display:block; color:var(--muted-foreground,GrayText); margin-top:18px }
+@media (max-width:265px) { .progress { font-size:12px } }
+</style>
+<main>
+  <header>Now reading <time>4:10 PM</time></header>
+  <article>
+    <div class="cover" aria-hidden="true">The<br>Overstory</div>
+    <section>
+      <h1>The Overstory</h1>
+      <div class="author">Richard Powers</div>
+      <div class="track"></div>
+      <div class="progress">Page 306 of 502 <span>61%</span></div>
+    </section>
+  </article>
+  <div class="next">Up next <span>North Woods</span></div>
+  <div class="queue">
+    <h2>Up next</h2>
+    <p>North Woods<small>Daniel Mason</small></p>
+    <p>Tomorrow, and Tomorrow, and Tomorrow<small>Gabrielle Zevin</small></p>
+    <time>Updated at 4:10 PM</time>
+  </div>
+</main>

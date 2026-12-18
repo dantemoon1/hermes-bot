@@ -88,7 +88,7 @@ struct SearchView: View {
         // One shadow, under the palette as a whole, not one under every row inside it.
         .compositingGroup()
         .shadow(color: .black.opacity(0.25), radius: 30, y: 10)
-        // Near the top of the window, not the middle.
+        // Near the top of the window, where the reference puts it, not the middle.
         .padding(.top, 120)
         .padding(.bottom, 24)
         .frame(maxHeight: .infinity, alignment: .top)

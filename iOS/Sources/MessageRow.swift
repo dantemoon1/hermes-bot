@@ -5,6 +5,7 @@ import SwiftUI
 
 /// What a row shows, read from the chat by the screen so the row reads nothing of it.
 struct RowLook: Equatable {
+    var team: [TeamActivity.Entry] = []
     /// The blocks its words are shown in. Nil for a date, a line about tools or a notice.
     var blocks: [StyledBlock]?
     var reactions: [Reaction] = []
@@ -13,6 +14,8 @@ struct RowLook: Equatable {
     var isSettled = true
     /// The person's words, for a message of theirs, without what the gateway added.
     var words: String?
+    var reference: ChatRequest?
+    var referenceTitle: String?
     /// Those words with each bot's handle drawn as the bot, where one names a bot.
     var drawnWords: AttributedString?
     /// What went with the person's stored message, and what is on its way with theirs.
@@ -70,6 +73,9 @@ struct MessageRow: View, Equatable {
                         .holds { hold(HeldMessage(id: item.id, row: id, text: words, isPersons: true, at: $0)) }
                         .reactions(words.isEmpty ? look.reactions : [], isLeading: false, canChange: false, speaker: speaker) { _ in }
                 }
+                if let reference = look.reference, let title = look.referenceTitle {
+                    RequestLabel(request: reference, title: title)
+                }
                 if !words.isEmpty {
                     // The person's bubble takes the colour of the bot they are talking to; the
                     // main bot's ink is black in light and white in dark.
@@ -106,11 +112,13 @@ struct MessageRow: View, Equatable {
                 .bubbleWidth()
                 .padding(.trailing, 24)
         case .activity(_, let tools):
-            Text(ToolSummary.text(for: tools))
-                .font(.system(size: 13))
-                .foregroundStyle(theme.secondaryText)
-                .lineLimit(1)
-                .padding(.horizontal, 4)
+            let other = look.team.isEmpty ? tools : tools.filter { $0 != "message_agent" }
+            VStack(alignment: .leading, spacing: 0) {
+                if !other.isEmpty { CompletedWork(other.map { ShownText.visible($0, oneLine: true) }) }
+                if !look.team.isEmpty {
+                    TeamActivity(look.team) { id in open(id) }
+                }
+            }.padding(.horizontal, 4)
         case .notice(_, let notice):
             // Another bot's answer coming back leads to that bot's chat; a job of the bot's own
             // is said with the command it ran.
@@ -180,7 +188,7 @@ struct MessageRow: View, Equatable {
 }
 
 extension View {
-    /// A long press on a message opens the sheet of its actions.
+    /// A long press on a message opens the sheet of its actions, as the reference's does.
     /// Alongside the chat's scrolling, not in its place: a swipe that starts on a bubble
     /// still scrolls (and moving the finger ends the press).
     func holds(_ action: @escaping (CGRect) -> Void) -> some View { modifier(Holds(action: action)) }
@@ -204,6 +212,7 @@ private struct Holds: ViewModifier {
 
 /// What a bot said, block by block inside its one bubble.
 struct Reply: View {
+    @ScaledMetric(relativeTo: .body) private var bodySize = 17.0
     let blocks: [StyledBlock]
     let theme: Theme
     /// The chat it is in, which a file it names is read from. None in a group, whose files
@@ -218,12 +227,27 @@ struct Reply: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            ForEach(blocks, id: \.id) { block in
-                self.block(block)
-                    .id(item.map { ChatFind.partID($0, block.id) } ?? "#\(block.id)")
+            ForEach(ReplyRun.group(blocks, galleries: target != nil && isSettled)) { run in
+                if run.blocks.count > 1, let target {
+                    let paths = run.blocks.map(\.raw)
+                    let picture: (String) -> AnyView = { path in
+                        AnyView(HandedFile(path: path, target: target, roster: roster, tile: true).id(path))
+                    }
+                    if let format = run.first.presentation {
+                        ReplyTableCard(format, table: run.first.raw, theme: theme, picture: { picture(paths[$0 + 1]) })
+                            .measureReply(.card(format))
+                            .id(run.first.raw)
+                    } else {
+                        ReplyGallery(paths: paths, picture: picture)
+                            .measureReply(.gallery)
+                    }
+                } else {
+                    self.block(run.first)
+                        .id(item.map { ChatFind.partID($0, run.id) } ?? "#\(run.id)")
+                }
             }
         }
-        .font(.system(size: 17))
+        .font(.body)
         .foregroundStyle(theme.text)
         // Links, a bot's name among them, take the words' own colour.
         .tint(theme.text)
@@ -233,8 +257,14 @@ struct Reply: View {
     @ViewBuilder
     private func block(_ block: StyledBlock) -> some View {
         switch block.kind {
+        case .wallet(let kind):
+            if isSettled, let itemID = item, let target, let chat = roster.openChat(for: target) {
+                WalletButton(access: roster.walletAccess(for: target, chat: chat, prompt: itemID), kind: kind)
+            } else {
+                Text(block.text)
+            }
         case .paragraph:
-            MentionText.text(block.text, size: 17, dark: theme.isDark)
+            MentionText.text(block.text, size: bodySize, dark: theme.isDark)
         case .heading(let level):
             MentionText.text(block.text, size: level <= 1 ? 22 : level == 2 ? 19 : 17, dark: theme.isDark)
                 .font(.system(size: level <= 1 ? 22 : level == 2 ? 19 : 17, weight: .semibold))
@@ -244,7 +274,7 @@ struct Reply: View {
                 Text(verbatim: marker)
                     .foregroundStyle(theme.secondaryText)
                     .monospacedDigit()
-                MentionText.text(block.text, size: 17, dark: theme.isDark)
+                MentionText.text(block.text, size: bodySize, dark: theme.isDark)
             }
             .padding(.leading, CGFloat(depth) * 18)
         case .quote:
@@ -261,19 +291,32 @@ struct Reply: View {
             .background(theme.codeBlock, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.bubbleEdge))
         case .table:
-            ScrollView(.horizontal, showsIndicators: false) {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    ForEach(Array(block.cells.enumerated()), id: \.offset) { row, cells in
-                        GridRow {
-                            ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
-                                Text(cell).fontWeight(row == 0 ? .semibold : .regular)
-                            }
-                        }
-                        if row < block.cells.count - 1 {
-                            Rectangle().fill(theme.hairline).frame(height: 1)
-                        }
-                    }
+            if isSettled, !block.showsSearchMatches, let format = block.presentation, format.isAction,
+               let itemID = item, let target, let chat = roster.openChat(for: target),
+               let action = chat.replyActions.state(itemID, block: block.id) {
+                switch action {
+                case .earlier, .updated:
+                    Label(action == .earlier ? (format == .purchase ? "Earlier quote" : "Earlier " + format.preview.lowercased()) : "Updated above",
+                          systemImage: format.actionSymbol)
+                        .font(.footnote).foregroundStyle(theme.secondaryText)
+                case .ready(let proposal), .requested(let proposal):
+                    ActionCardBlock(
+                        format: format,
+                        proposal: proposal,
+                        requested: action == .requested(proposal),
+                        itemID: itemID,
+                        blockID: block.id,
+                        target: target,
+                        chat: chat,
+                        roster: roster,
+                        theme: theme
+                    )
                 }
+            } else if isSettled, !block.showsSearchMatches, let format = block.presentation,
+               let card = ReplyTableCard(format, table: block.raw, theme: theme) {
+                card.measureReply(.card(format)).id(block.raw)
+            } else {
+                HorizontalOverflowTable(cells: block.cells, theme: theme)
             }
         case .rule:
             Rectangle().fill(theme.hairline).frame(height: 1)
@@ -293,6 +336,49 @@ struct Reply: View {
                     .id(block.raw)
             } else {
                 Text(verbatim: block.raw)
+            }
+        }
+    }
+}
+
+/// Raw Markdown table with visible horizontal scroll indicator and a subtle trailing fade
+/// whenever columns extend past the visible width, so overflow never looks like clipped text.
+private struct HorizontalOverflowTable: View {
+    let cells: [[AttributedString]]
+    let theme: Theme
+    @State private var hasMoreRight = false
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                ForEach(Array(cells.enumerated()), id: \.offset) { row, columns in
+                    GridRow {
+                        ForEach(Array(columns.enumerated()), id: \.offset) { _, cell in
+                            Text(cell).fontWeight(row == 0 ? .semibold : .regular)
+                        }
+                    }
+                    if row < cells.count - 1 {
+                        Rectangle().fill(theme.hairline).frame(height: 1)
+                    }
+                }
+            }
+            .padding(.bottom, 6)
+        }
+        .onScrollGeometryChange(for: Bool.self) { geo in
+            geo.contentSize.width > geo.containerSize.width + 2
+                && (geo.contentOffset.x + geo.contentInsets.leading + geo.containerSize.width) < geo.contentSize.width - 2
+        } action: { _, more in
+            if hasMoreRight != more { hasMoreRight = more }
+        }
+        .mask {
+            if hasMoreRight {
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 28)
+                }
+            } else {
+                Color.black
             }
         }
     }

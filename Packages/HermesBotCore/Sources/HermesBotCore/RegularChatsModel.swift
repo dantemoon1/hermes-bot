@@ -93,6 +93,7 @@ public final class RegularChatsState {
 
     @ObservationIgnored var activeLoadCount = -1
     @ObservationIgnored weak var boundClient: GatewayClient?
+    @ObservationIgnored weak var listedClient: GatewayClient?
     @ObservationIgnored var refreshReadingsBegun = 0
     @ObservationIgnored var refreshReadingShown = 0
 
@@ -114,11 +115,20 @@ public final class RegularChatsState {
     func reset(bind client: GatewayClient? = nil, loadCount: Int = -1) {
         chats = []
         phase = .idle
-        selection = nil
+        // Try Again reloads this gateway but keeps its ChatModels. Keep the New
+        // Chat request with its draft as well, including the key for a creation
+        // whose reply was lost. Leaving the gateway calls reset without a client.
+        if client == nil {
+            draftModel = nil
+            draftReasoning = nil
+            draftCreation = nil
+            optimisticPending = [:]
+            selection = nil
+        } else if case .chat(let id) = selection, optimisticPending[id] == nil {
+            selection = nil
+        }
         history = BotHistory()
         isGoingThroughHistory = false
-        draftModel = nil
-        draftReasoning = nil
         cannotPickModel = false
         cannotSetReasoning = false
         modelSaved = [:]
@@ -130,10 +140,8 @@ public final class RegularChatsState {
         previews = [:]
         shownThrough = [:]
         openedFromSearch = [:]
-        draftCreation = nil
         silentlyMarking = []
         readRefusals = [:]
-        optimisticPending = [:]
         pinGuards = [:]
         readGuards = [:]
         titleGuards = [:]
@@ -148,6 +156,7 @@ public final class RegularChatsState {
         refreshReadingsBegun = 0
         refreshReadingShown = 0
         boundClient = client
+        listedClient = client
         activeLoadCount = loadCount
     }
 }
@@ -458,11 +467,13 @@ extension RosterModel {
 
     /// `force` reads it in whatever the list says of it: for a stored read that just failed,
     /// when the list's time may not have moved.
-    func catchUpRegularShowing(force: Bool = false) {
+    func catchUpRegularShowing(force: Bool = false, recovering: Bool = false) {
         guard appMode == .chats, let chat = selectedRegularChat else { return }
-        if let model = chats[ChatTarget.regularKey(chat.id)], !model.isWorking,
-           force || regularState.shownThrough[chat.id].map({ $0 != (chat.lastActive ?? .distantPast) }) == true {
-            Task { await model.load(ChatTarget(chat), from: self) }
+        if let model = chats[ChatTarget.regularKey(chat.id)], !model.isWorking {
+            let failed = if case .failed = model.phase { true } else { false }
+            if force || (recovering && (failed || model.sendProblem != nil)) || regularState.shownThrough[chat.id].map({ $0 != (chat.lastActive ?? .distantPast) }) == true {
+                Task { await model.load(ChatTarget(chat), from: self) }
+            }
         }
         markSelectedRegularChatViewedIfNeeded()
     }
@@ -541,14 +552,18 @@ extension RosterModel {
         let beginning = regularState.refreshReadingsBegun + 1
         regularState.refreshReadingsBegun = beginning
         if regularState.phase == .idle { regularState.phase = .loading }
+        var readingClient: GatewayClient?
         do {
             let client = try await client(in: thisLoad)
             guard thisLoad == loadCount else { return false }
+            readingClient = client
             bindRegularChats(to: client, in: thisLoad)
             if regularState.phase == .unsupported { return false }
             let fetched = try await client.listRegularChats(profile: "default", limit: 80, offset: 0)
-            guard thisLoad == loadCount else { return false }
+            guard thisLoad == loadCount, regularState.boundClient === client else { return false }
             guard beginning > regularState.refreshReadingShown else { return false }
+            let recovering = regularState.listedClient !== client
+            regularState.listedClient = client
             regularState.refreshReadingShown = beginning
             applyFetchedRegularChats(fetched)
             regularState.phase = .loaded
@@ -557,13 +572,14 @@ extension RosterModel {
             }
             retryPendingRegularNotification()
             if appMode == .chats, isLookedAt {
-                catchUpRegularShowing()
+                catchUpRegularShowing(recovering: recovering)
             }
             waitingChanged()
             lookForRegularQuestions()
             return true
         } catch GatewayError.unsupported {
-            guard thisLoad == loadCount else { return false }
+            guard thisLoad == loadCount, regularState.boundClient === readingClient,
+                  beginning > regularState.refreshReadingShown else { return false }
             regularState.phase = .unsupported
             regularState.chats = []
             waitingChanged()
@@ -571,7 +587,8 @@ extension RosterModel {
         } catch is CancellationError {
             return false
         } catch {
-            guard thisLoad == loadCount else { return false }
+            guard thisLoad == loadCount, readingClient == nil || regularState.boundClient === readingClient,
+                  beginning > regularState.refreshReadingShown else { return false }
             if regularState.chats.isEmpty {
                 regularState.phase = .failed(text(for: error))
             }
@@ -584,8 +601,15 @@ extension RosterModel {
         regularState.pinGuards = regularState.pinGuards.filter { $0.value.until > now }
         regularState.readGuards = regularState.readGuards.filter { $0.value.until > now }
         regularState.titleGuards = regularState.titleGuards.filter { $0.value.until > now }
-        regularState.optimisticPending = regularState.optimisticPending.filter {
-            $0.value.until > now && !regularState.deletedIDs.contains($0.key)
+        // The list asks for at least one stored message. If creation succeeded
+        // but the first upload or submit failed, keep the draft reachable past
+        // the usual grace period, until sent or cleared by the person.
+        let previousPending = regularState.optimisticPending
+        regularState.optimisticPending = previousPending.filter { id, pending in
+            guard !regularState.deletedIDs.contains(id) else { return false }
+            if pending.until > now { return true }
+            guard let chat = chats[ChatTarget.regularKey(id)] else { return false }
+            return chat.isWorking || !chat.messageDraft.isEmpty || !chat.attachments.isEmpty || chat.filesBeingRead > 0
         }
 
         // What the gateway says of a chat is shown, except while this app's own turn is
@@ -637,6 +661,12 @@ extension RosterModel {
         }
 
         regularState.chats = merged
+        if case .chat(let id) = regularState.selection, previousPending[id] != nil,
+           !merged.contains(where: { $0.id == id }) {
+            // The last pick in an otherwise empty draft was removed. Let the
+            // normal selection code choose from the refreshed list.
+            regularState.selection = nil
+        }
     }
 
     /// The stored ids of the bots' permanent chats, by every id the roster knows them by.
@@ -673,6 +703,8 @@ extension RosterModel {
         if let listed = regularState.chats.first(where: { $0.id == found.id }) { return listed }
         regularState.openedFromSearch[found.id] = found
         regularState.chats.append(found)
+        // The first look for waiting questions skipped this chat outside the newest page.
+        lookForRegularQuestions()
         return found
     }
 

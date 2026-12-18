@@ -8,6 +8,7 @@ import SwiftUI
 /// Continue at the foot. Ported from the Mac's card, laid out for a phone's width: a row's
 /// buttons sit under what it is about.
 struct ConnectionCard: View {
+    @State private var catalog: [ConnectorCatalogEntry] = []
     let asked: ChatQuestions.Asked
     let connection: ConnectionRequest
     let target: ChatTarget
@@ -32,7 +33,7 @@ struct ConnectionCard: View {
 
     var body: some View {
         let theme = Theme(scheme)
-        let targets = connection.targets
+        let targets = connection.withIcons(from: catalog).targets
         let isDirectory = connection.suggested != nil && targets.isEmpty
         Card(theme) {
             CardHeader(symbol: "link", title: title, waits: nil, since: asked.asked, until: connection.deadline, theme: theme)
@@ -41,7 +42,13 @@ struct ConnectionCard: View {
                 // The directory card: every app the gateway can connect. This app has no such list.
                 note("info.circle", "\(target.speakerTitle) wants to show the apps you can connect. Hermie can't list them here yet; connect them in Hermes's own app, then press Continue.", theme)
                 if let suggested = connection.suggested, !suggested.isEmpty {
-                    note("star", "Suggested: " + suggested.map { ShownText.visible($0, oneLine: true) }.joined(separator: ", "), theme)
+                    ForEach(Array(suggested.enumerated()), id: \.offset) { _, slug in
+                        let entry = catalog.first { $0.slug == slug }
+                        HStack {
+                            ConnectionLogo(sources: entry?.iconSources ?? [], fallback: "app").frame(width: 26, height: 26)
+                            Text(verbatim: ShownText.visible(entry?.name ?? slug, oneLine: true))
+                        }
+                    }
                 }
             }
             ForEach(targets) { row($0, theme) }
@@ -63,13 +70,20 @@ struct ConnectionCard: View {
                         }
                     }
                 }
-                // Quiet while rows are still open: it leaves them as they are.
+                // At zero progress, Skip all already handles the whole list.
+                let canContinue = open.count < 2 || targets.contains { $0.isResolved || $0.state == .notConnected }
                 CardButton("Continue", isPrimary: isDirectory || connection.allResolved, theme: theme) {
                     if respond(ConnectionAnswer(isContinue: true)) { secrets = [:] }
                 }
+                .disabled(!canContinue).opacity(canContinue ? 1 : 0.4)
             }
         }
         .disabled(asked.isMoving)
+        .task(id: asked.instance) {
+            catalog = []
+            let entries = await asked.connectorCatalog(for: target)
+            if !Task.isCancelled { catalog = entries }
+        }
         .onDisappear { secrets = [:] }
     }
 
@@ -121,7 +135,7 @@ struct ConnectionCard: View {
         let isDone = target.state == .connected || target.state == .skipped
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                Image(systemName: symbol(target))
+                ConnectionLogo(sources: target.iconSources, fallback: symbol(target))
                     .font(.system(size: 14))
                     .foregroundStyle(theme.secondaryText)
                     .frame(width: 32, height: 32)
@@ -198,10 +212,12 @@ struct ConnectionCard: View {
         if let launch = target.launch {
             // What it will run or contact, where, and with which variables, as the gateway gives it.
             VStack(alignment: .leading, spacing: 4) {
-                Text(launch.isRemote ? "Contacts" : "Runs")
-                    .font(.system(size: 13))
-                    .foregroundStyle(theme.secondaryText)
-                CardWell(text: launch.target, oneLine: launch.isRemote, theme: theme)
+                if launch.isRemote {
+                    note("server.rack", "Server · " + ShownText.visible(launch.target, oneLine: true), theme)
+                } else {
+                    Text("Runs").font(.system(size: 13)).foregroundStyle(theme.secondaryText)
+                    CardWell(text: launch.target, oneLine: false, theme: theme)
+                }
                 if let cwd = launch.cwd {
                     Text(verbatim: "In " + ShownText.visible(cwd, oneLine: true))
                         .font(.system(size: 13, design: .monospaced))
@@ -230,7 +246,7 @@ struct ConnectionCard: View {
             note("exclamationmark.triangle", "Security scan: \(scan)", theme)
         }
         if case .open(let url) = target.move {
-            note("globe", "Opens in your browser: \(ShownText.visible(url.host ?? "", oneLine: true))", theme)
+            note("globe", "\(ShownText.visible(url.host ?? "", oneLine: true))", theme)
             if target.state == .initiated, asked.opened.contains(target.name) {
                 note("hourglass", "Waiting for you to finish in your browser…", theme)
             }
@@ -454,7 +470,7 @@ struct ConnectionCard: View {
             return switch target.action {
             case .connect: "Connect your account"
             case .reconnect: "Sign in again"
-            case .authorize: "Authorize on \(gatewayName)"
+            case .authorize: "Authorize"
             case .install: "Install on \(gatewayName)"
             case .enable: "Enable on \(gatewayName)"
             }

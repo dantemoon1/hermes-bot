@@ -13,8 +13,6 @@ public struct SyncedGateway: Sendable, Equatable, Identifiable, CustomStringConv
     public let address: String
     /// The person's own name for it.
     public var name: String?
-    /// The person chose plain http for it.
-    public var plainHTTPChosen: Bool
     public var way: Way
     /// Which Hermes it is, where it says: another one at the same address, as on someone
     /// else's network, is not it.
@@ -25,10 +23,9 @@ public struct SyncedGateway: Sendable, Equatable, Identifiable, CustomStringConv
     /// passwords were kept, or one whose secret has yet to reach this device.
     public var secret: String?
 
-    public init(address: String, name: String? = nil, plainHTTPChosen: Bool = false, way: Way, installID: String? = nil, usedAt: Date = Date(), secret: String? = nil) {
+    public init(address: String, name: String? = nil, way: Way, installID: String? = nil, usedAt: Date = Date(), secret: String? = nil) {
         self.address = address
         self.name = name
-        self.plainHTTPChosen = plainHTTPChosen
         self.way = way
         self.installID = installID
         self.usedAt = usedAt
@@ -93,7 +90,8 @@ public struct SyncedGatewayStore: Sendable {
 
     private struct Details: Codable {
         var name: String?
-        var plainHTTPChosen: Bool
+        /// No longer read. Still written, as false: builds from before 0.6 need the key.
+        var plainHTTPChosen: Bool? = false
         /// Nil for a gateway that takes a token.
         var username: String?
         var installID: String?
@@ -116,7 +114,7 @@ public struct SyncedGatewayStore: Sendable {
             let secret = secrets[address].flatMap { try? JSONDecoder().decode(Secret.self, from: $0) }.flatMap { $0.secret.isEmpty ? nil : $0 }
             let username = secret.map(\.username) ?? details.username
             return SyncedGateway(
-                address: address, name: details.name.flatMap { $0.isEmpty ? nil : $0 }, plainHTTPChosen: details.plainHTTPChosen,
+                address: address, name: details.name.flatMap { $0.isEmpty ? nil : $0 },
                 way: username.map { .password(username: $0) } ?? .token, installID: details.installID, usedAt: details.usedAt, secret: secret?.secret)
         }
         .sorted { ($0.usedAt, $1.address) > ($1.usedAt, $0.address) }
@@ -132,7 +130,7 @@ public struct SyncedGatewayStore: Sendable {
             try items.write(encoder.encode(Secret(username: username, secret: secret)), as: gateway.address, .secret)
         }
         try items.write(
-            encoder.encode(Details(name: gateway.name, plainHTTPChosen: gateway.plainHTTPChosen, username: username, installID: gateway.installID, usedAt: gateway.usedAt)),
+            encoder.encode(Details(name: gateway.name, username: username, installID: gateway.installID, usedAt: gateway.usedAt)),
             as: gateway.address, .details)
     }
 
@@ -215,16 +213,27 @@ public struct SyncedKeychain: SyncedItems {
         var items: [String: Data] = [:]
         for row in rows {
             guard let account = row[kSecAttrAccount] as? String, let data = row[kSecValueData] as? Data else { continue }
+            if let accessible = row[kSecAttrAccessible] as? String,
+               accessible != (kSecAttrAccessibleAfterFirstUnlock as String) {
+                _ = SecItemUpdate(
+                    item(account, kind) as CFDictionary,
+                    [kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock] as CFDictionary
+                )
+            }
             items[account] = data
         }
         return items
     }
 
     public func write(_ data: Data, as account: String, _ kind: SyncedItemKind) throws {
-        let new: [CFString: Any] = [kSecValueData: data, kSecAttrLabel: kind.rawValue]
+        let new: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrLabel: kind.rawValue,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock,
+        ]
         var status = SecItemUpdate(item(account, kind) as CFDictionary, new as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(item(account, kind).merging(new) { $1 }.merging([kSecAttrAccessible: kSecAttrAccessibleWhenUnlocked]) { $1 } as CFDictionary, nil)
+            status = SecItemAdd(item(account, kind).merging(new) { $1 } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw GatewayStore.Failure.keychain(status) }
     }

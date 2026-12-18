@@ -86,14 +86,13 @@ public enum GatewayProbe: Sendable, Equatable {
         public var passwordProvider: String?
         /// Whether a token is one of the ways in. Nil on a gateway too old to say.
         public let takesToken: Bool?
-        /// The person asked for plain http themselves, by typing it or by having saved it.
-        public var plainHTTPChosen = false
         /// Which Hermes it is, by the id it gave itself. Nil on one too old to say.
         public var installID: String?
     }
 
     /// Hermes's usual port, tried when the person typed none.
     public static let usualPort = 9119
+    public static let webappPort = 9120
 
     /// Whether an address written out in numbers is on the person's own network or a
     /// private one, where plain http is the norm. Only an address in its plainest form
@@ -117,6 +116,24 @@ public enum GatewayProbe: Sendable, Equatable {
         // The first group written out in full, so "fc::1" (which is 00fc::1) does not pass.
         let first = address.split(separator: ":", omittingEmptySubsequences: false).first.map(String.init) ?? ""
         return address == "::1" || first == "fe80" || (first.count == 4 && (first.hasPrefix("fc") || first.hasPrefix("fd")))
+    }
+
+    /// True only for real global unicast IPv6 (`2000::/3`), explicitly excluding IPv4-mapped
+    /// (`::ffff:0:0/96`), IPv4-compatible (`::/96`), 6to4 (`2002::/16`), Teredo (`2001::/32`),
+    /// and any non-IPv6 or malformed string.
+    static func isGlobalUnicastIPv6(_ address: String) -> Bool {
+        let clean = address.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard clean.contains(":") else { return false }
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, clean, &addr) == 1 else { return false }
+        let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        // Global unicast is 2000::/3 (top 3 bits == 001).
+        guard (bytes[0] & 0xe0) == 0x20 else { return false }
+        // Exclude 6to4 (2002::/16) and Teredo (2001:0000::/32) which embed arbitrary IPv4 addresses.
+        if bytes[0] == 0x20 && bytes[1] == 0x02 { return false }
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 { return false }
+        return true
     }
 
     /// Whether what was typed as a host is an address in numbers at all.
@@ -165,30 +182,68 @@ public enum GatewayProbe: Sendable, Equatable {
         text.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /[A-Za-z][A-Za-z0-9+.\-]*:\/\/.*/) != nil
     }
 
+    /// Result of checking whether a gateway endpoint may carry credentials right now.
+    public enum TokenTrust: Sendable, Equatable {
+        /// Safe to send credentials: HTTPS, private IP, localhost, or host resolving to private address(es).
+        case trusted
+        /// Hostname could not be resolved right now (e.g. cold launch before Wi-Fi/Tailscale wakes up).
+        /// Never send credentials, but treat as a retryable outage rather than a permanent trust error.
+        case unresolved
+        /// Plain HTTP to a public address or a host resolving to a public address. Never allowed.
+        case notPrivate
+    }
+
+    /// Whether a host resolves to an address out on the internet, cannot currently be
+    /// resolved, or is trusted for plain HTTP on a private network.
+    static func hostTrust(
+        _ host: String,
+        addresses: @Sendable (String) async -> [String] = GatewayProbe.addresses(of:)
+    ) async -> TokenTrust {
+        let lower = host.lowercased()
+        if lower == "localhost" { return .trusted }
+        let found = await addresses(host)
+        if found.isEmpty { return isLocalName(host) ? .trusted : .unresolved }
+        if found.allSatisfy({ isPrivate(address: $0) }) { return .trusted }
+        // RFC 6762 `.local` mDNS hosts on dual-stack home networks commonly advertise an ISP
+        // global unicast IPv6 address alongside their private IPv4/ULA/link-local address on the same link.
+        if (lower.hasSuffix(".local") || lower.hasSuffix(".local.")),
+           found.contains(where: { isPrivate(address: $0) }),
+           found.allSatisfy({ isPrivate(address: $0) || isGlobalUnicastIPv6($0) }) {
+            return .trusted
+        }
+        return .notPrivate
+    }
+
     /// Whether a name leads, or may lead, to a server out on the internet. This Mac's own
     /// name for itself never does. A local name that leads nowhere just now is not held
     /// to be public (nothing can be sent to it); any other name that leads nowhere is.
     static func leadsSomewherePublic(_ host: String, addresses: @Sendable (String) async -> [String] = GatewayProbe.addresses(of:)) async -> Bool {
-        if host.lowercased() == "localhost" { return false }
-        let found = await addresses(host)
-        if found.isEmpty { return !isLocalName(host) }
-        return !found.allSatisfy { isPrivate(address: $0) }
+        await hostTrust(host, addresses: addresses) != .trusted
     }
 
-    /// Whether a token may be sent to an address as things stand right now. Always over
-    /// https. Over plain http only to a private address, to a name that at this moment
-    /// leads only to private addresses, or when the person chose http themselves. Asked
-    /// again before every connection, since where a name leads changes with the network
-    /// the Mac is on.
+    /// Evaluates whether credentials may be sent to `endpoint`, distinguishing a transient
+    /// DNS failure (`.unresolved`) from a plain-HTTP public address (`.notPrivate`).
+    public static func trust(
+        of endpoint: GatewayEndpoint,
+        addresses: @Sendable (String) async -> [String] = GatewayProbe.addresses(of:)
+    ) async -> TokenTrust {
+        guard endpoint.baseURL.scheme == "http", let host = endpoint.baseURL.host() else { return .trusted }
+        if isAddress(host) { return isPrivate(address: host) ? .trusted : .notPrivate }
+        return await hostTrust(host, addresses: addresses)
+    }
+
+    /// Whether a connection is trusted as things stand right now: whether a token may be
+    /// sent to the address, and so Mac access, the wallet and device reads used over it.
+    /// Always over https. Over plain http only to a private address (a home network,
+    /// Tailscale, this Mac) or a name that at this moment leads only to private addresses,
+    /// as Hermes itself expects. Plain http out onto the internet never, and there is no
+    /// way to allow it. Asked again before every connection, since where a name leads
+    /// changes with the network the device is on.
     public static func mayCarryToken(
-        to endpoint: GatewayEndpoint, plainHTTPChosen: Bool,
+        to endpoint: GatewayEndpoint,
         addresses: @Sendable (String) async -> [String] = GatewayProbe.addresses(of:)
     ) async -> Bool {
-        guard endpoint.baseURL.scheme == "http", !plainHTTPChosen, let host = endpoint.baseURL.host() else { return true }
-        // An address in numbers leads where it says, whatever network this is: only a
-        // private one will do.
-        if isAddress(host) { return isPrivate(address: host) }
-        return await !leadsSomewherePublic(host, addresses: addresses)
+        await trust(of: endpoint, addresses: addresses) == .trusted
     }
 
     /// Where an answer of "go to https" leads, when it is the same server's own: the same
@@ -237,25 +292,38 @@ public enum GatewayProbe: Sendable, Equatable {
         guard let url = components.url, let usual = GatewayEndpoint(url.absoluteString) else { return [base] }
         // On a private network Hermes is most often on its own port; out on the internet,
         // behind a proxy on the usual https one.
-        return base.baseURL.scheme == "https" ? [base, usual] : [usual, base]
+        if base.baseURL.scheme == "https" { return [base, usual] }
+        // Preserve the two established destinations. Only a bare private host also
+        // tries the newer Webapp port. Never move a saved address or credential.
+        components.port = webappPort
+        guard !namedScheme, base.baseURL.path.isEmpty,
+              let url = components.url, let webapp = GatewayEndpoint(url.absoluteString) else { return [usual, base] }
+        return [usual, base, webapp]
     }
 
     /// Asks one address, exactly as it stands, whether Hermes is there: no other port and
     /// no other scheme is tried. For an address already known, such as one Hermes's own
     /// app saved, where a token is to go to that address or nowhere.
     public static func look(atExactly endpoint: GatewayEndpoint, timeout: TimeInterval = 5) async -> GatewayProbe {
-        // Its scheme was written out where it was saved.
-        await look(among: [endpoint], followingToHTTPS: false, plainHTTPChosen: true, timeout: timeout)
+        await look(among: [endpoint], followingToHTTPS: false, timeout: timeout)
     }
 
     /// Looks for a gateway at what the person typed.
     public static func look(at text: String, timeout: TimeInterval = 5) async -> GatewayProbe {
         let candidates = await candidates(for: text)
         guard !candidates.isEmpty else { return .badAddress }
-        return await look(among: candidates, followingToHTTPS: true, plainHTTPChosen: namesScheme(text), timeout: timeout)
+        return await look(among: candidates, followingToHTTPS: true, timeout: timeout)
     }
 
-    private static func look(among first: [GatewayEndpoint], followingToHTTPS: Bool, plainHTTPChosen: Bool, timeout: TimeInterval) async -> GatewayProbe {
+    static func hermesStatus(_ data: Data, response: URLResponse) -> JSONValue? {
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let status = try? JSONDecoder().decode(JSONValue.self, from: data),
+              let version = status["version"]?.stringValue, !version.isEmpty,
+              status["auth_required"] != nil || status["gateway_running"] != nil else { return nil }
+        return status
+    }
+
+    private static func look(among first: [GatewayEndpoint], followingToHTTPS: Bool, timeout: TimeInterval) async -> GatewayProbe {
         var candidates = first
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
@@ -282,10 +350,7 @@ public enum GatewayProbe: Sendable, Equatable {
                 candidates.append(secure)
             }
             // Hermes says its version and whether it asks for sign-in; little else does both.
-            guard http.statusCode == 200, let status = try? JSONDecoder().decode(JSONValue.self, from: data),
-                  let version = status["version"]?.stringValue, !version.isEmpty,
-                  status["auth_required"] != nil || status["gateway_running"] != nil
-            else {
+            guard let status = hermesStatus(data, response: response) else {
                 answered = answered ?? candidate
                 continue
             }
@@ -306,7 +371,7 @@ public enum GatewayProbe: Sendable, Equatable {
             }
             var takesToken: Bool?
             if case .array(let named)? = status["auth_providers"] { takesToken = named.contains(.string("session-token")) }
-            return .found(Found(endpoint: candidate, version: version, signInWays: ways, takesPassword: takesPassword, passwordProvider: passwordProvider, takesToken: takesToken, plainHTTPChosen: plainHTTPChosen && candidate.baseURL.scheme == "http",
+            return .found(Found(endpoint: candidate, version: status["version"]?.stringValue, signInWays: ways, takesPassword: takesPassword, passwordProvider: passwordProvider, takesToken: takesToken,
                 installID: status["install_id"]?.stringValue.flatMap { InstallID.isOne($0) ? $0 : nil }))
         }
         return answered.map { .notHermes($0, tried: tried) } ?? .unreachable(tried: tried)

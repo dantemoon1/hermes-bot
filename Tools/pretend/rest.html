@@ -1,0 +1,29 @@
+<title>Sleep & movement</title>
+<style>
+*{box-sizing:border-box}header,section{display:flex;align-items:center;justify-content:space-between}button{font:inherit;background:none;color:inherit;border:0;padding:0}header{margin:2px 0 12px}nav{font-size:13px;font-weight:550;border-radius:22px;background:var(--card);padding:3px}nav button{padding:6px 11px;border-radius:18px}button[aria-pressed=true]{color:var(--card);background:var(--foreground)}strong{font-size:29px;font-weight:590;letter-spacing:-1px}small,label{color:var(--muted-foreground);font-size:13px}section{align-items:end;gap:12px}section button{flex:1;position:relative;height:96px}i{background:#8386e9;min-width:10px;border-radius:6px;display:block;width:100%;position:absolute;bottom:20px}label{position:absolute;bottom:0;left:0;width:100%}footer{font-size:14px;line-height:1.4;margin:15px 0 2px}p{margin:2px 0 0}
+</style>
+<header><div><strong>7h 24m</strong><p><small>32m more than last week</small></p></div><nav><button id="sleep">Sleep</button><button id="move">Move</button></nav></header>
+<section></section><footer></footer>
+<script>
+const $=s=>document.querySelector(s)
+function show(m){
+  $('#sleep').setAttribute('aria-pressed',!m)
+  $('#move').setAttribute('aria-pressed',m)
+  $('strong').textContent=m?'43 min':'7h 24m'
+  $('small').textContent=m?'8 min more than last week':'32m more than last week'
+  $('footer').textContent=m?'Your longest workout was a 65-minute ride on Friday.':'You slept at least seven hours on five nights this week.'
+  $('section').replaceChildren()
+  let days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+  let data=m?[25,55,30,48,65,40,38]:[418,465,389,447,486,435,468]
+  data.forEach((v,n)=>{
+    let b=document.createElement('button'), t=days[n]+' · '+(m?v+' min':Math.floor(v/60)+'h '+v%60+'m')
+    b.setAttribute('aria-label',t)
+    b.innerHTML='<i style="height:'+ (m?v:v/7)+'px;background:'+(m?'#49ab87':'#8588e3')+'"></i><label>'+days[n][0]+'</label>'
+    b.onclick=()=>$('footer').textContent=t
+    $('section').append(b)
+  })
+}
+$('#sleep').onclick=()=>show(false)
+$('#move').onclick=()=>show(true)
+show(false)
+</script>

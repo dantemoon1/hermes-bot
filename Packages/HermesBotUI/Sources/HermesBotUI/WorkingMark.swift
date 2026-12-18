@@ -1,79 +1,167 @@
 import SwiftUI
 
-/// What stands at the end of a chat while a bot is working: the bot's
-/// face comes in and keeps itself busy, with a few grey words beside it once there is
-/// something to say about what it is doing, a lighter band passing over them. Until there
-/// is, the face is three dots with a larger one travelling across them (`FaceWork`).
+/// One quiet incoming bubble for a conversation, including a whole room.
+/// Only the dots redraw every frame. The clock updates once a second.
 public struct WorkingMark: View {
-    private let look: AvatarLook?
-    private let status: String?
-    private let work: FaceWork?
-    @State private var hasArrived = false
-    @State private var ownWork = FaceWork(of: "mark", stage: .working)
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let progress: WorkProgress
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var expanded = false
 
-    /// `status` says what the bot is doing, such as "Thinking…". Nil while that is not known.
-    /// `work` is that for its face, shared with everywhere else the bot's face is, so that
-    /// they move in step. When `look` is nil (regular Chats mode), neutral travelling dots
-    /// show without a bot face.
-    public init(_ look: AvatarLook?, status: String?, work: FaceWork? = nil) {
-        self.look = look
-        self.status = status
-        self.work = work
-    }
+    public init(_ progress: WorkProgress) { self.progress = progress }
 
     public var body: some View {
         let theme = Theme(scheme)
-        FaceAttention { mayMove in
-            HStack(spacing: 8) {
-                Group {
-                    if let look {
-                        BotAvatar(look, size: 22, work: work ?? ownWork)
-                            .scaleEffect(hasArrived || reduceMotion ? 1 : 0.7)
-                            .opacity(hasArrived || reduceMotion ? 1 : 0)
-                    } else {
-                        TravellingDots(theme: theme, isMoving: mayMove && !reduceMotion)
+        TimelineView(.periodic(from: progress.began, by: 1)) { tick in
+            let seconds = max(0, Int(tick.date.timeIntervalSince(progress.began)))
+            let details = seconds >= 5 || progress.steps.count > 1
+            let canOpen = !progress.stopping && !progress.steps.isEmpty && (details || progress.team != nil)
+            VStack(alignment: .leading, spacing: 0) {
+                if canOpen {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
+                    } label: {
+                        label(theme, seconds: seconds, details: details, canOpen: true)
+                            .frame(minHeight: 38)
+                            .contentShape(.interaction, Rectangle().inset(by: -3))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                    if expanded {
+                        WorkSteps(steps: progress.steps)
+                            .padding(.horizontal, 15).padding(.bottom, 13)
+                    }
+                } else {
+                    label(theme, seconds: seconds, details: details, canOpen: false)
+                        .frame(minHeight: 38)
+                }
+            }
+            .background(theme.bubble, in: RoundedRectangle(cornerRadius: 20))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: details)
+        }
+        .onChange(of: progress.began) { expanded = false }
+    }
+
+    private func label(_ theme: Theme, seconds: Int, details: Bool, canOpen: Bool) -> some View {
+        let step = progress.steps.last
+        let title = progress.team ?? step?.title ?? "Working"
+        return HStack(spacing: 9) {
+            if progress.stopping {
+                Text("Stopping…")
+            } else {
+                if let emoji = step?.emoji, progress.team == nil {
+                    Text(verbatim: emoji).font(.system(size: 15))
+                }
+                if !progress.queued {
+                    FaceAttention { active in
+                        TypingDots(moving: active && !reduceMotion)
                     }
                 }
-                .frame(width: 28, height: 22)
-                if let status {
-                    // The words change in place, at once: eased, the old ones would fade
-                    // where the mark was while the new ones fade in where it has moved to.
-                    SweptText(status, theme: theme, isMoving: mayMove && !reduceMotion)
-                        .transition(.opacity)
+                if details || progress.team != nil {
+                    Text(verbatim: title).lineLimit(1).truncationMode(.tail)
+                }
+                if seconds >= 5, !progress.queued {
+                    Text(verbatim: WorkProgress.elapsed(seconds))
+                        .monospacedDigit().fixedSize().foregroundStyle(theme.secondaryText)
+                }
+                if canOpen {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                        .foregroundStyle(theme.secondaryText)
                 }
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: status != nil)
+        .font(.system(size: 14))
+        .foregroundStyle(theme.text)
+        .padding(.horizontal, 15)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(status ?? "Working…")
-        .onAppear { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { hasArrived = true } }
+        .accessibilityLabel(Text(verbatim: progress.stopping ? "Stopping" : title))
     }
 }
 
-/// Three dots in a row, one of them larger and lighter, that one moving along and round again.
-private struct TravellingDots: View {
-    let theme: Theme
-    /// Stopped while out of sight.
-    let isMoving: Bool
+struct TypingDots: View {
+    let moving: Bool
+
+    static func lift(_ index: Int, at time: TimeInterval) -> Double {
+        let phase = (time + 1.2 - Double(index) * 0.16).truncatingRemainder(dividingBy: 1.2)
+        guard phase < 0.56 else { return 0 }
+        return (1 - cos(phase / 0.56 * 2 * .pi)) / 2
+    }
 
     var body: some View {
-        TimelineView(.animation(paused: !isMoving)) { timeline in
-            // Where the large dot is, from 0 to 3, going round.
-            let at = (timeline.date.timeIntervalSinceReferenceDate / 0.3).truncatingRemainder(dividingBy: 3)
-            HStack(spacing: 1) {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !moving)) { tick in
+            HStack(spacing: 5) {
                 ForEach(0..<3, id: \.self) { index in
-                    // How near the large dot is to this place, counting round the ends.
-                    let apart = min(abs(at - Double(index)), 3 - abs(at - Double(index)))
-                    let near = max(0, 1 - apart)
-                    Circle()
-                        .fill(theme.text.opacity(0.45 + 0.55 * near))
-                        .frame(width: 4 + 4.5 * near, height: 4 + 4.5 * near)
-                        .frame(width: 8.5, height: 9)
+                    let lift = moving ? Self.lift(index, at: tick.date.timeIntervalSinceReferenceDate) : 0.25
+                    Circle().frame(width: 6.5, height: 6.5)
+                        .opacity(0.35 + 0.48 * lift)
+                        .offset(y: moving ? 1 - lift * 3 : 0)
                 }
             }
+            .environment(\.layoutDirection, .leftToRight)
         }
+        .fixedSize()
+    }
+}
+
+private struct WorkSteps: View {
+    let steps: [WorkStep]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(steps.indices, id: \.self) { index in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    let step = steps[index]
+                    if let member = step.member {
+                        Text(verbatim: member).foregroundStyle(step.queued ? .secondary : .primary)
+                        Text("· " + step.title).foregroundStyle(.secondary)
+                    } else {
+                        Text(verbatim: String(index + 1)).monospacedDigit().foregroundStyle(.secondary)
+                        Text(verbatim: step.title).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .font(.system(size: 13))
+    }
+}
+
+/// Retain the familiar one-line summary after the answer, with the same
+/// sequence of observed actions available on demand.
+public struct CompletedWork: View {
+    let tools: [String]
+    @State private var expanded = false
+    @Environment(\.colorScheme) private var scheme
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(_ tools: [String]) { self.tools = tools }
+
+    public var body: some View {
+        let summary = Text(verbatim: ToolSummary.text(for: tools)).lineLimit(1)
+        VStack(alignment: .leading, spacing: 7) {
+            if tools.count > 1 {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        summary
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                    }
+                    .padding(.vertical, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                if expanded { WorkSteps(steps: tools.map(WorkStep.init(tool:))) }
+            } else {
+                summary
+            }
+        }
+        .font(.system(size: 13)).foregroundStyle(Theme(scheme).secondaryText)
     }
 }
 

@@ -54,6 +54,159 @@ struct AttachTests {
         }.first
     }
 
+    private func ask(_ pretend: Pretend, _ path: String) async throws -> JSONValue {
+        let (data, response) = try await URLSession.shared.data(from: URL(string: "http://\(pretend.address)/api/\(path)")!)
+        try #require((response as? HTTPURLResponse)?.statusCode == 200)
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
+
+    @Test func reviewedShareSendsAsTextAndRetiresOnAcceptanceOnly() async throws {
+        let pretend = try await Pretend(whenBusy: "interrupt")
+        let (store, forget) = ownStore()
+        defer { forget() }
+        let (roster, bot, chat) = try await open(pretend, store: store)
+        var outcomes: [Bool] = []
+        var writable = false
+        let review = ShareReview(begin: {
+            guard writable else { throw CocoaError(.fileWriteNoPermission) }
+        }, finish: { outcomes.append($0) })
+        try #require(chat.acceptShare("/help", files: [], review: review))
+        #expect(!chat.acceptShare("replace", files: []))
+        chat.submit(to: bot, through: roster)
+        #expect(chat.draft == "/help" && outcomes.isEmpty)
+        writable = true
+        chat.submit(to: bot, through: roster)
+        try await settled(chat)
+        #expect(lastSent(chat)?.words == "/help")
+        #expect(outcomes == [true])
+        #expect(chat.shareReview == nil)
+    }
+
+    /// A socket drops after storing the prompt, before its receipt. A new draft
+    /// typed meanwhile must be all that remains for the next send.
+    @Test(arguments: [false, true])
+    func lostReceiptAfterAcceptanceLeavesOnlyTheNextDraft(regular: Bool) async throws {
+        let pretend = try await Pretend(whenBusy: regular ? "authority" : "interrupt")
+        let (store, forget) = ownStore()
+        defer { forget() }
+        let (roster, bot, _) = try await open(pretend, store: store)
+        let target = regular ? ChatTarget(try #require(roster.regularChats.first { $0.id == "reg-yesterday" })) : ChatTarget(bot)
+        let chat = roster.chat(for: target)
+        await chat.load(target, from: roster)
+        let (urls, remove) = try files(["a.png": png, "my notes.txt": Data("hello".utf8)])
+        defer { remove() }
+        chat.attach(Array(urls.values))
+        try await picked(chat, 2)
+        chat.draft = "lose prompt receipt"
+        try #require(chat.send(to: target, through: roster))
+        chat.draft = "quick next"
+        try await settled(chat)
+        #expect(lastSent(chat)?.images.count == 1)
+        #expect(lastSent(chat)?.files == ["my notes.txt"])
+        #expect(chat.draft == "quick next")
+        #expect(chat.attachments.isEmpty)
+        #expect(chat.sendProblem == nil)
+        #expect(try await ask(pretend, "status")["order"] == .array([.string("submit")]))
+        try #require(chat.send(to: target, through: roster))
+        try await settled(chat)
+        #expect(lastSent(chat)?.words == "quick next")
+        #expect(lastSent(chat)?.files.isEmpty == true)
+        #expect(lastSent(chat)?.images.isEmpty == true)
+    }
+
+    @Test(arguments: [false, true])
+    func lateConfirmationPreservesEditsAndNewPicks(edit: Bool) async throws {
+        let pretend = try await Pretend(whenBusy: "defer-submit")
+        let (roster, bot, chat) = try await open(pretend)
+        let (urls, remove) = try files(["notes.txt": Data("hello".utf8)])
+        defer { remove() }
+        chat.attach(Array(urls.values))
+        try await picked(chat, 1)
+        let first = try #require(chat.attachments.first)
+        chat.draft = "  same question  "
+        try #require(chat.send(to: bot, through: roster))
+        chat.draft = "next"
+        try await settled(chat)
+        await chat.load(bot, from: roster)
+        #expect(chat.draft == "  same question  \nnext")
+        #expect(chat.attachments == [first])
+        #expect(chat.sendProblem != nil)
+        if edit {
+            // A new draft can even start with precisely the same words.
+            chat.draft = ""
+            chat.draft = "  same question  \nretyped"
+        }
+        chat.attach(Array(urls.values))
+        try await picked(chat, 2)
+        let again = try #require(chat.attachments.last)
+        _ = try await ask(pretend, "publish-submits")
+        await chat.load(bot, from: roster)
+        #expect(chat.sendProblem == nil)
+        #expect(chat.draft == (edit ? "  same question  \nretyped" : "next"))
+        #expect(chat.attachments == [again])
+        #expect(lastSent(chat)?.words == "same question")
+        #expect(try await ask(pretend, "status")["order"] == .array([.string("submit")]))
+    }
+
+    @Test func creationWhoseReceiptWasLostKeepsTheSameDraftThroughReloadAndManualRetry() async throws {
+        let pretend = try await Pretend(whenBusy: "lost-creation")
+        let (roster, _, _) = try await open(pretend)
+        let before = Set(roster.regularChats.map(\.id))
+        roster.startNewRegularChat()
+        let chat = roster.chat(for: .draft())
+        await chat.load(.draft(), from: roster)
+        let (urls, remove) = try files(["notes.txt": Data("hello".utf8)])
+        defer { remove() }
+        chat.attach(Array(urls.values))
+        try await picked(chat, 1)
+        let picks = chat.attachments
+        chat.draft = "quick new chat"
+        try #require(chat.send(to: .draft(), through: roster))
+        try await settled(chat)
+        let key = try #require(roster.regularState.draftCreation?.key)
+        await roster.load()
+        #expect(roster.chatSelection == .draft)
+        #expect(roster.regularState.draftCreation?.key == key)
+        #expect(chat.draft == "quick new chat")
+        #expect(chat.attachments == picks)
+        #expect(try await ask(pretend, "status")["order"] == .array([]))
+        try #require(chat.send(to: .draft(), through: roster))
+        try await settled(chat)
+        let created = try #require(roster.regularChat(holding: chat))
+        #expect(Set(roster.regularChats.map(\.id)).subtracting(before) == [created.id])
+        #expect(lastSent(chat)?.files == ["notes.txt"])
+        #expect(try await ask(pretend, "status")["order"] == .array([.string("submit")]))
+    }
+
+    @Test func failedFirstUploadRemainsReachableWhenTheGatewayOmitsEmptyChats() async throws {
+        let pretend = try await Pretend()
+        let (store, forget) = ownStore()
+        defer { forget() }
+        let (roster, _, _) = try await open(pretend, store: store)
+        roster.startNewRegularChat()
+        let chat = roster.chat(for: .draft())
+        await chat.load(.draft(), from: roster)
+        // late.png drops the actual socket before the upload is acknowledged.
+        let (urls, remove) = try files(["late.png": png])
+        defer { remove() }
+        chat.attach(Array(urls.values))
+        try await picked(chat, 1)
+        let picks = chat.attachments
+        try #require(chat.send(to: .draft(), through: roster))
+        try await settled(chat)
+        let created = try #require(roster.regularChat(holding: chat))
+        roster.regularState.optimisticPending[created.id]?.until = .distantPast
+        await roster.load()
+        #expect(roster.regularChat(holding: chat)?.id == created.id)
+        #expect(roster.chatSelection == .chat(created.id))
+        #expect(chat.attachments == picks)
+        #expect(try await ask(pretend, "status")["order"] == .array([]))
+        chat.removeAttachment(try #require(picks.first).id)
+        _ = await roster.refreshRegularChats()
+        #expect(roster.regularChat(holding: chat) == nil)
+        #expect(roster.chatSelection == (roster.regularOrder.first.map { .chat($0) } ?? .draft))
+    }
+
     @Test func photosThatCouldNotBeHadAreSaidInABotsChatAndAGroup() async throws {
         let (urls, remove) = try files(["Photo 1.png": png])
         defer { remove() }
@@ -342,10 +495,14 @@ struct AttachTests {
         defer { remove() }
         chat.attach(Array(urls.values))
         try await picked(chat, 1)
+        let pickedBefore = chat.attachments
         chat.draft = "with a picture"
         chat.send(to: bot, through: roster)
+        chat.draft = "next"
         try await settled(chat)
         #expect(chat.sendProblem != nil)
+        #expect(chat.draft == "with a picture\nnext")
+        #expect(chat.attachments == pickedBefore)
         while !chat.attachments.isEmpty { chat.removeAttachment(chat.attachments[0].id) }
     }
 

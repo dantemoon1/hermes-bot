@@ -26,9 +26,9 @@ final class FakeGateway: @unchecked Sendable {
         queue.sync { requests.filter { $0["method"] as? String == method }.map { $0["params"] as? [String: Any] ?? [:] } }
     }
 
-    private init(greeting: String?, respond: @escaping Responder) throws {
+    private init(greeting: String?, answersPing: Bool, respond: @escaping Responder) throws {
         let options = NWProtocolWebSocket.Options()
-        options.autoReplyPing = true
+        options.autoReplyPing = answersPing
         let parameters = NWParameters.tcp
         parameters.defaultProtocolStack.applicationProtocols.insert(options, at: 0)
         listener = try NWListener(using: parameters, on: .any)
@@ -40,9 +40,10 @@ final class FakeGateway: @unchecked Sendable {
     static func start(
         // A gateway always greets; one that should not is given nil.
         greeting: String? = #"{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}"#,
+        answersPing: Bool = true,
         respond: @escaping Responder = { id, method in [#"{"jsonrpc":"2.0","id":\#(id),"result":{"method":"\#(method)"}}"#] }
     ) async throws -> (FakeGateway, GatewayEndpoint) {
-        let gateway = try FakeGateway(greeting: greeting, respond: respond)
+        let gateway = try FakeGateway(greeting: greeting, answersPing: answersPing, respond: respond)
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
             gateway.listener.stateUpdateHandler = { [listener = gateway.listener] state in
                 switch state {
@@ -116,7 +117,7 @@ final class FakeGateway: @unchecked Sendable {
     /// A server that answers the WebSocket handshake with a plain HTTP status, as a gateway
     /// does for a bad token, and answers `/api/status` with whether it uses sign-in (nil: that
     /// request fails too). Returns the endpoint and a function that stops it.
-    static func refusing(status: Int, usesSignIn: Bool? = nil) async throws -> (GatewayEndpoint, stop: @Sendable () -> Void) {
+    static func refusing(status: Int, usesSignIn: Bool? = nil, statusEndpointCode: Int? = nil) async throws -> (GatewayEndpoint, stop: @Sendable () -> Void) {
         let listener = try NWListener(using: .tcp, on: .any)
         let queue = DispatchQueue(label: "FakeGateway.refusing")
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
@@ -136,7 +137,9 @@ final class FakeGateway: @unchecked Sendable {
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
                     let asksStatus = String(decoding: data ?? Data(), as: UTF8.self).hasPrefix("GET /api/status")
                     var reply = "HTTP/1.1 \(status) Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    if asksStatus, let usesSignIn {
+                    if asksStatus, let statusEndpointCode {
+                        reply = "HTTP/1.1 \(statusEndpointCode) Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if asksStatus, let usesSignIn {
                         let body = #"{"version":"0.0.0","auth_required":\#(usesSignIn)}"#
                         reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                     }

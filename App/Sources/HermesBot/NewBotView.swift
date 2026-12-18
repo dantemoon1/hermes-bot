@@ -3,144 +3,151 @@ import HermesBotUI
 import HermesKit
 import SwiftUI
 
-/// Create New Bot: a face, a name, and that is all.
 struct NewBotView: View {
     let roster: RosterModel
     let close: () -> Void
-    @State private var name = ""
-    @State private var look = AvatarLook(
-        shape: AvatarShape.crew.randomElement() ?? .square,
-        color: AvatarColor.allCases.filter { $0 != .ink }.randomElement() ?? .green
-    )
-    @State private var problem: String?
-    @State private var isCreating = false
-    /// A bot this dialog made, or may have made, that is not finished. Create then finishes it.
-    @State private var unnamed: String?
-    /// Whether that bot is known to be there and the person's to name; see `RosterModel.NewBot`.
-    @State private var isConfirmed = true
+    @State private var draft: NewBotDraft?
+    @State private var changing = false
     @FocusState private var isNaming: Bool
     @Environment(\.colorScheme) private var scheme
-
-    private var canCreate: Bool {
-        // Once the gateway is found unable to make bots, there is nothing to try again:
-        // the dialog says so once and can only be closed.
-        !isCreating && !roster.cannotMakeBots && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
 
     var body: some View {
         let theme = Theme(scheme)
         VStack(spacing: 0) {
             HStack {
-                Text("Create New Bot")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(theme.text)
+                if let draft, !draft.locked {
+                    Button {
+                        self.draft = nil
+                        changing = false
+                    } label: {
+                        Image(systemName: "chevron.left").frame(width: 24, height: 28).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("Back")
+                }
+                Text("Create New Bot").font(.system(size: 14, weight: .semibold))
                 Spacer()
-                WhenHovered { isHovered in
+                WhenHovered { hovered in
                     Button(action: close) {
                         Image(systemName: "xmark")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(isHovered ? theme.text : theme.secondaryText)
+                            .foregroundStyle(hovered ? theme.text : theme.secondaryText)
                             .frame(width: 28, height: 28)
-                            .background(theme.hover.opacity(isHovered ? 1 : 0), in: Circle())
+                            .background(theme.hover.opacity(hovered ? 1 : 0), in: Circle())
                             .contentShape(Circle())
                     }
                 }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Close")
-                // Not while the bot is being made: it would be made all the same.
-                .disabled(isCreating)
+                .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close").disabled(draft?.busy == true)
             }
-            .padding(.leading, 18)
-            .padding(.trailing, 10)
-            .frame(height: 52)
+            .padding(.leading, 18).padding(.trailing, 10).frame(height: 52)
             theme.hairline.frame(height: 1)
-
-            VStack(spacing: 0) {
-                BotAvatar(look, size: 96, isWorking: isCreating)
-                    .avatarsFollowPointer()
-                    .padding(.top, 22)
-                    .accessibilityHidden(true)
-
-                TextField("Name your Bot", text: $name)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14))
-                    .foregroundStyle(theme.text)
-                    .multilineTextAlignment(.center)
-                    .focused($isNaming)
-                    .onSubmit(create)
-                    .frame(height: 36)
-                    .padding(.horizontal, 12)
-                    // Level with the card, marked out by its edge alone.
-                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(theme.hairline))
-                    .padding(.top, 20)
-
-                FacePicker(look: $look)
-                    .padding(.top, 22)
-
-                if let problem {
-                    Text(problem)
-                        .font(.system(size: 12))
-                        .foregroundStyle(theme.secondaryText)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 14)
+            if let draft {
+                review(draft, theme)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(BotStarter.allCases) { starter in
+                        WhenHovered { hovered in
+                            Button { draft = NewBotDraft(starter, among: roster.bots) } label: {
+                                HStack(spacing: 14) {
+                                    BotAvatar(starter.look, size: 44)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(starter.title).font(.system(size: 14, weight: .semibold))
+                                        Text(starter.summary).foregroundStyle(theme.secondaryText)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(theme.secondaryText)
+                                }
+                                .padding(.vertical, 9).padding(.horizontal, 12)
+                                .background(theme.hover.opacity(hovered ? 1 : 0), in: .rect(cornerRadius: 12))
+                                .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    Button { draft = NewBotDraft(nil, among: roster.bots) } label: {
+                        Label("Create your own", systemImage: "plus")
+                    }
+                    .buttonStyle(PillButtonStyle(isPrimary: false)).padding(.vertical, 14)
                 }
+                .padding(12)
+                .avatarsFollowPointer()
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 22)
-            .disabled(isCreating || roster.cannotMakeBots)
-
-            theme.hairline.frame(height: 1)
-            HStack(spacing: 8) {
-                Spacer()
-                Button(unnamed == nil && !roster.cannotMakeBots ? "Cancel" : "Close", action: close)
-                    .buttonStyle(PillButtonStyle(isPrimary: false))
-                    .disabled(isCreating)
-                Button(isCreating ? (unnamed != nil && isConfirmed ? "Saving…" : "Creating…") : unnamed == nil ? "Create" : "Try Again", action: create)
-                    .buttonStyle(PillButtonStyle(isPrimary: true))
-                    .disabled(!canCreate)
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 58)
         }
         .frame(width: 400)
+        .foregroundStyle(theme.text)
         .background(theme.control, in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(theme.hairline))
         .compositingGroup()
         .shadow(color: .black.opacity(0.25), radius: 30, y: 10)
-        // Once the dialog is in the window: asked for as it appears, focus is not given.
+    }
+
+    @ViewBuilder private func review(_ value: NewBotDraft, _ theme: Theme) -> some View {
+        @Bindable var draft = value
+        ScrollView {
+            VStack(spacing: 0) {
+                BotAvatar(draft.look, size: 88, isWorking: draft.busy)
+                    .avatarsFollowPointer().accessibilityHidden(true)
+                    .onTapGesture { if draft.starter != nil { changing.toggle() } }
+                if draft.starter != nil {
+                    Button(changing ? "Done" : "Change face") { changing.toggle() }
+                        .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.secondaryText).padding(.top, 6)
+                    if changing {
+                        FacePicker(look: $draft.look, isCompact: true).padding(.top, 16).disabled(draft.locked)
+                    }
+                }
+                TextField("Name your Bot", text: $draft.name)
+                    .textFieldStyle(.plain).font(.system(size: 14))
+                    .multilineTextAlignment(.center).focused($isNaming)
+                    .onSubmit { create(draft) }.disabled(draft.locked)
+                    .frame(height: 36).padding(.horizontal, 12)
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(theme.hairline))
+                    .padding(.top, 18)
+                if draft.starter == nil {
+                    FacePicker(look: $draft.look).padding(.top, 20).disabled(draft.locked)
+                }
+                if draft.starter != nil {
+                    VStack(alignment: .leading, spacing: 16) {
+                        field("About", $draft.about, theme)
+                        field("Personality", $draft.personality, theme)
+                    }.padding(.top, 18).disabled(draft.locked)
+                }
+                if let problem = draft.problem {
+                    Text(problem).font(.system(size: 12)).foregroundStyle(theme.secondaryText)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 14)
+                }
+            }
+            .padding(18).disabled(draft.busy || roster.cannotMakeBots)
+        }
+        .frame(maxHeight: 484)
+        .scrollBounceBehavior(.basedOnSize)
         .task {
-            try? await Task.sleep(for: .milliseconds(80))
-            isNaming = true
+            if draft.starter == nil {
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                isNaming = true
+            }
+        }
+        theme.hairline.frame(height: 1)
+        HStack(spacing: 8) {
+            Spacer()
+            Button(draft.locked ? "Close" : "Cancel", action: close)
+                .buttonStyle(PillButtonStyle(isPrimary: false)).disabled(draft.busy)
+            Button(draft.button) { create(draft) }
+                .buttonStyle(PillButtonStyle(isPrimary: true))
+                .disabled(!draft.canFinish(in: roster)).keyboardShortcut(.defaultAction)
+        }.padding(.horizontal, 14).frame(height: 58)
+    }
+
+    private func field(_ title: String, _ text: Binding<String>, _ theme: Theme) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).font(.system(size: 13, weight: .semibold))
+            TextField(title, text: text, axis: .vertical)
+                .textFieldStyle(.plain).padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(theme.hairline))
         }
     }
 
-    private func create() {
-        guard canCreate else { return }
-        isCreating = true
-        problem = nil
-        Task {
-            switch await roster.createBot(named: name, look: look, finishing: unnamed, isConfirmed: isConfirmed) {
-            case .made:
-                close()
-            case .failed(let why):
-                unnamed = nil
-                isConfirmed = true
-                problem = why.isEmpty ? nil : why
-            case .madeButUnnamed(let id, let why):
-                unnamed = id
-                isConfirmed = true
-                problem = why
-            case .unconfirmed(let id, let why):
-                unnamed = id
-                isConfirmed = false
-                problem = why
-            }
-            isCreating = false
-        }
+    private func create(_ draft: NewBotDraft) {
+        Task { if await draft.finish(in: roster) != nil { close() } }
     }
 }
 
@@ -205,7 +212,7 @@ struct FacePicker: View {
         }
     }
 
-    /// Rows of at most `columns`, each centred.
+    /// Rows of at most `columns`, each centred, as the reference wraps its choices.
     private func grid<Item: Hashable>(
         _ items: [Item], columns: Int, spacing: CGFloat, @ViewBuilder cell: @escaping (Item) -> some View
     ) -> some View {

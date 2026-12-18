@@ -37,12 +37,21 @@ public struct PushPairing: Codable, Equatable, Sendable, CustomStringConvertible
 }
 
 /// The chat a notification is about, which a tap opens.
-public enum PushTarget: Hashable, Sendable {
+public enum PushTarget: Hashable, Sendable, Codable {
     case bot(String)
     case group(String)
     /// A regular chat, by its session; `root` is the session it began as, where it has gone
     /// on in another.
     case chat(String, root: String?)
+
+    /// Matches the plugin's chat.to. The root is for local navigation only.
+    public var destination: String {
+        switch self {
+        case .bot(let id): "bot:" + id
+        case .group(let id): "group:" + id
+        case .chat(let id, _): "chat:" + id
+        }
+    }
 
     init?(_ text: String, root: String?) {
         guard let colon = text.firstIndex(of: ":") else { return nil }
@@ -68,6 +77,11 @@ public struct PushWords: Equatable, Sendable {
     public let title: String
     public let body: String
     public let target: PushTarget?
+    /// The gateway's question id, when known. Only a hint for finding it in the live chat.
+    public let request: String?
+    /// The order, booking, email or event card the words are about: the app's own
+    /// 12-hex reference, so a tap can open on it. Anything else is ignored.
+    public let card: String?
 
     private struct Sealed: Decodable {
         let v: Int
@@ -75,6 +89,26 @@ public struct PushWords: Equatable, Sendable {
         let body: String
         let to: String?
         let root: String?
+        let request: String?
+        let card: String?
+
+        private enum CodingKeys: String, CodingKey { case v, title, body, to, root, request, card }
+
+        init(from decoder: Decoder) throws {
+            let words = try decoder.container(keyedBy: CodingKeys.self)
+            v = try words.decode(Int.self, forKey: .v)
+            title = try words.decode(String.self, forKey: .title)
+            body = try words.decode(String.self, forKey: .body)
+            to = try words.decodeIfPresent(String.self, forKey: .to)
+            root = try words.decodeIfPresent(String.self, forKey: .root)
+            request = try words.decodeIfPresent(String.self, forKey: .request)
+            // A link the phone cannot use never costs it the words.
+            card = (try? words.decodeIfPresent(String.self, forKey: .card)) ?? nil
+        }
+    }
+
+    static func isCard(_ value: String) -> Bool {
+        value.utf8.count == 12 && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
     }
 
     /// Opens what the plugin sealed (`Push/plugin/hermes_bot_push/sealing.py`): base64 of a
@@ -90,6 +124,8 @@ public struct PushWords: Equatable, Sendable {
         title = words.title
         body = words.body
         target = words.to.flatMap { PushTarget($0, root: words.root) }
+        request = words.request.flatMap { $0.isEmpty ? nil : $0 }
+        card = words.card.flatMap { Self.isCard($0) ? $0 : nil }
     }
 
     /// Opens what came with a notification, if it came from the gateway this phone is paired with.
@@ -241,6 +277,37 @@ public struct PushRelay: Sendable {
         var request = request(for: registration.pairing, "devices", registration.token)
         request.httpMethod = "DELETE"
         try await send(request)
+    }
+
+    /// Same opaque id as sealing.opaque_id("thread", chat.to, mine) in the plugin.
+    /// The relay never receives a bot name, room or session identifier.
+    public func track(_ registration: PushRegistration, token: Data, target: PushTarget, began: Date) async throws {
+        struct Body: Encodable {
+            let device_token: String
+            let activity_token: String
+            let thread_id: String
+            let started_at: Int
+        }
+        let key = SHA256.hash(data: Data(("hermes-bot-ids-v1:" + registration.pairing.installKey).utf8))
+        let thread = HMAC<SHA256>.authenticationCode(
+            for: Data(("thread:" + target.destination).utf8), using: SymmetricKey(data: Data(key)))
+        let body = Body(device_token: registration.token, activity_token: Self.hex(token),
+                        thread_id: Self.hex(Data(thread.prefix(16))), started_at: Int(began.timeIntervalSince1970 * 1000))
+        var request = request(for: registration.pairing, "activities")
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        try await send(request)
+    }
+
+    public func untrack(_ registration: PushRegistration, token: Data) async throws {
+        var request = request(for: registration.pairing, "activities", Self.hex(token))
+        request.httpMethod = "DELETE"
+        try await send(request)
+    }
+
+    private static func hex(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
     }
 
     private func request(for pairing: PushPairing, _ path: String...) -> URLRequest {

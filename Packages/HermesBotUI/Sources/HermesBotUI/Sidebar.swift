@@ -96,7 +96,7 @@ public struct MainBotTile: View {
                 }
             }
             .frame(width: side, height: side)
-            // Under the pointer it lights a little; the chosen one stays lit.
+            // Under the pointer it lights a little, as the reference does; the chosen one stays lit.
             .modifier(SidebarLight(isSelected: isSelected, isHovered: isHovered, radius: 15))
         }
         .buttonStyle(.plain)
@@ -276,7 +276,7 @@ public struct BotRow: View {
             }
             .padding(.horizontal, 10)
             .frame(height: metrics.rowHeight)
-            // Under the pointer it lights a little; the chosen one stays lit.
+            // Under the pointer it lights a little, as the reference does; the chosen one stays lit.
             .modifier(SidebarLight(isSelected: isSelected, isHovered: isHovered, radius: 10))
         }
         .buttonStyle(.plain)

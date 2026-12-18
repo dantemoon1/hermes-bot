@@ -41,7 +41,7 @@ struct PairingScanner: View {
     }
 }
 
-private struct CodeCamera: UIViewControllerRepresentable {
+struct CodeCamera: UIViewControllerRepresentable {
     let read: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(read: read) }

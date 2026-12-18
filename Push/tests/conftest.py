@@ -7,9 +7,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 sys.dont_write_bytecode = True
 
-SCHEMA = """CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, source TEXT, session_key TEXT,
-    parent_session_id TEXT, end_reason TEXT, model_config TEXT, hidden INTEGER DEFAULT 0, started_at REAL,
-    last_activity_at REAL, last_read_at REAL)"""
+SCHEMA = """CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, source TEXT, created_source TEXT,
+    session_key TEXT, parent_session_id TEXT, end_reason TEXT, model_config TEXT, hidden INTEGER DEFAULT 0,
+    started_at REAL, last_activity_at REAL, last_read_at REAL)"""
 MESSAGES = "CREATE TABLE IF NOT EXISTS messages (session_id TEXT, timestamp REAL)"
 
 
@@ -42,8 +42,8 @@ class Host:
 
     def group(self, room: str, name: str) -> None:
         with sqlite3.connect(self.home() / "shared-state.db") as db:
-            db.execute("CREATE TABLE IF NOT EXISTS hosted_rooms (room_id TEXT, name TEXT)")
-            db.execute("INSERT INTO hosted_rooms VALUES (?, ?)", (room, name))
+            db.execute("CREATE TABLE IF NOT EXISTS hosted_rooms (room_id TEXT, name TEXT, disbanded_at REAL)")
+            db.execute("INSERT INTO hosted_rooms VALUES (?, ?, NULL)", (room, name))
         db.close()
 
 

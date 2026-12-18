@@ -112,8 +112,3 @@ struct FindBar: View {
         .accessibilityLabel(label)
     }
 }
-
-extension ChatFind {
-    /// Where to scroll for a part of a message: one of its blocks.
-    static func partID(_ item: TranscriptItem.ID, _ block: Int) -> String { "\(item)#\(block)" }
-}

@@ -27,7 +27,7 @@ public enum MentionKey: AttributedStringKey {
 }
 
 /// A handle written in a chat ("@garden") is drawn as the bot it names: its small face and
-/// its name in bold, with nothing behind them.
+/// its name in bold, with nothing behind them (owner's choice of Neon's mock-up, 2026-12-04).
 /// Only a handle that is a bot on the gateway; anything else stays as typed. What is copied
 /// with the Copy button is the message as written, handle and all.
 @MainActor

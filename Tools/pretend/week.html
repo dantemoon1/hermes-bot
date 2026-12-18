@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sleep &amp; movement</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; font:14px -apple-system,system-ui,sans-serif; -webkit-text-size-adjust:100% }
+main {
+  --inset:clamp(12px,calc(var(--space-width,100vw) * .056),20px);
+  --sleep:light-dark(#6959bc,#b2a6ff); --move:light-dark(#218067,#61cba4);
+  background:var(--card,Canvas); color:var(--foreground,CanvasText); padding:var(--inset);
+}
+main.twilight { --sleep:light-dark(#4868b4,#88caff); --move:light-dark(#af5c22,#ffbc75) }
+html[data-space-view="card"] main { max-height:var(--space-max-height,280px) }
+header, section, .chart, .day { display:flex; justify-content:space-between; align-items:center }
+header { font-size:17px; font-weight:600 }
+time, small { font-size:13px; font-weight:420; color:var(--muted-foreground,GrayText) }
+section { margin:16px 0; gap:12px }
+section div { flex:1; color:var(--sleep); font-weight:600 }
+section div + div { color:var(--move) }
+strong { display:block; font-size:clamp(21px,7vw,28px); font-weight:550; color:var(--foreground,CanvasText); margin:3px 0 }
+.chart { gap:8px; text-align:center; font-size:12px }
+.chart div { flex:1 }
+.bars { display:flex; align-items:end; justify-content:center; gap:3px; height:62px; margin-bottom:6px }
+i { width:28%; max-width:18px; background:var(--sleep); border-radius:4px; height:var(--rest) }
+i + i { background:var(--move); height:var(--active) }
+.days { display:none }
+html[data-space-view="detail"] .days { display:block; margin-top:18px }
+.day { padding:12px 0; border-top:1px solid color-mix(in srgb,currentColor 12%,transparent) }
+.day span { flex:1; text-align:right }
+</style>
+<main>
+  <header>This week <time>4:20 PM</time></header>
+  <section>
+    <div>Sleep<strong>7h 24m</strong><small>32m more per night</small></div>
+    <div>Workouts<strong>43 min</strong><small>8m more per day</small></div>
+  </section>
+  <div class="chart"></div>
+  <div class="days"></div>
+</main>
+<script>
+const week = [['Mon',418,25],['Tue',465,55],['Wed',389,30],['Thu',447,48],['Fri',486,65],['Sat',435,40],['Sun',468,38]]
+for (const [day,rest,active] of week) {
+  const slept = Math.floor(rest/60)+'h '+rest%60+'m'
+  document.querySelector('.chart').insertAdjacentHTML('beforeend',
+    `<div><div class="bars" style="--rest:${rest/5}%;--active:${active/0.7}%"><i></i><i></i></div>${day}</div>`)
+  document.querySelector('.days').insertAdjacentHTML('beforeend',
+    `<div class="day">${day}<span>${slept}</span><span>${active} min</span></div>`)
+}
+</script>

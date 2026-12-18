@@ -810,7 +810,7 @@ struct SetupView: View {
                     if let failure = await roster.connectToThisMac() { notice = Notice(text: failure.text) }
                     return
                 }
-                guard let failure = await roster.connect(address: saved.address, token: saved.token, plainHTTPChosen: true) else { return }
+                guard let failure = await roster.connect(address: saved.address, token: saved.token) else { return }
                 // The token Hermes's app holds is out of date. The address still stands,
                 // so a new token is asked for at exactly that address.
                 // No other port or scheme is tried: a server answering somewhere else is not
@@ -849,7 +849,7 @@ struct SetupView: View {
                     password = ""
                 }
             case .token(let found):
-                if let failure = await roster.connect(address: found.endpoint.baseURL.absoluteString, token: token, plainHTTPChosen: found.plainHTTPChosen) {
+                if let failure = await roster.connect(address: found.endpoint.baseURL.absoluteString, token: token) {
                     notice = Notice(text: failure.tokenRefused ? "That token wasn't accepted. Check it and try again." : failure.text)
                 }
             case .install, .unsupported:
@@ -867,17 +867,12 @@ struct SetupView: View {
             notice = Notice(text: "That doesn't look like a server address. Try something like nas.local or 192.168.1.20.")
         case .unreachable(let tried):
             let namedPort = GatewayEndpoint(typed)?.baseURL.port != nil
-            let namedScheme = GatewayProbe.namesScheme(typed)
             var checks = [
                 "Is Hermes running on that computer?",
                 "Is this Mac on the same network or Tailscale?",
                 namedPort ? "Is the port right? Hermes's usual one is \(GatewayProbe.usualPort)."
                     : "Does Hermes use a port other than \(GatewayProbe.usualPort)? Add it, like nas.local:8080.",
             ]
-            // A server out on the internet is only asked over https unless told otherwise.
-            if !namedScheme, tried.allSatisfy({ $0.baseURL.scheme == "https" }) {
-                checks.append("If it isn't served over https, type http:// in front.")
-            }
             notice = Notice(text: "Nothing answered at \(tried.map(\.label).formatted(.list(type: .or))).", checks: checks)
         case .notHermes(let endpoint, let tried):
             let host = endpoint.baseURL.host() ?? endpoint.label

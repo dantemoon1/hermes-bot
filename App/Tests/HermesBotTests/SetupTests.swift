@@ -666,7 +666,7 @@ struct SetupTests {
         let keeper = SavedGatewayKeeper(store: store)
         let first = SavedSignIn(address: "https://one.example.com", provider: "basic", username: "sam", refreshToken: "one")
         let renewed = SavedSignIn(address: "https://one.example.com", provider: "basic", username: "sam", refreshToken: "two")
-        let generation = try await keeper.save(first, password: "hunter2", plainHTTPChosen: false)
+        let generation = try await keeper.save(first, password: "hunter2")
         #expect(try await keeper.keep(renewed, for: generation))
         #expect(store.read() == .signedIn(renewed))
         // Left.
@@ -675,7 +675,7 @@ struct SetupTests {
         #expect(store.read() == .nothing)
         // Another in its place.
         let other = SavedGateway(address: "https://two.example.com", token: "t")
-        let next = try await keeper.save(other, plainHTTPChosen: false)
+        let next = try await keeper.save(other)
         #expect(try await !keeper.keep(renewed, for: generation))
         #expect(store.read() == .gateway(other))
         #expect(next != generation)

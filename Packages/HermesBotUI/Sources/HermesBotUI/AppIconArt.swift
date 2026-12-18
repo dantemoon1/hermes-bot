@@ -36,7 +36,7 @@ public enum IconColors {
     public static let tintedEyes = Color.black
     public static let tintedRibs = 0.35
     public static let tintedHighlight = 0.55
-    /// The Mac's Mono tile in the Dock, so black keeps its edge on a dark Dock.
+    /// The Mac's Mono tile in the Dock, so black keeps its edge on a dark Dock (owner, 2026-12-11).
     public static let tintedRimWhite = 1.0
     public static let tintedRimOpacity = 0.14
 }

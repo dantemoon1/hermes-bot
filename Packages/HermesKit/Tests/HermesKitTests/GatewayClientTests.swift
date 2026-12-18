@@ -4,6 +4,21 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct GatewayClientTests {
+    @Test(arguments: [false, true])
+    func idleCheckRequiresALiveRouteWithoutReplayingRequests(answersPing: Bool) async throws {
+        let (gateway, endpoint) = try await FakeGateway.start(answersPing: answersPing)
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "t")
+        await client.connect()
+        _ = try await client.request("once")
+        await client.checkAfterIdle()
+        await client.checkAfterIdle()
+        try await Task.sleep(for: .seconds(8))
+        #expect(await client.isConnected == answersPing)
+        #expect(gateway.methods.filter { $0 == "once" }.count == 1)
+        await client.disconnect()
+    }
+
     @Test func concurrentRequestsGetTheirOwnReplies() async throws {
         let (gateway, endpoint) = try await FakeGateway.start()
         defer { gateway.stop() }
@@ -72,6 +87,20 @@ struct GatewayClientTests {
         await #expect(throws: GatewayError.timedOut(method: "slow")) {
             try await client.request("slow", timeout: .milliseconds(200))
         }
+    }
+
+    @Test(arguments: [false, true])
+    func timedOutRequestProbesDeadSocket(answersPing: Bool) async throws {
+        let (gateway, endpoint) = try await FakeGateway.start(answersPing: answersPing) { _, _ in [] }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "t")
+        await client.connect()
+        await #expect(throws: GatewayError.timedOut(method: "slow")) {
+            try await client.request("slow", timeout: .milliseconds(200))
+        }
+        try await Task.sleep(for: .seconds(8))
+        #expect(await client.isConnected == answersPing)
+        await client.disconnect()
     }
 
     @Test func subscriberBeforeConnectSeesTheGreeting() async throws {
@@ -183,6 +212,19 @@ struct GatewayClientTests {
         await other.connect()
         await #expect(throws: GatewayError.unauthorized(gatewayUsesSignIn: false)) {
             try await other.request("profiles.list")
+        }
+    }
+
+    @Test func transientProxy503AfterWebSocket403IsConnectionLostNotUnauthorized() async throws {
+        let (endpoint, stop) = try await FakeGateway.refusing(status: 403, statusEndpointCode: 503)
+        defer { stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "demo")
+        await client.connect()
+        do {
+            _ = try await client.request("profiles.list")
+            Issue.record("Expected connectionLost")
+        } catch GatewayError.connectionLost {
+            // Expected: proxy/container outage on /api/status means WS 403 wasn't a confirmed token refusal.
         }
     }
 

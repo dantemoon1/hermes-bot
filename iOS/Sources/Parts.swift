@@ -2,7 +2,7 @@ import HermesBotUI
 import SwiftUI
 import UIKit
 
-/// A round control floating over the content, such as Search, New and Back.
+/// A round control floating over the content, as the reference's Search, New and Back.
 struct RoundButton: View {
     let symbol: String
     let label: String
@@ -32,7 +32,7 @@ struct RoundButton: View {
 
 extension EnvironmentValues {
     /// The round buttons and pills here are drawn as Liquid Glass: set by every bar of glass
-    /// (a chat's `ChatBar`, the lists' bar, details' bars and the
+    /// (a chat's `ChatBar`, as the reference has them, the lists' bar, details' bars and the
     /// wide sidebar's top).
     @Entry var glassControls = false
 }

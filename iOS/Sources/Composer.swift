@@ -4,14 +4,11 @@ import HermesKit
 import SwiftUI
 
 /// Where a message is typed, at the foot of the chat: a round plus for what to attach
-/// beside the box, and what is attached above the words.
+/// beside the box, as the reference has it (`062`), and what is attached above the words.
 struct Composer: View {
     let target: ChatTarget
     @Bindable var chat: ChatModel
     let roster: RosterModel
-    /// Where the top of a menu over the chat is, in the chat's pane, or nil with none open:
-    /// a page's line under one is not in sight.
-    var menuTop: (CGFloat?) -> Void = { _ in }
     @FocusState private var typing: Bool
     /// Shift-Return is adding a line.
     @State private var asksForLine = false
@@ -54,64 +51,58 @@ struct Composer: View {
         typing = true
     }
 
-    private var hasWords: Bool { !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var reference: (request: ChatRequest, body: String)? {
+        chat.draftReference(for: target)
+    }
+
+    private var hasWords: Bool { !(reference?.body ?? chat.draft).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// The plus is beside the box: not where the gateway takes no files, nor for an answer.
     private var showsPlus: Bool { !chat.cannotAttach && clarifying == nil }
 
     private var canSend: Bool {
         // Not while files are still being read, nor while approvals are being changed.
-        guard chat.filesBeingRead == 0, !chat.approvalsHeld else { return false }
+        if chat.checkingDevice || chat.pendingDevice != nil { return false }
+        if reference?.request.team != nil && chat.isWorking { return false }
+        guard chat.filesBeingRead == 0, !chat.approvalsHeld, reference == nil || hasWords else { return false }
         // Words can join an answer under way; what is attached needs a message of its own.
         return chat.isWorking ? chat.canAddToTurn && hasWords : chat.commandOpen == nil && (hasWords || !chat.attachments.isEmpty)
     }
 
+    private var canRecord: Bool {
+        chat.draft.isEmpty && chat.attachments.isEmpty && chat.filesBeingRead == 0 &&
+            !chat.isWorking && !chat.approvalsHeld && chat.commandOpen == nil &&
+            chat.confirming == nil && chat.questions.open.isEmpty && !chat.cannotSend
+    }
+
+    private func attachVoice(_ clip: VoiceClip) {
+        guard chat.canAttach else { return }
+        chat.attach([clip.url])
+        clip.keepWhileReading { [chat] in chat.filesBeingRead > 0 }
+    }
+
     var body: some View {
         let theme = Theme(scheme)
-        GlassEffectContainer(spacing: 8) {
-        HStack(alignment: .bottom, spacing: 8) {
-            if showsPlus {
-                AttachPlus(
-                    canAttach: chat.canAttach, expect: { chat.expect($0) },
-                    attach: { chat.attach($0, expected: $1, lost: $2) }, attachPicture: { chat.attach(picture: $0) })
+        // Keep the choices inside the bottom bar's hit area. A menu drawn
+        // above its bounds can be visible while taps go to the chat underneath.
+        VStack(spacing: 8) {
+            if let menu {
+                SlashMenu(commands: menu, isRegular: target.isRegular, choose: choose)
+                    .padding(.leading, showsPlus ? 56 : 0)
+            } else if !mentions.isEmpty {
+                MentionMenu(bots: mentions, roster: roster, choose: chooseMention)
+                    .padding(.leading, showsPlus ? 56 : 0)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                if !chat.attachments.isEmpty || chat.attachProblem != nil {
-                    attached(theme)
+            GlassEffectContainer(spacing: 8) {
+                VoiceComposer(voice: .draft(for: chat), key: target.key, roster: roster,
+                              available: { canRecord },
+                              // A transcript is always a message, even if it begins with a slash.
+                              typing: typing, send: { chat.send(to: target, through: roster, words: $0, onAccepted: $1) },
+                              keep: { chat.draft = $0 }, canAttach: chat.canAttach, attach: attachVoice) {
+                    ordinary(theme)
                 }
-                HStack(alignment: .bottom, spacing: 8) {
-                    TextField(clarifying != nil ? "Type your own answer" : "Ask \(target.speakerTitle)", text: $chat.draft, axis: .vertical)
-                        .lineLimit(1...6)
-                        .font(.system(size: 17))
-                        .foregroundStyle(.primary)
-                        .focused($typing)
-                        .returnSends(typing: $typing, asksForLine: $asksForLine) { if menu == nil, let bot = mentions.first { chooseMention(bot) } else { send() } }
-                        .disabled(clarifyAnswering)
-                        .padding(.leading, 18)
-                        .padding(.vertical, 12)
-                    button(theme)
-                }
+                .id(ObjectIdentifier(chat))
             }
-            .frame(minHeight: 48)
-            // Liquid Glass, with the plus beside it, as Messages has them; what is typed stays
-            // readable over whatever scrolls under it. Still to a touch: it is typed in.
-            .floating(in: RoundedRectangle(cornerRadius: 24, style: .continuous), theme: theme, glass: true, interactive: false)
-        }
-        }
-        // The slash menu and the bots to name float above the box, over the chat.
-        .overlay(alignment: .top) {
-            // A view even with no menu, so its going is measured too.
-            VStack(alignment: .leading, spacing: 0) {
-                if let menu {
-                    SlashMenu(commands: menu, isRegular: target.isRegular, choose: choose)
-                        .padding(.leading, showsPlus ? 56 : 0)
-                } else if !mentions.isEmpty {
-                    MentionMenu(bots: mentions, roster: roster, choose: chooseMention)
-                        .padding(.leading, showsPlus ? 56 : 0)
-                }
-            }
-            .onGeometryChange(for: CGFloat?.self) { $0.size.height > 0 ? $0.frame(in: .named(InlinePage.pane)).minY : nil } action: { menuTop($0) }
-            .alignmentGuide(.top) { $0[.bottom] + 8 }
         }
         .chatColumn()
         .padding(.top, 6)
@@ -132,6 +123,24 @@ struct Composer: View {
         }
         // Not from under search, which would be typed here instead.
         .onChange(of: chat.focusAsks) { if !isCovered { typing = true } }
+        .onChange(of: chat.isWorking) { _, working in
+            guard !working, typing, chat.draft.isEmpty, chat.attachments.isEmpty, !isCovered else { return }
+            // Make room for the decision only when this turn brought one.
+            for row in chat.transcript.reversed() {
+                if case .user = row { break }
+                if case .bot = row, chat.styled[row.id]?.contains(where: { $0.presentation?.isAction == true }) == true {
+                    typing = false
+                    break
+                }
+                #if DEBUG && targetEnvironment(simulator)
+                if case .activity(_, let tools) = row, tools.contains("review_flight"),
+                   WatchFixture(roster: roster, target: target)?.flightAgent == true {
+                    typing = false
+                    break
+                }
+                #endif
+            }
+        }
         .task { await roster.readCommands() }
     }
 
@@ -143,7 +152,10 @@ struct Composer: View {
         } else if let first = menu?.first {
             choose(first)
         } else if canSend {
-            chat.submit(to: target, through: roster)
+            let before = chat.companionNotes.count
+            chat.submitFromDevice(to: target, through: roster)
+            // Let the full map, chart or permission choices come into view.
+            if chat.companionNotes.count > before { typing = false }
         }
     }
 
@@ -167,6 +179,43 @@ struct Composer: View {
                 .disabled(true)
         } else if chat.canStop {
             round("stop.fill", "Stop", theme) { chat.stop(target) }
+        }
+    }
+
+    private func ordinary(_ theme: Theme) -> some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if showsPlus {
+                AttachPlus(
+                    canAttach: chat.canAttach, expect: { chat.expect($0) },
+                    attach: { chat.attach($0, expected: $1, lost: $2) }, attachPicture: { chat.attach(picture: $0) })
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if let reference, let bot = target.bot {
+                    RequestLabel(request: reference.request, title: reference.request.title(for: bot, in: roster), remove: {
+                        chat.draft = reference.request.removingTeam(from: reference.body)
+                    }).padding(.leading, 18).padding(.trailing, 2).padding(.top, 2)
+                }
+                if !chat.attachments.isEmpty || chat.attachProblem != nil {
+                    attached(theme)
+                }
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(clarifying != nil ? "Type your own answer" : "Ask \(target.speakerTitle)", text: chat.draftText(for: target), axis: .vertical)
+                        .lineLimit(1...6)
+                        .font(.system(size: 17))
+                        .foregroundStyle(.primary)
+                        .focused($typing)
+                        .returnSends(typing: $typing, asksForLine: $asksForLine) { if menu == nil, let bot = mentions.first { chooseMention(bot) } else { send() } }
+                        .disabled(clarifyAnswering)
+                        .padding(.leading, 18)
+                        .padding(.vertical, 12)
+                    if canRecord { VoiceMicrophone(theme: theme) }
+                    else { button(theme) }
+                }
+            }
+            .frame(minHeight: 48)
+            // Liquid Glass, with the plus beside it, as Messages has them; what is typed stays
+            // readable over whatever scrolls under it. Still to a touch: it is typed in.
+            .floating(in: RoundedRectangle(cornerRadius: 24, style: .continuous), theme: theme, glass: true, interactive: false)
         }
     }
 

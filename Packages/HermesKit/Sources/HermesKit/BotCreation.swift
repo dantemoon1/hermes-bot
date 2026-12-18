@@ -41,7 +41,10 @@ extension GatewayClient {
     /// `saveMeta`. Throws `GatewayError.rejected` if the gateway refuses, as it does when a
     /// bot of that id already exists.
     public func createBot(id: String) async throws {
-        _ = try await request("profiles.create", .object(["name": .string(id)]), timeout: .seconds(120))
+        let result = try await request("profiles.create", .object(["name": .string(id)]), timeout: .seconds(120))
+        guard result["ok"] != .bool(false), result["name"] == nil || result["name"] == .string(id) else {
+            throw GatewayError.unexpectedReply(method: "profiles.create")
+        }
     }
 
     /// The gateway answered that it did not keep what this app saves about a bot: said in a

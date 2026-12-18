@@ -36,6 +36,7 @@ struct InlinePage: View {
     }
     /// On screen, or near it. A page far up a long chat is not fetched until it is.
     @State private var isInSight = false
+    @State private var previewRevision = 0
     @State private var page: (source: String, files: PageFiles, rules: WKContentRuleList, store: WKWebsiteDataStore)?
     /// It could not be shown as a page, and is a file like any other from then on,
     /// with why said on it.
@@ -59,6 +60,7 @@ struct InlinePage: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.chatClear) private var chatClear
     @Environment(\.isCovered) private var isCovered
+    @Environment(\.spacesPresented) private var spacesPresented
 
     /// The page has been laid out, and where its line is, or will be, is in the part of the
     /// chat nothing floats over, with no panel over the window. Only then may the page send,
@@ -87,7 +89,9 @@ struct InlinePage: View {
                                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(theme.bubbleEdge))
                                 .accessibilityLabel("Loading page, \(ReplyFormat.name(of: path))")
                         }
-                        if let page {
+                        // A covered WebKit layer can stay blank after the Space closes.
+                        // Keep the measured slot and source but release its renderer.
+                        if let page, !spacesPresented || target.bot == nil {
                             PageFrame(html: PageFrame.document(page.source, scheme: scheme), files: page.files, rules: page.rules, store: page.store, sends: sends, lineInSight: lineInSight, heldAt: chat?.holdsPages == true ? (height ?? 120) : nil) { news in
                                 switch news {
                                 // Held while a page's message is on its way, so no page can move
@@ -98,6 +102,9 @@ struct InlinePage: View {
                                 case .ended: if chat?.holdsPages == true { heldCard = true } else { showsCard = true }
                                 }
                             }
+                            // Renew the renderer from its in-memory source after a native
+                            // bookmark action. WebKit can otherwise leave a blank layer.
+                            .id(previewRevision)
                             // Not seen until it has said how tall it is.
                             .opacity(height == nil ? 0 : 1)
                         }
@@ -111,6 +118,9 @@ struct InlinePage: View {
                     }
                 }
                 .padding(.top, 2)
+            }
+            if isSettled, let bot = target.bot, let chat, !isGone {
+                KeepInSpaces(roster: roster, bot: bot, chat: chat, path: path) { previewRevision += 1 }
             }
             // Under the page, or under the card it became: what was sent stays in sight.
             if let line = chat?.pageLines[key] {
@@ -203,7 +213,7 @@ struct InlinePage: View {
                 }
                 // Scripts and stylesheets it names beside it, put in its place.
                 // Past what was kept too, for a page shown afresh after the bot may have
-                // written the files beside it again.
+                // written the files beside it again (Codex, PR 36).
                 let files = try await PageFiles.fetch(for: source, at: path, from: target, roster: roster, within: scope, reading: wanted)
                 guard !Task.isCancelled else { return }
                 page = (source, files, rules, store)
@@ -295,6 +305,8 @@ struct PageFrame: NSViewRepresentable {
     /// The height the frame is held at while heights are held, which may be less than the
     /// page asked for: then it scrolls itself.
     var heldAt: CGFloat?
+    /// A Space can report layout, but can neither send nor open links.
+    var space: SpaceCapture?
     let tell: (News) -> Void
 
     typealias Sends = PageKeeper.Sends
@@ -331,7 +343,7 @@ struct PageFrame: NSViewRepresentable {
         return view
     }
 
-    func makeCoordinator() -> Keeper { Keeper() }
+    func makeCoordinator() -> Keeper { Keeper(isSpace: space != nil) }
 
     func makeNSView(context: Context) -> PageView {
         let view = Self.makeView(rules: rules, store: store, keeper: context.coordinator)
@@ -341,7 +353,8 @@ struct PageFrame: NSViewRepresentable {
 
     func updateNSView(_ view: PageView, context: Context) {
         context.coordinator.tell = tell
-        context.coordinator.sends = sends
+        space?.view = view
+        context.coordinator.sends = context.coordinator.supportsChat ? sends : nil
         context.coordinator.lineInSight = lineInSight
         context.coordinator.heldAt = heldAt
         context.coordinator.view = view
@@ -360,9 +373,13 @@ struct PageFrame: NSViewRepresentable {
     /// only in a window showing, in front, in an app in front.
     @MainActor
     final class Keeper: PageKeeper {
-        override init() {
+        private let isSpace: Bool
+        override var supportsChat: Bool { !isSpace }
+
+        init(isSpace: Bool = false) {
+            self.isSpace = isSpace
             super.init()
-            opens = { NSWorkspace.shared.open($0) }
+            if !isSpace { opens = { NSWorkspace.shared.open($0) } }
         }
 
         override func windowShows() -> Bool {

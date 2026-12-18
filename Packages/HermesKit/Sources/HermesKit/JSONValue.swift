@@ -51,6 +51,16 @@ public enum JSONValue: Sendable, Equatable, Codable {
         if case .number(let value) = self { value } else { nil }
     }
 
+    public var intValue: Int? {
+        guard case .number(let value) = self, value.isFinite, value.rounded() == value,
+              value >= Double(Int.min), value < Double(Int.max) else { return nil }
+        return Int(value)
+    }
+
+    public var boolValue: Bool? {
+        if case .bool(let value) = self { value } else { nil }
+    }
+
     /// Decodes this value into a typed model.
     public func decode<T: Decodable>(_ type: T.Type) throws -> T {
         try JSONDecoder().decode(type, from: JSONEncoder().encode(self))

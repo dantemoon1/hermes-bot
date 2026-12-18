@@ -199,7 +199,7 @@ struct DetailsPanel: View {
                 card(theme) {
                     WhenHovered { isHovered in
                     Button {
-                        // The question goes in the composer, to send or
+                        // As the reference does: the question goes in the composer, to send or
                         // change. Words already there are the person's and stay.
                         roster.chat(for: bot).suggest("What's a routine and how do I set one up?")
                     } label: {

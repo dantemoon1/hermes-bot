@@ -9,7 +9,7 @@ let package = Package(
         .package(path: "../Packages/HermesKit"),
         .package(path: "../Packages/HermesBotUI"),
         .package(path: "../Packages/HermesBotCore"),
-        // Installs updates. An exact version, chosen when it was a month old.
+        // Installs updates (issue 44). An exact version, chosen when it was a month old.
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],
     targets: [

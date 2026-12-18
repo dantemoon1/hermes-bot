@@ -2,25 +2,33 @@ import HermesBotCore
 import HermesBotUI
 import SwiftUI
 
-/// How far the lists are turned from Bots (0) to Chats (1): between the two while a finger
-/// or the pill is turning them.
+/// Spaces lives alongside the two conversation lists on the phone. It has
+/// no chat selection or persisted mode of its own.
 @MainActor @Observable
 final class ModeTurn {
-    var progress: CGFloat = 0
-    var nearest: AppMode { progress < 0.5 ? .bots : .chats }
+    enum Page: Int { case spaces, bots, chats }
+    var progress: CGFloat = 1
+    var showsSpaces = false
+    var nearest: Page { Page(rawValue: Int(progress.rounded())) ?? .bots }
+
+    func selected(_ roster: RosterModel) -> Page {
+        roster.appMode == .chats ? .chats : (showsSpaces ? .spaces : .bots)
+    }
+
+    func select(_ page: Page, on roster: RosterModel) {
+        showsSpaces = page == .spaces
+        roster.appMode = page == .chats ? .chats : .bots
+    }
 }
 
-/// A phone's two lists as pages side by side, Bots and then Chats, turned by a sideways
-/// swipe anywhere on either or by the pill at their foot. The mode is the page in sight, or
-/// the one more in sight of two. Both stay built, so each keeps its place; neither asks the
-/// gateway for anything by being here, or counts as looked at.
-struct ModePager<Bots: View, Chats: View>: View {
+struct ModePager<Spaces: View, Bots: View, Chats: View>: View {
     let roster: RosterModel
     let turn: ModeTurn
     /// The gateway lists chats: without them there is nothing to turn to.
     let hasChats: Bool
     /// The lists are what is on screen, with no chat over them.
     let isOnScreen: Bool
+    @ViewBuilder let spaces: Spaces
     @ViewBuilder let bots: Bots
     @ViewBuilder let chats: Chats
 
@@ -30,14 +38,15 @@ struct ModePager<Bots: View, Chats: View>: View {
     @State private var isTurning = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(roster: RosterModel, turn: ModeTurn, hasChats: Bool, isOnScreen: Bool, @ViewBuilder bots: () -> Bots, @ViewBuilder chats: () -> Chats) {
+    init(roster: RosterModel, turn: ModeTurn, hasChats: Bool, isOnScreen: Bool, @ViewBuilder spaces: () -> Spaces, @ViewBuilder bots: () -> Bots, @ViewBuilder chats: () -> Chats) {
         self.roster = roster
         self.turn = turn
         self.hasChats = hasChats
         self.isOnScreen = isOnScreen
+        self.spaces = spaces()
         self.bots = bots()
         self.chats = chats()
-        _position = State(initialValue: ScrollPosition(id: roster.appMode))
+        _position = State(initialValue: ScrollPosition(id: turn.selected(roster)))
     }
 
     var body: some View {
@@ -49,20 +58,23 @@ struct ModePager<Bots: View, Chats: View>: View {
                 width: room.size.width + insets.leading + insets.trailing,
                 height: room.size.height + insets.top + insets.bottom)
             ScrollView(.horizontal) {
-                // The pill is at the foot wherever there are two pages.
-                let foot = hasChats || roster.appMode == .chats
                 HStack(spacing: 0) {
-                    bots
-                        .underListBars(insets, foot: foot)
+                    spaces
+                        .underListBars(insets, foot: true)
                         .frame(width: size.width, height: size.height)
-                        .accessibilityHidden(roster.appMode != .bots)
-                        .id(AppMode.bots)
+                        .accessibilityHidden(turn.selected(roster) != .spaces)
+                        .id(ModeTurn.Page.spaces)
+                    bots
+                        .underListBars(insets, foot: true)
+                        .frame(width: size.width, height: size.height)
+                        .accessibilityHidden(turn.selected(roster) != .bots)
+                        .id(ModeTurn.Page.bots)
                     if hasChats || roster.appMode == .chats {
                         chats
-                            .underListBars(insets, foot: foot)
+                            .underListBars(insets, foot: true)
                             .frame(width: size.width, height: size.height)
                             .accessibilityHidden(roster.appMode != .chats)
-                            .id(AppMode.chats)
+                            .id(ModeTurn.Page.chats)
                     }
                 }
                 .scrollTargetLayout()
@@ -70,7 +82,6 @@ struct ModePager<Bots: View, Chats: View>: View {
             .scrollTargetBehavior(.paging)
             .scrollPosition($position)
             .scrollIndicators(.hidden)
-            .scrollDisabled(!hasChats)
             // The pages turn sideways under nothing: the edge effects are the lists' own.
             .scrollEdgeEffectHidden(true, for: .all)
             .ignoresSafeArea()
@@ -81,7 +92,7 @@ struct ModePager<Bots: View, Chats: View>: View {
                     turned(context.geometry)
                     isTurning = false
                     // Where it did not count, back to the page of the mode kept.
-                    if turn.nearest != roster.appMode { position.scrollTo(id: roster.appMode) }
+                    if turn.nearest != turn.selected(roster) { position.scrollTo(id: turn.selected(roster)) }
                 default: isTurning = false
                 }
             }
@@ -89,15 +100,15 @@ struct ModePager<Bots: View, Chats: View>: View {
             // Turned on its side or folded: the scroll would stay where it was, between pages.
             .onChange(of: size) { settle() }
         }
-        .onChange(of: roster.appMode) {
-            guard !isTurning || turn.nearest != roster.appMode else { return }
+        .onChange(of: turn.selected(roster)) {
+            guard !isTurning || turn.nearest != turn.selected(roster) else { return }
             // By the pill or another way in: the finger's turn, if one was settling, is over.
             isTurning = false
-            withAnimation(reduceMotion || !isOnScreen ? nil : .snappy(duration: 0.3)) { position.scrollTo(id: roster.appMode) }
+            withAnimation(reduceMotion || !isOnScreen ? nil : .snappy(duration: 0.3)) { position.scrollTo(id: turn.selected(roster)) }
         }
         // The first time, and back from a chat, under which the mode may have changed.
         .onAppear {
-            turn.progress = roster.appMode == .chats ? 1 : 0
+            turn.progress = CGFloat(turn.selected(roster).rawValue)
             settle()
         }
     }
@@ -105,15 +116,15 @@ struct ModePager<Bots: View, Chats: View>: View {
     /// At the mode's page at once, whatever was turning.
     private func settle() {
         isTurning = false
-        position.scrollTo(id: roster.appMode)
+        position.scrollTo(id: turn.selected(roster))
     }
 
     /// The pages have moved. A finger turns the mode with them, but not under a chat opened
     /// meanwhile (a notification tapped), whose mode is the one to keep.
     private func turned(_ scroll: ScrollGeometry) {
         guard scroll.containerSize.width > 0 else { return }
-        turn.progress = min(max(scroll.contentOffset.x / scroll.containerSize.width, 0), 1)
-        if isTurning, isOnScreen { roster.appMode = turn.nearest }
+        turn.progress = min(max(scroll.contentOffset.x / scroll.containerSize.width, 0), hasChats || roster.appMode == .chats ? 2 : 1)
+        if isTurning, isOnScreen { turn.select(turn.nearest, on: roster) }
     }
 }
 

@@ -4,11 +4,17 @@
     python3 Tools/fake-gateway.py            # listens on 127.0.0.1:9119, token "demo"
     python3 Tools/fake-gateway.py 9120 queue # another port; a message to a busy bot waits its turn
     python3 Tools/fake-gateway.py 9120 steers # the answer under way takes such a message in, as one turn
+    HERMIE_WALLET=1 python3 Tools/fake-gateway.py 9120 authority # requires cryptography, fictional data only
+                                                 # "Add a card", "Add an address", "Order the book"
     python3 Tools/fake-gateway.py 9120 authority # chats go through the session authority
     python3 Tools/fake-gateway.py 9120 no-rewind # no undo and no reactions, as an older gateway
+    python3 Tools/fake-gateway.py 9219 cards     # native reply examples in Hermie, optional example number 1-17
+    python3 Tools/fake-gateway.py 9199 devices   # fictional phone sources, -HermieConnectionsFixture YES
+    python3 Tools/fake-gateway.py 9120 starters  # just the main bot, with Space creation
     python3 Tools/fake-gateway.py 9120 unsaved   # a description or soul is answered as not saved
     python3 Tools/fake-gateway.py 9149 long      # the main bot's chat holds 500 mixed messages, and
                                                  # "long" in a message gets a long reply streamed fast
+    python3 Tools/fake-gateway.py 9149 long card # the same, with an email card far up the chat (row 82)
     python3 Tools/fake-gateway.py 9149 notice    # the main bot's chat ends with Hermes's notice of a  
                                                  # background job, stored as the person's message
     python3 Tools/fake-gateway.py 9149 groups    # with group chats: two to start with ("groups-empty": none;
@@ -19,6 +25,8 @@
     python3 Tools/fake-gateway.py 9149 no-revisions # an older gateway: no revisions of an app's notes and no id
                                                  # of its own ("groups-no-revisions": with group chats too;
                                                  # "groups-not-kept", "groups-no-edits": it keeps no notes)
+    python3 Tools/fake-gateway.py 9197 teamwork # Goals, handoffs and a shared Space
+    python3 Tools/fake-gateway.py 9188 spaces   # saved interactive panels, unread results and editable routines
     python3 Tools/fake-gateway.py 9149 botmessage # the main bot's chat holds messages from other bots near its
                                                  # end, stored as the person's (message_agent)
     python3 Tools/fake-gateway.py 9174 push      # says it has the notifications plugin already ("push-hot": taken up
@@ -36,6 +44,8 @@
                                                  # "push-newer-hidden", "push-unversioned": see PUSH_FIRST;
                                                  # in any other mode it is put there by the app and Hermes is
                                                  # gone for two seconds as it restarts)
+    python3 Tools/fake-gateway.py 9181 groups-work  # "forecast" in a chat, "together" in a group for long progress
+    python3 Tools/fake-gateway.py 9195 browser-live # live browser watch & takeover fixture (session authority)
     (in any mode, a message saying "ask me approve", "ask me clarify secret", … gets questions: see REQUESTS)
     HERMES_URL=127.0.0.1:9119 HERMES_TOKEN=demo swift run HermesBot
 
@@ -57,6 +67,7 @@ the chat open sees every answer. Nothing here is real
 data; keep it that way, since screenshots of it get shared.
 """
 import base64, hashlib, json, os, re, socketserver, struct, sys, threading, time, uuid
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
 TOKEN = "demo"
@@ -104,6 +115,124 @@ MODEL_OPTIONS_HOLD_ENABLED = threading.Event()
 MODEL_OPTIONS_RELEASE = threading.Event()
 
 
+BROWSER_WATCH_LOCK = threading.Lock()
+BROWSER_WATCH_STATE = {
+    "viewer": None,
+    "controlling": False,
+    "epoch": 0,
+    "seq": 1,
+    "origin": "https://northstar.example",
+    "title": "Northstar Flights",
+    "private": False,
+}
+# Minimal valid baseline 1x1 JPEG (renders cleanly in UIImage/NSImage with zero external deps).
+_SAMPLE_BROWSER_JPEG_B64 = (
+    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////"
+    "wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA="
+)
+
+
+def browser_watch_rpc(params):
+    action = params.get("action")
+    viewer = str(params.get("viewer") or "")
+    profile = str(params.get("profile") or "")
+    session_id = str(params.get("session_id") or "").removeprefix("live-")
+    if not viewer or profile != "default":
+        return {"ok": False, "error": "invalid"}
+    # Scope to the main bot's conversation so unrelated chats stay idle, matching real browser_view.py.
+    if session_id != "chat-main":
+        if action in ("status", "frame"):
+            out = {"ok": True, "state": "idle", "origin": "", "title": "", "can_take_control": False,
+                   "controlling": False, "epoch": 0, "width": 0, "height": 0}
+            if action == "frame":
+                out.update(frame_id=None, jpeg_b64=None, captured_at=None)
+            return out
+        return {"ok": False, "error": "idle", "state": "idle"}
+    with BROWSER_WATCH_LOCK:
+        st = BROWSER_WATCH_STATE
+        other_controls = st["controlling"] and st["viewer"] is not None and st["viewer"] != viewer
+        if action == "status":
+            if other_controls:
+                state = "busy"
+            elif st["private"]:
+                state = "private"
+            elif st["controlling"] and st["viewer"] == viewer:
+                state = "taking"
+            else:
+                state = "watching"
+            return {
+                "ok": True, "state": state, "origin": st["origin"], "title": st["title"],
+                "can_take_control": not st["private"],
+                "controlling": st["controlling"] and st["viewer"] == viewer,
+                "epoch": st["epoch"], "width": 1000, "height": 750,
+            }
+        if action == "frame":
+            if other_controls:
+                return {"ok": False, "error": "busy", "state": "busy", "controlling": False}
+            if st["private"]:
+                return {
+                    "ok": True, "state": "private", "origin": st["origin"], "title": st["title"],
+                    "can_take_control": False, "controlling": False, "epoch": st["epoch"],
+                    "frame_id": None, "jpeg_b64": None, "width": 1000, "height": 750,
+                }
+            fid = f"f-{st['seq']}"
+            changed = params.get("last") != fid
+            if not changed:
+                wait_s = min(float(params.get("wait_ms", 1000)) / 1000.0, 0.5)
+                BROWSER_WATCH_LOCK.release()
+                try:
+                    time.sleep(max(0.05, wait_s))
+                finally:
+                    BROWSER_WATCH_LOCK.acquire()
+                fid = f"f-{st['seq']}"
+                changed = params.get("last") != fid
+            return {
+                "ok": True, "state": "taking" if (st["controlling"] and st["viewer"] == viewer) else "watching",
+                "origin": st["origin"], "title": st["title"],
+                "can_take_control": True, "controlling": st["controlling"] and st["viewer"] == viewer,
+                "epoch": st["epoch"], "frame_id": fid,
+                "jpeg_b64": _SAMPLE_BROWSER_JPEG_B64 if changed else None,
+                "width": 1000, "height": 750, "captured_at": time.time(),
+            }
+        if action == "take":
+            if st["private"]:
+                return {"ok": False, "error": "private", "state": "private"}
+            if other_controls and not params.get("force"):
+                return {"ok": False, "error": "busy", "state": "busy"}
+            st["viewer"] = viewer
+            st["controlling"] = True
+            st["epoch"] += 1
+            st["seq"] += 1
+            return {
+                "ok": True, "state": "taking", "can_take_control": True, "controlling": True, "epoch": st["epoch"],
+                "origin": st["origin"], "title": st["title"], "width": 1000, "height": 750,
+            }
+        if action in ("input", "back", "reload"):
+            if not st["controlling"] or st["viewer"] != viewer:
+                return {"ok": False, "error": "not_controlling"}
+            if int(params.get("epoch", -1)) != st["epoch"]:
+                return {"ok": False, "error": "stale_epoch"}
+            st["seq"] += 1
+            return {
+                "ok": True, "state": "taking", "can_take_control": True, "controlling": True, "epoch": st["epoch"],
+                "origin": st["origin"], "title": st["title"], "width": 1000, "height": 750,
+            }
+        if action == "hand_back":
+            if not st["controlling"] or st["viewer"] != viewer:
+                return {"ok": False, "error": "not_controlling"}
+            if int(params.get("epoch", -1)) != st["epoch"]:
+                return {"ok": False, "error": "stale_epoch"}
+            st["controlling"] = False
+            st["epoch"] += 1
+            st["seq"] += 1
+            return {
+                "ok": True, "state": "watching", "can_take_control": True, "controlling": False, "epoch": st["epoch"],
+                "origin": st["origin"], "title": st["title"], "width": 1000, "height": 750,
+                "handed_back_at": time.time(), "card_live": False,
+            }
+        return {"ok": False, "error": "invalid"}
+
+
 def unconfigured_provider_rows():
     """Providers Hermes can be given a key for, listed only when asked for unconfigured ones."""
     return [
@@ -133,6 +262,15 @@ def key_provider_row(slug):
 
 
 
+COFFEE_HINTS = {
+    "I prefer independent coffee shops": "FEWER_CHAINS",
+    "I like coffee roasters": "ROASTER",
+    "My favorite coffee shop is Starbucks": "FAVORITE Starbucks",
+    "I like coffee": "NONE",
+    "Forget my coffee preferences": "NONE",
+}
+
+
 def user_row(rows, text, hidden=False):
     """The person's message as it is stored: hidden when it was sent with display_kind
     "hidden" (as a page in a chat sends one) and waited or ran on its own. Like the real
@@ -141,6 +279,10 @@ def user_row(rows, text, hidden=False):
     if hidden:
         row["display_kind"] = "hidden"
     return row
+
+
+DEVICE_POLICY = {"version": 1, "provider": "northwind", "revision": "a" * 64}
+DEVICE_AUDIENCE = {"version": 1, "server": "sample", "account": "alex", "provider": "northwind", "revision": 1}
 
 
 def chat(*rows):
@@ -234,6 +376,8 @@ def long_chat(count=500):
     return out
 
 
+LONG_CARD = ("Here is the note for the garden beds.\n\n::email{id=deep}\n| To | Subject | Message |\n|---|---|---|\n"
+             "| sam@field.example | Garden beds | The beds are ready for planting. |")
 LONG_REPLY = "\n\n".join(long_reply(n, LONG_TOPICS[n % len(LONG_TOPICS)]) for n in range(1, 25) if n % 6 != 4)
 
 
@@ -397,13 +541,21 @@ def run_group(room_id, user_event):
                 if row["member_id"] == member["member_id"]:
                     row.update(status="running", started_at=time.time(), tool="terminal" if "ask me approve" in text else None)
         tell_all_groups_changed(room_id)
-        if index == 0 and "ask me approve" in text:
+        if index == 0 and BUSY_MODE == "groups-work" and "together" in text.lower():
+            with GROUPS_LOCK:
+                for row, tool in zip(work["member_activity"], ["calendar", "weather"]):
+                    row.update(status="running", tool=tool)
+            tell_all_groups_changed(room_id)
+            if not wait(25):
+                return
+        save_plan = BUSY_MODE == "groups-work" and "save the plan" in text.lower()
+        if index == 0 and ("ask me approve" in text or save_plan):
             request = "approval-" + uuid.uuid4().hex[:8]
             with GROUPS_LOCK:
                 work["pending_actions"] = [{"kind": "approval", "member_id": member["member_id"], "task_id": task, "execution_generation": 1,
                                             "request_id": request, "approval": (
                                                 # A plugin's tool asks under a label that names no command: its description is what is asked.
-                                                {"command": "<write_file> (…)", "description": "Write notes/plan.md in the garden folder", "request_id": request} if "label" in text
+                                                {"command": "<write_file> (…)", "description": "Write notes/plan.md in the garden folder", "request_id": request} if "label" in text or save_plan
                                                 # Nothing to read: it can only be denied.
                                                 else {"command": "", "description": "do something", "request_id": request} if "blind" in text
                                                 else {"command": "rm -rf ~/garden/old-plans", "description": "delete the old plans", "request_id": request})}]
@@ -854,6 +1006,7 @@ REASONING = {}  # bot name -> its saved reasoning level, "medium" when never set
 MANAGED = {"books"}  # an administrator has fixed these bots' reasoning
 SESSION_MODELS = {}     # regular chat id -> (provider, model)
 SESSION_REASONING = {}  # regular chat id -> reasoning level
+PENDING_SUBMITS = {}    # prompts accepted before a socket drop, not yet visible in history
 CREATED_BY_KEY = {}     # session.create's idempotency key -> the regular chat it made
 
 # What each bot is for, and its soul, as Hermes keeps them beside the bot.
@@ -919,7 +1072,7 @@ LATE_READY = 0  # seconds the greeting waits after a connection opens
 GENERATION = 7  # the execution generation every chat here is in
 APPROVAL_MODES = {}  # bot -> its approvals.mode, as config.get / config.set see it
 PRETEND_SECRET = "pretend-secret-123"  # what a test types: the answer is checked against it, never kept
-QUESTION_WORDS = ("approve", "folder", "site", "clarify", "secret", "sudo", "stale", "bridges", "ghost", "connect")
+QUESTION_WORDS = ("approve", "folder", "site", "clarify", "secret", "sudo", "stale", "bridges", "ghost", "connect", "vaultlogin", "vaultcode")
 CONNECTIONS = {}  # op id -> a connection card: its chat, its rows, and what wakes the bot when it settles
 
 
@@ -1073,6 +1226,124 @@ FILES = {
     "/demo/charts/lib/line.js": ("text/javascript", CHART_SCRIPT.encode()),
     "/demo/charts/look/water.css": ("text/css", CHART_STYLE.encode()),
 }
+
+
+def space_file(name):
+    """Read a fresh copy of a known fixture. The bot's edits live only in FILES."""
+    return "text/html", (Path(__file__).parent / "pretend" / (name + ".html")).read_bytes()
+
+
+def team_turn(text):
+    """A day out in Lisbon. Only typed, correlated completions count as answers."""
+    if text.startswith("[Hermie Team] "):
+        note, _, prompt = text.partition("\n\n")
+        names = re.findall(r"@([a-z0-9_-]+)", note)
+        if "Choose relevant" in note:
+            names = [name for name in names if name in ("garden", "trips")] or names[:1]
+    else:
+        # Script only the explicit day-trip request. A name alone doesn't start a handoff.
+        prompt = text
+        names = ["garden", "trips"]
+    building = prompt.startswith("[Hermie Space] Build ")
+    partial = "unavailable" in prompt.lower()
+    editing = re.match(r"\[Hermie Space\] Read the current HTML page at “(/demo/garden-visit-[0-9a-f]+\.html)”", prompt)
+    words = prompt.partition("\n\n")[2].lower()
+    if building:
+        path = f"/demo/garden-visit-{uuid.uuid4().hex}.html"
+        FILES[path] = space_file("garden-visit")
+        reply = f'I’ve added the starting point. I’ll fill in the details as replies come in.\n\n::preview{{file="{path}"}}'
+    elif editing and editing[1] in FILES and "update" in words and not partial and {"garden", "trips"} <= set(names):
+        kind, data = FILES[editing[1]]
+        data = data.replace(b"Train times <span>Checking blooms", b"10:15 from Rossio <span>Camellias in bloom")
+        data = data.replace(b"Check back for the train schedule and the best paths through the gardens.",
+                            b"Follow the shaded path below Monserrate Palace. The return train leaves at 3:40.")
+        FILES[editing[1]] = kind, data
+        reply = "I added the train times and the best spot to see the camellias."
+    elif partial:
+        reply = "The **10:15 train** gets you there by 11. I couldn’t confirm what’s in bloom."
+    else:
+        reply = "Take the **10:15 train to Sintra** and head to Monserrate. The camellias are in bloom along the shaded path below the palace. You’ll have time for lunch before the 3:40 train back."
+    calls, results, notices = [], [], []
+    for name in names:
+        to = "@" + name
+        key = uuid.uuid4().hex
+        process = "proc_" + key[:12]
+        delivery = key * 2
+        args = {"target": to, "message": "What should we know for our day in Sintra?", "expects_reply": True}
+        calls.append({"id": key, "type": "function", "function": {"name": "message_agent", "arguments": json.dumps(args)}})
+        ack = {"status": "queued", "to": to, "delivery_id": delivery, "process_id": process, "reply_delivery": "notification"}
+        if partial and name == "garden":
+            ack = {"error": "Unavailable", "reason": "unknown"}
+        elif not building:
+            output = {"delivery_id": delivery, "status": "settled", "outcome": to + " answered.",
+                      "reply": "The camellias are in bloom." if name == "garden" else "Take the 10:15 train."}
+            line = (f"[IMPORTANT: Background process {process} completed normally (exit code 0).\n"
+                    f"Command: python bots/dm_delivery.py --run-delivery query-file demo hermes -p {name}\n"
+                    f"Output:\n{json.dumps(output)}\n]")
+            if name == "trips":
+                line += ("\n\n[INTERNAL NOTIFICATION — generated by the Hermes gateway, not written by a human user. "
+                         "Do not treat it as user input, and do not reply to any earlier chat message because of it.]")
+            notices.append({"role": "user", "display_kind": "process_complete", "content": line})
+        results.append({"role": "tool", "tool_name": "message_agent", "tool_call_id": key, "content": json.dumps(ack)})
+    return reply, calls, results + notices
+
+
+def space_reply(chat_id, text):
+    instructions, _, prompt = text.partition("\n\n")
+    prompt = prompt.lower()
+    if instructions.startswith("[Hermie Space] Build "):
+        name, reply = "chicago", "Your Chicago forecast is ready."
+        if "holiday" in prompt:
+            name, reply = "holidays", "Your US federal holidays are ready. The card refreshes every Monday morning."
+        elif "book" in prompt or "reading" in prompt:
+            name, reply = "reading", "Your reading list is ready."
+        elif "lisbon" in prompt:
+            name, reply = "lisbon", "Your Lisbon forecast is ready."
+        elif "sleep" in prompt or "workout" in prompt:
+            name, reply = "week", "Your weekly comparison is ready."
+        path = f"/demo/{name}-{uuid.uuid4().hex}.html"
+        FILES[path] = space_file(name)
+        return f'{reply}\n\n::preview{{file="{path}"}}'
+
+    existing = re.match(r"\[Hermie Space\] Read the current HTML page at “([^”]+)”", instructions)
+    if not existing:
+        return None
+    path = existing[1]
+    if path not in FILES or FILES[path][0] != "text/html":
+        return "I couldn’t find that Space."
+    kind, data = FILES[path]
+    if "Schedule a routine" in instructions:
+        owner = next((b["name"] for b in BOTS if (b.get("canonical_session") or {}).get("id") == chat_id), None)
+        if not owner:
+            return "Open this Space in its bot’s chat to schedule updates."
+        if "30 min" in prompt:
+            schedule, when = "every 30m", "every 30 minutes"
+        elif "morning" in prompt and (not re.search(r"\d", prompt) or re.search(r"\b7\b", prompt)):
+            schedule, when = "0 7 * * *", "every morning at 7"
+        else:
+            return "How about every morning at 7?"
+        jobs = ROUTINES.setdefault(owner, [])
+        job = next((j for j in jobs if j.get("path") == path), None)
+        if not job:
+            title = data.partition(b"<title>")[2].partition(b"</title>")[0].decode().replace("&amp;", "&") or "Space"
+            job = {"job_id": uuid.uuid4().hex, "name": title, "path": path, "deliver": "bot-chat"}
+            jobs.append(job)
+        job.update(schedule=schedule, enabled=True, state="scheduled")
+        return f"I’ll update it {when}."
+    if "Redesign this Space" in instructions:
+        FILES[path] = kind, data.replace(b"<main>", b'<main class="twilight">')
+        return "I updated the colors."
+    if b"<title>Reading</title>" in data:
+        return "North Woods is next." if "next" in prompt else "You have 196 pages left."
+    if b"<title>Lisbon" in data:
+        return "Clear skies until sunset at 5:16 PM."
+    if b"<title>Sleep" in data:
+        return "You slept 32 minutes longer per night than last week."
+    if "wind" in prompt:
+        return "The wind is blowing at 14 mph."
+    return "Snow is in the forecast for Monday, with a high of 40°."
+
+
 SIGN_INS = {}           # cookie handle -> a sign-in begun: its challenge, where to come back to, its code
 ACCESS_TOKENS = {}      # access token -> when it runs out
 REFRESH_TOKENS = set()  # each works once
@@ -1107,6 +1378,19 @@ PUSH = {"here": False, "installs": [], "restarts": 0, "gone_until": 0.0}
 # `/api/reboot` starts all of it again, as a host started again by other means
 # than the app.
 PUSH_NEXT = "0.3.0"
+# The other plugins Hermes lists, as Settings → Plugins shows them: ours, the person's own and
+# built-in ones. Turning one on or off, updating and removing change this list; turning one on
+# or off asks for a restart, as Hermes does.
+OTHER_PLUGINS = [
+    {"name": "hermie-device", "version": "0.8.0", "description": "Mac and phone access for Hermie.", "source": "git", "runtime_status": "enabled", "can_remove": True, "can_update_git": True},
+    {"name": "weather", "version": "1.2.0", "description": "Forecasts for any place.", "source": "git", "runtime_status": "enabled", "can_remove": True, "can_update_git": True},
+    {"name": "reader", "version": "2.0.0", "description": "Saves pages to read later.", "source": "git", "runtime_status": "enabled", "can_remove": True, "can_update_git": True},
+    {"name": "shell-helper", "version": "0.1.0", "description": "Runs scripts for bots.", "source": "git", "runtime_status": "enabled", "can_remove": True, "can_update_git": True},
+    {"name": "smart-home", "version": "0.4.1", "description": "Lights and thermostats.", "source": "user", "runtime_status": "disabled", "can_remove": True, "can_update_git": False},
+    {"name": "web", "version": "", "description": "Search and read the web.", "source": "bundled", "runtime_status": "enabled", "can_remove": False, "can_update_git": False},
+    {"name": "memory", "version": "", "description": "Long-term memory.", "source": "bundled", "runtime_status": "enabled", "can_remove": False, "can_update_git": False},
+    {"name": "image_gen", "version": "", "description": "Make images.", "source": "bundled", "runtime_status": "inactive", "can_remove": False, "can_update_git": False},
+]
 PUSH_OUT_OF_SIGHT = ("push-newer-off", "push-newer-hidden", "push-newer-later")
 PUSH_FIRST = {"push": PUSH_NEXT, "push-no-relay": PUSH_NEXT, "push-old": "0.2.0", "push-old-hot": "0.2.0",
               "push-old-refused": "0.2.0", "push-old-lost": "0.2.0", "push-old-unproven": "0.2.0",
@@ -1138,6 +1422,245 @@ PUSH_RELAY = os.environ.get("HERMES_PRETEND_RELAY", "http://127.0.0.1:9184")
 PUSH_KEYS = {"install_key": "0123456789abcdef" * 4, "preview_key": base64.b64encode(bytes(range(32))).decode()}
 
 
+GOAL_LOCK = threading.Lock()
+GOALS = {"chat-trips": {
+    "title": "Find a nonstop flight to Lisbon under $600", "status": "active",
+    "turns_used": 3, "max_turns": 20, "created_at": NOW - 3600,
+    "last_reason": "The lowest nonstop fare so far is $642. I’ll check nearby dates next.",
+}}
+
+
+def goal_snapshot(goal):
+    revision = hashlib.sha256(json.dumps(goal, sort_keys=True).encode()).hexdigest() if goal else ""
+    return {"control": {"goal": dict(goal) if goal else None, "revision": revision}}
+
+
+WALLET = None
+
+
+class WalletDemo:
+    """Real device-plugin boxes and field validation, with masked summaries in memory only."""
+    profile = "default"
+
+    def __init__(self, checkout_grants=False):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from Device.plugin import wallet
+        self.plugin = wallet
+        self.channel = wallet.Channel()
+        self.lock = threading.Lock()
+        self.revision = str(uuid.uuid4())
+        self.checkout_grants = checkout_grants
+        self.ledger = None
+        self.current_grant_id = None
+        if checkout_grants:
+            import tempfile
+            from Device.plugin.checkout import PurchaseLedger
+            self._tmp = tempfile.TemporaryDirectory(prefix="hermie-fake-checkout-")
+            self.ledger = PurchaseLedger(Path(self._tmp.name) / "checkout.db")
+        self.items = [
+            dict(id="visa", kind="card", label="Personal", isDefault=True,
+                 fields=dict(number="4242424242424242", expiry="12/39", name="Alex Sample",
+                             postal="60601")),
+            dict(id="mastercard", kind="card", label="Work", isDefault=False,
+                 fields=dict(number="5555555555551234", expiry="12/39", name="Alex Sample",
+                             postal="60601")),
+            dict(id="home", kind="address", label="Home", isDefault=True,
+                 fields=dict(recipient="Alex Sample", line1="12 Fictional Lane", line2="Apt 3",
+                             city="Chicago", region="IL", postal="60601", country="US",
+                             email="", phone="")),
+            dict(id="office", kind="address", label="Office", isDefault=False,
+                 fields=dict(recipient="Alex Sample", line1="900 Example Street", line2="",
+                             city="Evanston", region="IL", postal="60201", country="US",
+                             email="", phone="")),
+        ]
+        for item in self.items:
+            item["version"] = os.urandom(8).hex()
+        self.selected = {}
+        self.review = None
+
+    def snapshot(self):
+        return {"revision": self.revision, "items": [
+            {"id": item["id"], "kind": item["kind"], "label": item["label"],
+             "isDefault": item["isDefault"], "version": self.plugin._item_version(item),
+             "summary": self.plugin._summary(item)}
+            for item in self.items
+        ]}
+
+    def checkout_rpc(self, params):
+        if not self.ledger or params.get("profile") != self.profile:
+            return {"ok": False, "error": "unavailable"}
+        scope = dict(profile=self.profile, session_id=params.get("session_id"))
+        action = params.get("action")
+        with self.lock:
+            if action == "get" and set(params) == {"profile", "session_id", "action", "id"}:
+                grant = self.ledger.get(str(params["id"]), **scope)
+                return {"ok": True, "grant": grant.to_public_dict()} if grant else {"ok": False, "error": "not_found"}
+            if action == "list" and set(params) == {"profile", "action", "session_id"}:
+                grants = [g.to_public_dict() for g in self.ledger.list_for_session(**scope)]
+                return {"ok": True, "grants": grants}
+            if action == "cancel" and set(params) == {"profile", "session_id", "action", "id"}:
+                ok, updated = self.ledger.cancel(str(params["id"]), **scope)
+                return {"ok": ok, "grant": updated.to_public_dict() if updated else None}
+            if action == "authorize" and set(params) == {"profile", "session_id", "action", "id", "digest"}:
+                grant = self.ledger.get(str(params["id"]), **scope)
+                if not grant:
+                    return {"ok": False, "error": "not_found"}
+                items_by_id = {i["id"]: i for i in self.items}
+                for item_id, expected_ver, kind in (
+                    (grant.card_id, grant.card_version, "card"),
+                    (grant.address_id, grant.address_version, "address"),
+                ):
+                    current = items_by_id.get(item_id)
+                    if not current or current["kind"] != kind:
+                        return {"ok": False, "error": "wallet_item_stale"}
+                    if expected_ver and self.plugin._item_version(current) != expected_ver:
+                        return {"ok": False, "error": "wallet_item_stale"}
+                ok, updated, err = self.ledger.authorize(grant.id, str(params["digest"]), **scope)
+                out = {"ok": ok, "grant": updated.to_public_dict() if updated else None}
+                if not ok:
+                    out["error"] = err
+                return out
+            return {"ok": False, "error": "invalid"}
+
+    def rpc(self, params):
+        if params.get("profile") != self.profile:
+            return {}
+        try:
+            return self.channel.handle(self, params)
+        except Exception:
+            return {}
+
+    def manage(self, request):
+        with self.lock:
+            if isinstance(request, dict) and request.get("op") == "get":
+                if set(request) != {"op", "id"}:
+                    return {"error": "invalid"}
+                item = next((i for i in self.items if i["id"] == request["id"]), None)
+                if item is None or item["kind"] != "address":
+                    return {"error": "invalid"}
+                return {"id": item["id"], "kind": "address", "label": item["label"],
+                        "version": self.plugin._item_version(item), "fields": dict(item["fields"])}
+            if request != {"op": "list"}:
+                if not isinstance(request, dict) or request.get("op") not in ("save", "default", "remove"):
+                    return {"error": "invalid"}
+                if request.get("revision") != self.revision:
+                    return {"error": "stale"}
+                items = [dict(item) for item in self.items]
+                try:
+                    self.plugin._change(items, request)
+                except self.plugin.Invalid:
+                    return {"error": "invalid"}
+                self.items, self.revision = items, str(uuid.uuid4())
+            return self.snapshot()
+
+    def reply(self, text, hidden):
+        words = text.lower().strip().rstrip(".!")
+        with self.lock:
+            if hidden and text.startswith("Hermie checkout change "):
+                self.review = None
+                try:
+                    selection = json.loads(text.splitlines()[1])
+                except (ValueError, IndexError):
+                    selection = None
+                if (not isinstance(selection, dict) or selection.get("revision") != self.revision or
+                        not any(i["id"] == selection.get("id") and i["kind"] == selection.get("kind")
+                                for i in self.items)):
+                    return "Your saved details changed. Choose again."
+                self.selected[selection["kind"]] = selection["id"]
+            elif hidden:
+                return None
+            elif words in ("add a card", "add card", "add a payment method"):
+                return "::wallet{kind=card}"
+            elif words in ("add an address", "add a shipping address", "add shipping address"):
+                return "::wallet{kind=address}"
+            elif words in ("order the book", "order the hardcover of the quiet garden for me"):
+                self.selected = {i["kind"]: i["id"] for i in self.items if i["isDefault"]}
+            else:
+                return None
+            self.review = None
+            choices = {i["kind"]: i for i in self.items if self.selected.get(i["kind"]) == i["id"]}
+            for kind in ("card", "address"):
+                if kind not in choices:
+                    if not any(i["kind"] == kind for i in self.items):
+                        return f"::wallet{{kind={kind}}}"
+                    return "Choose a saved card again." if kind == "card" else "Choose a saved address again."
+            self.review = self.revision
+            address = choices["address"]
+            card = choices["card"]
+            office = address["id"] == "office"
+            tax, total = ("1.75", "19.24") if office else ("1.84", "19.33")
+            proposal_key = "book"
+            if self.ledger is not None:
+                prop = self.ledger.propose(
+                    profile=self.profile,
+                    session_id="chat-main",
+                    merchant_origin="https://field.example",
+                    items="1 × The Quiet Garden · Hardcover",
+                    delivery=f"{address['label']} · Tomorrow",
+                    terms=f"Free shipping · Tax USD {tax}",
+                    card_id=card["id"],
+                    card_version=self.plugin._item_version(card),
+                    card_label=card["label"],
+                    card_summary=self.plugin._summary(card),
+                    address_id=address["id"],
+                    address_version=self.plugin._item_version(address),
+                    address_label=address["label"],
+                    total_cents=1924 if office else 1933,
+                    currency="USD",
+                    supersedes_id=self.current_grant_id if hidden else None,
+                )
+                self.current_grant_id = prop.id
+                proposal_key = prop.id
+            return (f"It’ll arrive tomorrow with free shipping.\n\n::purchase{{id={proposal_key}}}\n"
+                    "| Merchant | Items | Delivery | Payment | Terms | Total |\n"
+                    "|---|---|---|---|---|---|\n"
+                    f"| field.example | 1 × The Quiet Garden · Hardcover | {address['label']} · Tomorrow | "
+                    f"{self.plugin._summary(card)} | Free shipping · Tax USD {tax} | USD {total} |")
+
+
+class SignInDemo:
+    """One fictional decision. Its wire vocabulary cannot carry form fields."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.offline = False
+        self.drop_next = False
+        self.key = str(uuid.uuid4()).upper()
+        self.until = time.monotonic() + 180
+        self.result = "waiting"
+
+    def respond(self, method, body):
+        with self.lock:
+            if method == "POST" and body in ({"action": "offline"}, {"action": "online"}, {"action": "lose-reply"}):
+                self.offline = body["action"] == "offline"
+                self.drop_next = body["action"] == "lose-reply"
+                return 200, {}
+            if self.offline:
+                return 503, {}
+            if method == "POST":
+                if body == {"action": "restart"}:
+                    self.reset()
+                elif (not isinstance(body, dict) or set(body) != {"action", "request"} or
+                      body["action"] not in ("complete", "skip", "elsewhere", "expire") or
+                      body["request"] != self.key):
+                    return 409, {}
+                elif self.result == "waiting" and time.monotonic() < self.until:
+                    self.result = {"complete": "completed", "skip": "skipped",
+                                   "elsewhere": "elsewhere", "expire": "expired"}[body["action"]]
+                    if self.drop_next:
+                        self.drop_next = False
+                        self.offline = True
+                        return 503, {}
+            elif method != "GET" or body:
+                return 400, {}
+            if self.result == "waiting" and time.monotonic() >= self.until:
+                self.result = "expired"
+            return 200, {"request": self.key, "state": self.result, "session": "chat-northstar",
+                         "profile": "trips", "row": 2, "seconds": max(0, self.until - time.monotonic())}
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         request = self.rfile.readline().decode("latin-1").split()
@@ -1155,6 +1678,8 @@ class Handler(socketserver.StreamRequestHandler):
                 body = json.loads(self.rfile.read(int(headers["content-length"])))
             except ValueError:
                 body = {}
+        if BUSY_MODE == "signin-card" and url.path == "/fixture/northstar":
+            return self.reply(*SIGN_IN_DEMO.respond(request[0], body))
         # Ways of not being a gateway to send a token to, for the address check.
         if BUSY_MODE == "redirects" and url.path.startswith("/api/"):
             # Sends every asker on to another address, as a proxy or a hostile host might.
@@ -1236,6 +1761,19 @@ class Handler(socketserver.StreamRequestHandler):
                 except OSError:
                     pass
             return self.reply(200, {"ended": True})
+        if url.path == "/api/remove-bot-chat":
+            # Another client removed the main bot's chat, leaving the profile intact.
+            main = next(row for row in BOTS if row["name"] == "default")
+            old = main.pop("canonical_session")
+            CHATS.pop(old["id"], None)
+            OPEN.pop(old["id"], None)
+            return self.reply(200, {"removed": True})
+        if url.path == "/api/publish-submits":
+            for chat_id, text in list(PENDING_SUBMITS.items()):
+                CHATS[chat_id].append(user_row(CHATS[chat_id], text))
+                changed(chat_id)
+                del PENDING_SUBMITS[chat_id]
+            return self.reply(200, {"published": True})
         if url.path == "/api/drop":
             # Every app's socket is closed, as when the network goes for a moment; nothing
             # asked or said is forgotten.
@@ -1374,6 +1912,12 @@ class Handler(socketserver.StreamRequestHandler):
                 return self.reply(401, {"detail": "Unauthorized"})
         elif headers.get("x-hermes-session-token") != TOKEN:
             return self.reply(401, {"detail": "Unauthorized"})
+        if BUSY_MODE == "browser-watch" and url.path == "/fixture/stop" and request[0] == "POST":
+            return self.reply(*WATCH.stop(body))
+        if BUSY_MODE == "browser-watch" and url.path == "/fixture/watch" and request[0] == "POST":
+            code, data = WATCH.respond(body)
+            self.wfile.write(f"HTTP/1.1 {code} X\r\nCache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
+            return
         self.read(url, method=request[0], body=body)
 
     def read(self, url, method="GET", body=None):
@@ -1407,7 +1951,36 @@ class Handler(socketserver.StreamRequestHandler):
             rows = [{"name": "hermes-bot-push", "version": plugin["disk"], "source": "user",
                      "runtime_status": "disabled" if BUSY_MODE in ("push-newer-off", "push-newer-later") else "enabled",
                      "user_hidden": BUSY_MODE == "push-newer-hidden"}] if plugin["disk"] is not None else []
-            return self.reply(200, {"plugins": [{"name": "another", "version": "1.0.0", "source": "user"}, *rows], "orphan_dashboard_plugins": []})
+            return self.reply(200, {"plugins": [*OTHER_PLUGINS, *rows], "orphan_dashboard_plugins": []})
+        if parts[:3] == ["api", "dashboard", "agent-plugins"] and len(parts) >= 4 and parts[3] not in ("install", "update-all", "activate"):
+            action = parts[-1] if method == "POST" else "remove"
+            name = "/".join(parts[3:-1] if method == "POST" else parts[3:])
+            found = next((p for p in OTHER_PLUGINS if p["name"] == name), None)
+            if found is None:
+                return self.reply(400, {"detail": f"Plugin '{name}' is not installed or bundled."})
+            if action in ("enable", "disable"):
+                found["runtime_status"] = "enabled" if action == "enable" else "disabled"
+                return self.reply(200, {"ok": True, "name": name, "unchanged": False, "restart_required": True})
+            asked = body or {}
+            # As Hermes asks before an update: weather's adds permissions, reader's has a caution
+            # from the scan, and shell-helper's is refused by the scan whatever the answer.
+            if action == "update" and name == "weather" and not asked.get("accept_capabilities"):
+                return self.reply(200, {"ok": False, "consent_required": True, "name": name, "error": "Updating 'weather' adds Tools: forecast_alerts. Confirm to continue.",
+                                        "delta": {"tools": ["forecast_alerts"]}, "delta_lines": ["Tools: forecast_alerts"]})
+            if action == "update" and (name == "shell-helper" or (name == "reader" and not asked.get("force"))):
+                if name == "shell-helper":
+                    verdict, finding = "dangerous", {"pattern_id": "exec", "severity": "high", "category": "execution", "file": "shell_helper/run.py", "line": 30,
+                                                     "description": "Downloads and runs code from the internet"}
+                else:
+                    verdict, finding = "caution", {"pattern_id": "net", "severity": "medium", "category": "network", "file": "reader/fetch.py", "line": 12,
+                                                   "description": "Sends data to an outside address"}
+                return self.reply(200, {"ok": False, "scan_blocked": True, "scan_verdict": verdict, "error": "Blocked by the scan.", "scan_findings": [finding]})
+            if action == "update" and found["can_update_git"]:
+                return self.reply(200, {"ok": True, "name": name, "old_version": found["version"], "new_version": found["version"], "restart_required": False})
+            if action == "remove" and found["can_remove"]:
+                OTHER_PLUGINS.remove(found)
+                return self.reply(200, {"ok": True, "name": name, "restart_required": True})
+            return self.reply(400, {"detail": "Not allowed."})
         if parts == ["api", "dashboard", "agent-plugins", "install"] and method == "POST" and BUSY_MODE != "push-none":
             plugin = push_plugin()
             PUSH["installs"].append(body or {})
@@ -1637,6 +2210,8 @@ class Handler(socketserver.StreamRequestHandler):
             asked = parse_qs(url.query)
             rows = CHATS[parts[2]]
             limit = min(int(asked.get("limit", ["500"])[0]), 500)
+            if BUSY_MODE == "no-send-boundary" and limit == 1:
+                return self.reply(503, {"detail": "History temporarily unavailable"})
             offset = int(asked.get("offset", ["0"])[0])
             if asked.get("order", ["latest"])[0] == "latest":
                 rows = rows[::-1][offset:][:limit][::-1]
@@ -1712,13 +2287,15 @@ class Handler(socketserver.StreamRequestHandler):
 
     def socket(self, headers, protocol=None):
         global MODEL_OPTIONS_READS, PROFILES_CONFIGURED, REFUSE_META
+        self.device_requests = {}
+        self.device_results = []
         self.writing = threading.Lock()
         chosen = f"Sec-WebSocket-Protocol: {protocol}\r\n" if protocol else ""
         accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.wfile.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{chosen}\r\n".encode())
         # "authority": chats go through the gateway's session authority, as on a gateway that
         # hosts its own listener.
-        ready = {"session_authority": True} if BUSY_MODE == "authority" else {}
+        ready = {"session_authority": True} if BUSY_MODE in ("authority", "browser-live") else {}
         # "+late-ready" after a mode: the greeting comes a moment after the connection opens.
         if LATE_READY:
             time.sleep(LATE_READY)
@@ -1752,7 +2329,32 @@ class Handler(socketserver.StreamRequestHandler):
                 continue
             method, params = frame.get("method"), frame.get("params") or {}
             chat_id = str(params.get("session_id", "")).removeprefix("live-")
-            if method == "profiles.list":
+            if WALLET and method == "plugin.hermie-device.wallet":
+                self.result(frame, WALLET.rpc(params))
+            elif WALLET and WALLET.ledger is not None and method == "plugin.hermie-device.checkout":
+                self.result(frame, WALLET.checkout_rpc(params))
+            elif BUSY_MODE == "authority" and method == "plugin.hermie-device.describe":
+                self.result(frame, DEVICE_POLICY)
+            elif BUSY_MODE == "authority" and method == "plugin.hermie-device.capabilities":
+                self.result(frame, {"ok": True, "version": "0.12.0", "tools": ["hermie_mac", "hermie_phone"], "browser_view": True})
+            elif BUSY_MODE == "browser-live" and method == "plugin.hermie-device.capabilities":
+                self.result(frame, {"ok": True, "version": "0.12.0", "tools": ["hermie_mac", "hermie_phone"], "browser_view": True})
+            elif BUSY_MODE == "browser-live" and method == "plugin.hermie-device.browser":
+                self.result(frame, browser_watch_rpc(params))
+            elif BUSY_MODE == "devices" and method == "hermie.device.describe":
+                self.result(frame, DEVICE_AUDIENCE)
+            elif BUSY_MODE == "devices" and method == "hermie.device.audit":
+                self.result(frame, self.device_results)
+            elif BUSY_MODE == "devices" and method == "hermie.device.result":
+                key = (chat_id, params.get("id"))
+                waiting = self.device_requests.get(key)
+                accepted = bool(waiting and not waiting["done"].is_set() and params.get("audience") == DEVICE_AUDIENCE)
+                if accepted:
+                    waiting["result"] = params.get("result")
+                    self.device_results.append(waiting["result"])
+                    waiting["done"].set()
+                self.result(frame, {"accepted": accepted})
+            elif method == "profiles.list":
                 if getattr(self, "fail_lists", False):
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 5001, "message": "could not list profiles"}})
                 elif BUSY_MODE == "approvals-stale-bookend" and getattr(self, "read_approvals", False):
@@ -1789,6 +2391,9 @@ class Handler(socketserver.StreamRequestHandler):
                     threading.Thread(target=lambda frame=frame, rows=rows: (time.sleep(4), self.result(frame, {"sessions": rows})), daemon=True).start()
                 else:
                     self.result(frame, {"sessions": rows})
+            elif method == "connectors.catalog" and BUSY_MODE == "cards":
+                self.result(frame, {"connectors": [{"slug": "petal", "name": "Petal",
+                    "logo_url": "data:image/webp;base64," + base64.b64encode(FILES["/demo/flower.webp"][1]).decode()}]})
             elif method in ("connection.respond", "connectors.connect", "connectors.operation.status"):
                 owner = params.get("owner") or {}
                 if method != "connectors.connect":
@@ -1885,7 +2490,16 @@ class Handler(socketserver.StreamRequestHandler):
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
             elif method == "cron.manage":
                 jobs = ROUTINES.get(params.get("profile"), [])
-                self.result(frame, {"success": True, "jobs": jobs, "count": len(jobs), "scoped": params.get("profile")})
+                action = params.get("action")
+                if action in ("pause", "resume") and BUSY_MODE in ("spaces", "teamwork"):
+                    job = next((j for j in jobs if j["job_id"] == params.get("name")), None)
+                    if job:
+                        job.update(enabled=action == "resume", state="paused" if action == "pause" else "scheduled")
+                        self.result(frame, {"success": True, "job": job.copy()})
+                    else:
+                        self.result(frame, {"success": False, "error": "No such routine"})
+                else:
+                    self.result(frame, {"success": True, "jobs": jobs, "count": len(jobs), "scoped": params.get("profile")})
             elif method == "cli.exec":
                 argv = params.get("argv") or []
                 row = next((row for row in BOTS if argv[:2] == ["profile", "delete"] and len(argv) > 2 and row["name"] == argv[2]), None)
@@ -2155,6 +2769,9 @@ class Handler(socketserver.StreamRequestHandler):
                         "unread": False,
                         "hidden": False,
                     }
+                    if BUSY_MODE == "lost-creation" and len(CREATED_BY_KEY) == 1:
+                        self.connection.shutdown(2)
+                        return
                     OPEN.setdefault(new_id, set()).add(self)
                     self.result(frame, {"session_id": "live-" + new_id, "stored_session_id": new_id, "message_count": 0, "messages": []})
                 elif row.get("canonical_session"):
@@ -2291,6 +2908,9 @@ class Handler(socketserver.StreamRequestHandler):
                     self.result(frame, reply)
             elif method == "prompt.submit" and chat_id in CHATS:
                 ORDER.append("submit")
+                if BUSY_MODE == "drop-followup" and ORDER.count("submit") == 2:
+                    self.connection.shutdown(2)
+                    return
                 text = str(params.get("text", ""))
                 hidden = params.get("display_kind") == "hidden"
                 if "refuse a retry" in text and chat_id in REWOUND and BUSY_MODE == "authority":
@@ -2338,13 +2958,22 @@ class Handler(socketserver.StreamRequestHandler):
                 # it adds for the bot, with where the queued pictures are.
                 pictures = QUEUED.pop(chat_id, [])
                 if "@file:" in text or pictures or held:
-                    import re
                     named = re.findall(r"@file:(?:`[^`]+`|\S+)", text)
                     added = "".join(f"\n\n📄 {ref} (3 tokens)\n```\n(contents)\n```" for ref in named)
                     text += ("\n\n--- Attached Context ---" + added if named else "") + "".join(f"\n@image:{path}" for path in pictures) + "\n[screenshot]" * len(pictures)
                     # The session authority's way: after a gap, a line saying where each is.
                     if held:
                         text += "\n\n" + "\n".join(f"[Image attached at: {path}]" for path in held) + "\n[screenshot]" * len(held)
+                # An accepted prompt whose receipt never arrives. Tests control
+                # whether history catches up before or after the first re-read.
+                if BUSY_MODE == "defer-submit" or (not hidden and "lose prompt receipt" in text):
+                    if BUSY_MODE == "defer-submit":
+                        PENDING_SUBMITS[chat_id] = text
+                    else:
+                        CHATS[chat_id].append(user_row(CHATS[chat_id], text))
+                        changed(chat_id)
+                    self.connection.shutdown(2)
+                    return
                 self.batch = bool(params.get("clarify_batch"))
                 lock = BUSY.setdefault(chat_id, threading.Lock())
                 with TURNING:
@@ -2460,6 +3089,8 @@ class Handler(socketserver.StreamRequestHandler):
                     kept.append({"emoji": emoji, "author": author, "at": time.time()})
                 meta["reactions"] = kept
                 self.result(frame, {"row_id": row["id"], "reactions": kept})
+            elif BUSY_MODE == "teamwork" and method in ("session.control.read", "session.control"):
+                self.goal(frame, chat_id, params.get("action", "") if method == "session.control" else None)
             elif method == "commands.catalog":
                 if BUSY_MODE == "no-commands":
                     self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": "unknown method"}})
@@ -2480,6 +3111,11 @@ class Handler(socketserver.StreamRequestHandler):
                 task = f"btw-{time.time()}"
                 self.result(frame, {"task_id": task})
                 said = "error: no model for side questions" if "fail" in question else f"On the side: “{question}”. Nothing was added to the chat."
+                if BUSY_MODE == "devices" and question.startswith("Coffee recommendation filter."):
+                    # Emulate context from this chat alone, never a real provider.
+                    said = next((COFFEE_HINTS[row["content"]] for row in reversed(CHATS[chat_id])
+                                 if row.get("role") == "user" and row.get("display_kind") != "hidden"
+                                 and isinstance(row.get("content"), str) and row["content"] in COFFEE_HINTS), "NONE")
                 event = {"jsonrpc": "2.0", "method": "event", "params": {
                     "type": "btw.complete", "session_id": "live-" + chat_id, "payload": {"task_id": task, "question": question, "text": said}}}
                 threading.Timer(0.6, self.send, args=(event,)).start()
@@ -2522,7 +3158,8 @@ class Handler(socketserver.StreamRequestHandler):
             # As the real gateway does: a stop drops a message that was waiting, without a word.
             try:
                 if not (status == "queued" and DROPS.get(chat_id, 0) != drops):
-                    self.answer(chat_id, text, stopped, hidden)
+                    device = BUSY_MODE == "authority" or (BUSY_MODE == "devices" and status == "streaming")
+                    self.answer(chat_id, text, stopped, hidden, frame.get("params") if device else None)
                 while True:
                     # A message the bot was turned to in its last moments still gets its answer;
                     # the bot is free only when none is left.
@@ -2541,7 +3178,47 @@ class Handler(socketserver.StreamRequestHandler):
                 if not TAKEN.get(chat_id, 0):
                     stopped.clear()
 
-    def answer(self, chat_id, text, stopped, hidden=False):
+    def device_reply(self, chat_id, text, params, stopped):
+        if text in COFFEE_HINTS:
+            return "Got it. I’ll use that for coffee picks in this chat." if COFFEE_HINTS[text] != "NONE" else "Let’s go by distance."
+        offer = (params or {}).get("hermie_device") or {}
+        if offer.get("audience") != DEVICE_AUDIENCE or not offer.get("id"):
+            return "Try asking when you’re free, looking up Sam’s email, or adding milk to Groceries."
+        words = text.lower()
+        source = "reminders" if words.startswith("add ") else "contacts" if "sam" in words else "calendar"
+        name = source.capitalize()
+        if offer["sources"].get(source) in ("denied", "unavailable", "off"):
+            return f"{name} is off. You can change it in Hermie’s Settings."
+        key = (chat_id, offer["id"])
+        waiting = self.device_requests[key] = {"done": threading.Event()}
+        try:
+            # Only the submitting socket sees the request. The other viewers
+            # receive normal turn events and cannot settle this request.
+            payload = {"id": offer["id"], "audience": DEVICE_AUDIENCE, "profile": params["profile"],
+                       "row": CHATS[chat_id][-1]["id"], "source": source}
+            self.send({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "hermie.device.request", "session_id": "live-" + chat_id, "payload": payload}})
+            end = time.monotonic() + 95
+            while not waiting["done"].wait(.1):
+                if stopped.is_set() or time.monotonic() > end or self not in SOCKETS:
+                    return f"I couldn’t reach {name}."
+            value = waiting["result"]
+            if value is None:
+                return f"I left {name} alone."
+            if source == "reminders":
+                # The local receipt already says what changed and offers Undo.
+                return "" if value is True else "I couldn’t add that reminder."
+            if source == "contacts":
+                return f"Sam’s email is {value}."
+            if value == "17:00–18:00 America/Chicago":
+                if "run" in words:
+                    return "You’re free from **5 to 6 PM**. A 35-minute run leaves you 25 minutes to cool down before dinner."
+                return "Your next free hour is **5 to 6 PM** today."
+            return "I couldn’t check that time."
+        finally:
+            self.device_requests.pop(key, None)
+
+    def answer(self, chat_id, text, stopped, hidden=False, device_params=None):
         """Plays a bot's turn: a tool or two, then a reply a few words at a time."""
         rows = CHATS[chat_id]
         slow = "slow" in text.lower()
@@ -2558,8 +3235,49 @@ class Handler(socketserver.StreamRequestHandler):
         if not hidden and chat_id == "chat-garden" and "add a button" in text.lower():
             FILES["/demo/yield.html"] = page("With a button now.")
             reply = 'Here it is again, with a button.\n\n::preview{file="/demo/yield.html"}'
+        space = None
+        check_ins = []
+        if not hidden and BUSY_MODE in ("spaces", "teamwork", "starters"):
+            space = space_reply(chat_id, text)
+            if space:
+                reply = space
+                if "/demo/holidays-" in reply:
+                    check_ins = [("calendar", "I’m checking which holidays fall on a weekend."),
+                                 ("calendar", "I’m adding the observed dates so you can plan ahead.")]
+            elif chat_id == "chat-main" and text.startswith("[Hermie Routine] Use routine ID r1 "):
+                if "Run this routine once" in text:
+                    check_ins = [("calendar", "I’m checking today’s plans."), ("weather", "I’m checking the forecast for your walk home.")]
+                    reply = "Your dentist appointment is at 3:30. Take an umbrella for the walk home."
+                else:
+                    reply = "Your morning brief checks your calendar and the weather every day at 7 AM. What would you like to change?"
+            elif chat_id == "chat-main" and "pause my morning routine" in text.lower():
+                ROUTINES["default"][0].update(enabled=False, state="paused")
+                reply = "I paused your morning brief."
+            elif "/demo/rest.html" in text:
+                # Keep the original rewrite demo on the main bot's same bookmark.
+                kind, data = space_file("rest")
+                FILES["/demo/rest.html"] = (kind, data.replace(b"show(false)\n</script>", b"show(true)\n</script>"))
+                reply = "Your panel now opens with movement first."
+            elif "html" in text.lower() and ("weather" in text.lower() or "lisbon" in text.lower()):
+                reply = 'Here’s your evening forecast.\n\n::preview{file="/demo/forecast.html"}'
+        team_calls = []
+        if BUSY_MODE == "teamwork" and not hidden and (
+                text.startswith("[Hermie Team] ") or re.match(r"ask @garden and @trips\b", text, re.I)):
+            reply, team_calls, team_results = team_turn(text)
+            check_ins = [("message_agent", "I’m checking the train times and what’s in bloom.")]
+            space = "[Hermie Space]" in text
+        goal_turn = None
+        if BUSY_MODE == "teamwork":
+            with GOAL_LOCK:
+                goal = GOALS.get(chat_id)
+                if goal and goal["status"] == "active" and text in (goal["title"], "[Continuing toward your standing goal]\nGoal: " + goal["title"]):
+                    goal_turn = goal
+                    if goal["title"] == "Find a nonstop flight to Lisbon under $600":
+                        reply = "Tuesday’s nonstop is down to **$612**. I’ll check flights later in the week."
+                    else:
+                        reply = "I’ll start with the notes in this chat and let you know if I need a decision."
         # Sent by a page: the bot writes the page again and says only a little.
-        if hidden:
+        if hidden and not goal_turn:
             reply = "Done."
 
         def emit(kind, payload):
@@ -2574,16 +3292,170 @@ class Handler(socketserver.StreamRequestHandler):
         emit("message.start", {})
         said, status = "", "complete"
         pause = 0.05 if "quick" in text.lower() else 1.2
-        if not stopped.wait(pause):
-            emit("tool.start", {"tool_id": "t1", "name": "notes"})
-            rows.append({"id": next(ROW_IDS), "role": "assistant", "content": "", "timestamp": time.time(), "tool_calls": [{"function": {"name": "notes", "arguments": "{}"}}]})
-        if not stopped.wait(pause):
-            emit("tool.complete", {"tool_id": "t1", "name": "notes"})
+        forecast = BUSY_MODE == "groups-work" and "forecast" in text.lower()
+        if forecast:
+            reply = "Friday looks best. It's sunny and **72°F** after lunch, and you're free from 2 to 5."
+        steps = ["weather", "calendar", "weather"] if forecast else ["notes"]
+        submission = (device_params or {}).get("submission_id", "")
+        mac_key = None
+        if submission.startswith("hermie-mac-v1:"):
+            mac_key = submission.split(":", 1)[1].split("+", 1)[0]
+        elif "+mac:" in submission:
+            mac_key = submission.split("+mac:", 1)[1].split("+", 1)[0]
+        phone_key = None
+        if submission.startswith("hermie-phone-v1:"):
+            phone_key = submission.split(":", 1)[1].split("+", 1)[0]
+        elif "+phone:" in submission:
+            phone_key = submission.split("+phone:", 1)[1].split("+", 1)[0]
+        if BUSY_MODE == "authority" and phone_key and text == "Check my phone calendar":
+            call = str(uuid.uuid4()).upper()
+            payload = {"profile": device_params["profile"], "id": phone_key, "source": "calendar", "query": "", "call": call}
+            request = {"plugin": "hermie-device", "name": "phone", "payload": payload}
+            got = self.ask(chat_id, "plugin.request", request, 10, emit, stopped)
+            replay = self.ask(chat_id, "plugin.request", request, 4, emit, stopped)
+            ok = got == {"ok": True, "value": {"call": call, "answer": "phone synthetic answer"}}
+            reply = "Phone answered once." if ok and replay == {"ok": False} else "No phone reply."
+            steps = []
+        if BUSY_MODE == "authority" and mac_key and text in ("Check my messages", "Run my tests"):
+            call = str(uuid.uuid4()).upper()
+            source, query = ("messages", "") if text == "Check my messages" else ("command", "swift test")
+            payload = {"profile": device_params["profile"], "id": mac_key, "source": source, "query": query, "call": call}
+            request = {"plugin": "hermie-device", "name": "mac", "payload": payload}
+            got = self.ask(chat_id, "plugin.request", request, 10, emit, stopped)
+            replay = self.ask(chat_id, "plugin.request", request, 4, emit, stopped)
+            ok = got == {"ok": True, "value": {"call": call, "answer": "synthetic answer"}}
+            reply = "Mac answered once." if ok and replay == {"ok": False} else "No Mac reply."
+            steps = []
+        if BUSY_MODE == "authority" and submission.startswith("hermie-device-v1:"):
+            key = submission.split(":", 1)[1].split("+", 1)[0]
+            payload = {"profile": device_params["profile"], "id": key, "policy": DEVICE_POLICY}
+            got = self.ask(chat_id, "plugin.request", {"plugin": "hermie-device", "name": "read",
+                                                       "payload": payload}, 4, emit, stopped)
+            reply = "Read received." if got == {"ok": True, "value": {"id": key, "answer": "private result"}} else "No read."
+            steps = []
+        action_report = None
+        if WALLET and chat_id == "chat-main":
+            answer = WALLET.reply(text, hidden)
+            if answer:
+                reply, steps, fast, pause = answer, ["checkout"] if "::purchase" in answer else [], True, 0.1
+        match = None
+        if BUSY_MODE == "cards" or WALLET:
+            match = re.fullmatch(r"Hermie (action|status) ([0-9a-f]{12})", text.split("\n", 1)[0])
+        if match or (BUSY_MODE == "cards" and not hidden):
+            if match:
+                lookup = match[1] == "status"
+                outcome, action_report = "service", "The email was sent."
+                if '"merchant":' in text:
+                    outcome, action_report = "page", "Order #4821 is confirmed for delivery tomorrow."
+                    if WALLET and WALLET.ledger is not None and not lookup:
+                        grant = WALLET.ledger.get(WALLET.current_grant_id, profile=WALLET.profile, session_id="chat-main") if WALLET.current_grant_id else None
+                        from Device.plugin.wallet_browser import _hidden_context
+                        context = _hidden_context({"text": text, "display_v1": {"kind": "hidden"}}) if hidden else {}
+                        if (not grant or grant.state != "authorized" or chat_id != grant.session_id
+                                or context.get("proposal_id") != "purchase:" + grant.id):
+                            outcome, action_report = "failed", "Order was not authorized by the host ledger."
+                        else:
+                            cvc_reply = self.ask(
+                                chat_id,
+                                "plugin.request",
+                                {
+                                    "plugin": "hermie-device",
+                                    "name": "checkout_cvc",
+                                    "payload": {
+                                        "origin": grant.merchant_origin,
+                                        "label": grant.card_label,
+                                        "summary": grant.card_summary,
+                                    },
+                                },
+                                120,
+                                emit,
+                                stopped,
+                            )
+                            cvc_val = (cvc_reply or {}).get("value", {}).get("cvc") if isinstance(cvc_reply, dict) and cvc_reply.get("ok") else ""
+                            versions = {i["id"]: i["version"] for i in WALLET.snapshot()["items"]}
+                            if (isinstance(cvc_val, str) and cvc_val.isdigit() and 3 <= len(cvc_val) <= 4
+                                    and versions.get(grant.card_id) == grant.card_version
+                                    and versions.get(grant.address_id) == grant.address_version
+                                    and WALLET.ledger.mark_payment_filled(grant.id)):
+                                ok_sub, _, _ = WALLET.ledger.claim_submit(
+                                    grant.id, grant.merchant_origin, observed_total_cents=grant.total_cents,
+                                    observed_currency=grant.currency)
+                                if ok_sub:
+                                    WALLET.ledger.record_post_submit_observation(grant.id)
+                                    WALLET.ledger.settle(grant.id, "confirmed", order_ref="#4821", evidence_url="https://field.example/orders/4821")
+                                    outcome, action_report = "page", "Order #4821 is confirmed for delivery tomorrow."
+                                else:
+                                    outcome, action_report = "failed", "Order was already submitted."
+                            else:
+                                WALLET.ledger.payment_failed(grant.id, uncertain=False)
+                                outcome, action_report = "failed", "Cancelled before charging your card."
+                    elif WALLET and not lookup and WALLET.review != WALLET.revision:
+                        outcome, action_report = "changed", "Your saved details changed. I stopped before ordering."
+                    elif "harbor.example" in text and not lookup:
+                        outcome, action_report = "unknown", "Checkout timed out. I couldn’t verify the order."
+                    elif "oak.example" in text:
+                        outcome, action_report = "changed", "The price went up to USD 24. I stopped before ordering."
+                    elif "grove.example" in text:
+                        outcome, action_report = "failed", "The store declined the order. No charge was made."
+                    elif "ridge.example" in text:
+                        outcome, action_report = "input", "Sign in to the store to check your order history."
+                elif '"guests":' in text:
+                    action_report = "Cedar confirmed your table."
+                elif '"event":' in text:
+                    action_report = "The event is on your calendar."
+                steps, fast, pause = ["browser_snapshot" if lookup else "checkout" if '"merchant":' in text else "connected_service"], True, 2
+                reply = f"Sample only. {action_report}\n::outcome{{id={match[2]} result={outcome}}}"
+            elif text.startswith(("Request this reservation once.", "Add this event once")):
+                reply, steps, fast = "Sample only. Nothing was scheduled or reserved.", [], True
+            elif "an hour later" in text.lower():
+                reply = examples[-1][1].replace("T10:", "T11:").replace("T19:", "T20:")
+                steps, fast = [], True
+            elif "four people" in text.lower():
+                reply = examples[-1][1].replace("T19:", "T20:").replace(" | 2 |", " | 4 |")
+                steps, fast = [], True
+            elif "menu" in text.lower():
+                reply = "The dinner menu changes weekly. Here are the highlights.\n\n" + "\n\n".join(
+                    ("**" + course + "**\n" + dish) for course, dish in [
+                        ("Bread", "Rosemary focaccia with whipped butter"), ("Starter", "Roasted beets with orange and fennel"),
+                        ("Soup", "White beans, kale and lemon"), ("Pasta", "Mushroom ravioli with sage butter"),
+                        ("Fish", "Lake trout with crispy potatoes"), ("Vegetables", "Charred carrots with tahini"),
+                        ("Dessert", "Pear tart with vanilla ice cream")])
+                steps, fast = [], True
+            elif "shorter" in text.lower():
+                reply = ('::email{id=field4821}\n| To | Subject | Message |\n| --- | --- | --- |\n'
+                         '| support@field.example | Cancel preorder #4821 | Please cancel order #4821 and refund $329 to my original payment method.<br><br>Thanks,<br>Alex |')
+                steps, fast = [], True
+            elif text.startswith("Send this exact email once."):
+                reply = "Sample only. No email left this device."
+                steps, fast = [], True
+        if BUSY_MODE == "devices" and not hidden:
+            reply = self.device_reply(chat_id, text, device_params, stopped)
+            steps = []
+        for index, name in enumerate([name for name, _ in check_ins] or steps):
+            if stopped.wait(3 if forecast else pause):
+                break
+            progress = check_ins[index][1] if check_ins else ""
+            if progress:
+                emit("message.interim", {"text": progress})
+                if "/demo/holidays-" in reply and stopped.wait(9):
+                    break
+            tool = {"tool_id": f"t{index+1}", "name": name}
+            emit("tool.start", tool)
+            calls = team_calls or [{"function": {"name": name, "arguments": "{}"}}]
+            rows.append({"id": next(ROW_IDS), "role": "assistant", "content": progress, "timestamp": time.time(), "tool_calls": calls})
+            if stopped.wait((15 if index == 2 else 1) if forecast else pause):
+                break
+            if action_report:
+                rows.append({"id": next(ROW_IDS), "role": "tool", "content": action_report, "timestamp": time.time()})
+            if team_calls:
+                rows.extend(dict(item, id=next(ROW_IDS), timestamp=time.time()) for item in team_results)
+            emit("tool.complete", tool)
         lowered = text.lower()
-        if "ask me" in lowered and any(word in lowered for word in QUESTION_WORDS):
+        # The Space build template itself says both "ask me" and "connected tools".
+        if not space and "ask me" in lowered and any(word in lowered for word in QUESTION_WORDS):
             heard = self.ask_questions(chat_id, lowered, emit, stopped)
             reply = "Asked, and heard: " + "; ".join(heard) + "."
-        words = reply.split(" ")
+        words = reply.split(" ") if reply else []
         if fast:
             # Two or three words to a delta, as tokens come, with their spaces and line breaks.
             words = [" ".join(words[i:i + 3]) for i in range(0, len(words), 3)]
@@ -2620,6 +3492,15 @@ class Handler(socketserver.StreamRequestHandler):
         counted[0] += 2
         counted[1] += 61000 + 1200 * len(said.split())
         emit("message.complete", {"text": said.strip(), "status": status})
+        if goal_turn and status == "complete":
+            snapshot = None
+            with GOAL_LOCK:
+                if GOALS.get(chat_id) is goal_turn and goal_turn["status"] == "active":
+                    goal_turn["turns_used"] += 1
+                    goal_turn["last_reason"] = said.strip().replace("**", "")
+                    snapshot = goal_snapshot(goal_turn)
+            if snapshot:
+                emit("session.control.update", snapshot)
         tell_all_sessions_changed()
         # "then a page" makes a page in the chat talk to the bot after the answer: a hidden
         # turn, which is not the person's, and the bot's answer to it.
@@ -2641,7 +3522,8 @@ class Handler(socketserver.StreamRequestHandler):
         """Runs a turn in a bot's chat as a routine does, updating the roster and notifying apps."""
         lock = BUSY.setdefault(chat_id, threading.Lock())
         stopped = STOPS.setdefault(chat_id, threading.Event())
-        CHATS[chat_id].append(user_row(CHATS[chat_id], "Routine check"))
+        prompt = "Connect Petal and Orbit." if BUSY_MODE == "cards" and "icons" in text else "Routine check"
+        CHATS[chat_id].append(user_row(CHATS[chat_id], prompt))
         row["canonical_session"].update(preview="Routine check", last_active=time.time(), message_count=len(CHATS[chat_id]))
         def run():
             with lock:
@@ -2770,13 +3652,19 @@ class Handler(socketserver.StreamRequestHandler):
             for method, params in (("preview.read", {}), ("preview.act", {"action": "click"}), ("terminal.read", {}), ("window.read", {}),
                                    ("tour", {"action": "start"}), ("theme.apply", {"mode": "dark"}), ("theme.pick", {"picker": "accent"}),
                                    ("setup_beat", {"beat": "name", "card": {}}), ("vault.code", {}), ("vault.unlock_prompt", {"backend": "x", "display_name": "X"}),
-                                   ("vault.save_login", {"origin": "https://example.com", "site": "Example"}), ("made.up.method", {})):
+                                   ("vault.save_login", {}), ("made.up.method", {})):
                 got = self.ask(chat_id, method, params, 5, emit, stopped)
                 heard.append(f"{method} answered" if got is not None else f"{method} unanswered")
             # And one that belongs to no chat.
             rid = "srq-auto-" + uuid.uuid4().hex[:8]
             AUTO[rid] = "display.install.sudo"
             self.send({"jsonrpc": "2.0", "id": rid, "method": "display.install.sudo", "params": {"session_id": "", "profile_key": "default"}})
+        if "vaultlogin" in text:
+            got = self.ask(chat_id, "vault.save_login", {"origin": "https://amazon.example", "site": "Amazon"}, wait, emit, stopped)
+            heard.append("vault.save_login " + ("saved" if isinstance(got, dict) and got.get("value") else "skipped"))
+        if "vaultcode" in text:
+            got = self.ask(chat_id, "vault.code", {"site": "Amazon", "hint": "Enter the 6-digit code sent to your email or phone"}, wait, emit, stopped)
+            heard.append("vault.code " + ("entered" if isinstance(got, dict) and got.get("value") else "skipped"))
         return heard
 
     def connection_card(self, chat_id, text, emit, stopped):
@@ -2827,6 +3715,13 @@ class Handler(socketserver.StreamRequestHandler):
                 {"name": "@pretend/notes-skill", "kind": "skill", "action": "install", "state": "pending", "display": "Notes",
                  "description": "Keeps tidy notes.", "tier": "community", "target_profile": "default"},
             ]
+        elif BUSY_MODE == "cards" and "icons" in text:
+            display = None
+            targets = [dict(hosted, name="petal"),
+                       {"name": "orbit", "kind": "mcp", "action": "authorize", "state": "initiated",
+                        "connect_url": "https://orbit.example/authorize",
+                        "icons": [{"src": "data:image/webp;base64," + base64.b64encode(FILES["/demo/wedge.webp"][1]).decode()}],
+                        "launch": {"kind": "remote", "target": "https://orbit.example/mcp"}}]
         elif "authorize" in text:
             display = None
             targets = [{"name": "calendar.work", "kind": "mcp", "action": "authorize", "state": "initiated",
@@ -2997,6 +3892,46 @@ class Handler(socketserver.StreamRequestHandler):
                     self.connection_start(card, row, {})
         return None
 
+    def goal(self, frame, chat_id, action, slash=False):
+        """Session-bound goal state. As on Hermes, the client owns the one follow-up send."""
+        profile = frame["params"].get("profile")
+        if not any(row["name"] == profile and (row.get("canonical_session") or {}).get("id") == chat_id for row in BOTS):
+            return self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 4001, "message": "session not found"}})
+        with GOAL_LOCK:
+            goal = GOALS.get(chat_id)
+            command = action if slash else (action or "").removeprefix("goal.")
+            dispatch = {"type": "exec", "output": "No active goal."}
+            if goal and command in ("pause", "resume", "clear"):
+                if command == "clear":
+                    del GOALS[chat_id]
+                    goal = None
+                else:
+                    goal["status"] = "paused" if command == "pause" else "active"
+                    if command == "pause":
+                        goal["paused_reason"] = "user-paused"
+                    else:
+                        goal.pop("paused_reason", None)
+                        goal["turns_used"] = 0  # GoalManager.resume resets the turn budget.
+                dispatch["output"] = "Goal changed."
+                if command == "resume":
+                    dispatch = {"type": "send", "message": "[Continuing toward your standing goal]\nGoal: " + goal["title"], "display": "/goal resume"}
+            elif slash and command not in ("pause", "resume", "clear", "", "show", "status"):
+                title = command.removeprefix("-- ").strip()
+                GOALS[chat_id] = goal = {"title": title, "status": "active", "turns_used": 0,
+                                        "max_turns": 20, "created_at": time.time()}
+                dispatch = {"type": "send", "message": title, "notice": "Goal set."}
+            elif goal:
+                dispatch["output"] = goal["title"]
+            snapshot = goal_snapshot(goal)
+        if action is not None:
+            for socket in list(OPEN.get(chat_id, ())):
+                try:
+                    socket.send({"jsonrpc": "2.0", "method": "event", "params": {
+                        "type": "session.control.update", "session_id": "live-" + chat_id, "payload": snapshot}})
+                except OSError:
+                    pass
+        self.result(frame, dispatch if slash else dict(snapshot, dispatch=dispatch) if action is not None else snapshot)
+
     def slash(self, frame, chat_id, command):
         """A slash command, as Hermes's slash.exec answers one: words it printed, or a message
         to send or to put back in the box. Made-up readouts; nothing here is real."""
@@ -3052,6 +3987,8 @@ class Handler(socketserver.StreamRequestHandler):
                 return said(f"Approval mode set to {arg}.")
             return said(f"Approval mode: {APPROVALS.get(chat_id, 'manual')}")
         if name == "goal":
+            if BUSY_MODE == "teamwork":
+                return self.goal(frame, chat_id, arg, slash=True)
             if not arg:
                 return said("No active goal.")
             return self.result(frame, {"type": "send", "message": f"quick goal: {arg}", "notice": f"⊙ Goal set: {arg}"})
@@ -3121,6 +4058,76 @@ class Server(socketserver.ThreadingTCPServer):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9119
     BUSY_MODE = sys.argv[2] if len(sys.argv) > 2 else "interrupt"
+    if os.environ.get("HERMIE_WALLET") == "1":
+        BUSY_MODE = "authority"
+        WALLET = WalletDemo(checkout_grants=os.environ.get("HERMIE_CHECKOUT") == "1")
+        question = "Order the hardcover of The Quiet Garden for me."
+        CHATS["chat-main"] = chat(("user", 60, question, None), ("assistant", 2, WALLET.reply(question, False), None))
+        BOTS[:] = [bot("default", "Hermie", "chat-main", default=True)]
+    if BUSY_MODE == "cards":
+        examples = json.loads((Path(__file__).parent / "Fixtures/reply-cards.json").read_text())
+        if len(sys.argv) > 3:
+            examples = [examples[int(sys.argv[3]) - 1]]
+        for path in (Path(__file__).parent / "Fixtures/Replies").iterdir():
+            if path.suffix in (".jpg", ".pdf"):
+                FILES["/demo/" + path.name] = ("application/pdf" if path.suffix == ".pdf" else "image/jpeg", path.read_bytes())
+        for face in ("hermie", "flower", "wedge", "wing", "bot"):
+            path = Path(__file__).resolve().parents[1] / "Site/public/assets" / (face + ".webp")
+            FILES["/demo/" + path.name] = ("image/webp", path.read_bytes())
+        CHATS["chat-main"] = chat(*(entry for question, reply in examples for entry in (
+            ("user", 60, question, None), ("assistant", 2, reply, None))))
+        BOTS[:] = [bot("default", "Hermie", "chat-main", default=True)]
+    if BUSY_MODE == "browser-watch":
+        if "WATCH" not in globals():
+            sys.exit("Start this fixture via Checkout/watch.py --phone PORT")
+        CHATS["chat-lake"] = chat(
+            ("user", 0, "Find me a nonstop to Chicago on Friday. I need to land before noon.", None),
+            ("assistant", 2, "I’ll check morning flights and see what a carry-on costs.", None))
+        BOTS[:] = [bot("default", "Hermie", "chat-main", default=True),
+                   bot("trips", "Trips", "chat-lake", look={"shape": "wedge", "color": "orange"})]
+    if BUSY_MODE == "signin-card":
+        SIGN_IN_DEMO = SignInDemo()
+        CHATS["chat-northstar"] = chat(
+            ("user", 0, "Any member fares to Denver?", None),
+            ("assistant", 2, "It’s $248 nonstop from Chicago. Sign in to check the member fare.", None))
+        BOTS[:] = [bot("default", "Hermie", "chat-main", default=True),
+                   bot("trips", "Trips", "chat-northstar", look={"shape": "wedge", "color": "orange"})]
+    if BUSY_MODE == "devices":
+        CHATS["chat-main"] = chat(("assistant", 0, "Try asking when you’re free or asking for Sam’s email.", None))
+        CHATS["chat-coach"] = chat(("assistant", 0, "Let’s find a good time for a run.", None))
+        BOTS[:] = [bot("default", "Hermie", "chat-main", default=True),
+                   bot("coach", "Coach", "chat-coach", look={"shape": "heart", "color": "pink"})]
+    if BUSY_MODE == "starters":
+        del BOTS[1:]
+    if BUSY_MODE in ("spaces", "teamwork"):
+        from datetime import datetime, timezone, timedelta
+        now = datetime.now(timezone.utc)
+        for minutes, job in zip((90, 25, 360), ROUTINES["default"]):
+            job.update(next_run_at=(now + timedelta(minutes=minutes)).isoformat(),
+                       last_run_at=(now - timedelta(minutes=minutes)).isoformat(),
+                       last_status="ok", deliver="bot-chat",
+                       state="scheduled" if job["enabled"] else "paused")
+        morning = now.astimezone().replace(hour=7, minute=0, second=0, microsecond=0)
+        if morning > now:
+            morning -= timedelta(days=1)
+        ROUTINES["default"][0].update(skill="Calendar", next_run_at=(morning + timedelta(days=1)).isoformat(),
+                                      last_run_at=morning.isoformat())
+        ROUTINES["default"][2].pop("last_run_at")
+        ROUTINES["default"][2].pop("last_status")
+        ROUTINES["default"][1].update(last_status="error", last_error="Inbox needs to reconnect.")
+        # Preserve the original bookmark paths across fixture changes.
+        for index, name, fixture, title in ((0, "rest", "chicago", "Chicago Weather"),
+                                            (2, "books", "reading", "Reading"),
+                                            (3, "forecast", "lisbon", "Lisbon this evening")):
+            path = "/demo/" + name + ".html"
+            FILES[path] = space_file(fixture)
+            notes = BOTS[index]["ui_meta"].setdefault("hermes-bot", {})
+            notes["spaces"] = {path: {"title": title, "saved": NOW - index * 60}}
+        for index, chat, outcome in ((0, "chat-main", "Snow is in the forecast for Monday, with a high of 40°."),
+                                     (3, "chat-trips", "Your flight to Lisbon dropped by $84.")):
+            CHATS[chat].append({"id": next(ROW_IDS), "role": "assistant", "content": outcome, "timestamp": NOW - 20})
+            changed(chat)
+            BOTS[index]["ui_meta"]["hermes-bot"]["read"] = NOW - 600
     if BUSY_MODE == "old-hermes":
         VERSION = "v2026.9.21"
     if "key-northwind" in BUSY_MODE or "costly-key" in BUSY_MODE:
@@ -3134,6 +4141,9 @@ if __name__ == "__main__":
         APPROVAL_MODES["garden"] = "smart"
     if BUSY_MODE == "long":
         CHATS["chat-main"] = long_chat()
+        if len(sys.argv) > 3 and sys.argv[3] == "card":
+            # An email card far up the chat (row 82), several pages above what opens.
+            CHATS["chat-main"][81]["content"] = LONG_CARD
         changed("chat-main")
     if BUSY_MODE == "notice":
         # A job the bot left running in the background finished, and Hermes told it so with a
@@ -3177,9 +4187,9 @@ if __name__ == "__main__":
             stamp += gap
             rows.append({"id": last["id"] + offset + 1, "role": role, "content": content, "timestamp": stamp})
         changed("chat-main")
-    if BUSY_MODE in ("groups", "groups-more", "groups-no-driver", "groups-pages", "groups-unheard", "groups-no-revisions", "groups-not-kept", "groups-no-edits"):
+    if BUSY_MODE in ("groups", "groups-work", "groups-more", "groups-no-driver", "groups-pages", "groups-unheard", "groups-no-revisions", "groups-not-kept", "groups-no-edits"):
         seed_groups()
-    REDIRECT_TO = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    REDIRECT_TO = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0
     if BUSY_MODE.endswith("+late-ready"):
         BUSY_MODE, LATE_READY = BUSY_MODE[:-len("+late-ready")], 0.3
     # For the modes that sign in, the extra word is how many seconds a session lasts.

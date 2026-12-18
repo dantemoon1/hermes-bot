@@ -2,144 +2,251 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hermie — A home for your Hermes bots</title>
-  <meta name="description" content="Message the bots on your own Hermes gateway in a native Mac app. Free and open source. iPhone and iPad in private testing.">
-  <meta property="og:title" content="Hermie — A home for your Hermes bots">
-  <meta property="og:description" content="One ongoing conversation per bot, group chats and a place for quick questions. A free, open-source Mac app for your own Hermes gateway.">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Hermie | Hermes in your pocket</title>
+  <meta name="description" content="Give your Hermes bots a job from your phone or Mac. Put it away and get a tap when it’s your call. Free and open source.">
+  <meta property="og:title" content="Hermie | Hermes in your pocket">
+  <meta property="og:description" content="Give your Hermes bots a job from your phone or Mac. Put it away and get a tap when it’s your call. Free and open source.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://hermiebot.com/">
   <meta property="og:image" content="https://hermiebot.com/assets/share.png">
-  <meta property="og:image:alt" content="Hermie and friends flying above a chat in Hermie for Mac.">
+  <meta property="og:image:alt" content="Hermie on iPhone and Mac.">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="assets/icon.png">
   <link rel="preload" href="assets/nunito.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="site.css">
-  <script defer src="tour.js"></script>
+  <link rel="preload" href="assets/dm-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="home.css">
+  <script defer src="invite.js"></script>
+  <script defer src="home.js"></script>
 </head>
 <body>
-  <header class="nav wrap">
-    <a class="brand" href="./"><img src="assets/wing.webp" width="40" height="40" alt="">Hermie</a>
-    <nav aria-label="Main">
-      <a href="#mobile">iPhone &amp; iPad</a>
-      <a class="privacy" href="privacy/">Privacy</a>
-      <a class="github" href="https://github.com/dantemoon1/hermes-bot">GitHub <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
-    </nav>
-  </header>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true"><defs>
+<filter id="tint" color-interpolation-filters="sRGB"><feColorMatrix id="paint" type="matrix" values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0"/></filter>
+<symbol id="apple" viewBox="0 0 24 24"><path fill="currentColor" d="M16.9 1c.2 1.4-.5 2.9-1.3 3.9-.9 1-2.2 1.8-3.6 1.7-.2-1.3.4-2.8 1.3-3.7C14.1 1.9 15.6 1.1 16.9 1ZM20.9 8.6c-2.1 1.3-2.5 2.5-2.5 4.2 0 2.1 1.3 3.8 3.1 4.5-.4 1.2-1.1 2.5-2 3.8-1 1.4-1.9 2.2-3.2 2.2-1.4 0-2.6-.9-3.9-.9-1.3 0-2.3.9-3.8.9-1.3 0-2.3-1-3.3-2.4C2.6 17.2 1 11.8 3.7 8.5c1.1-1.3 2.5-2 4.1-2 1.6 0 2.9 1.1 4.3 1.1 1.2 0 2.8-1.3 4.7-1.3 1.7 0 3.2.7 4.2 2.3Z"/></symbol>
+<symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.9 1.3 1.9 1.3 1.1 1.8 2.8 1.3 3.5 1a2.5 2.5 0 0 1 .8-1.6c-2.7-.3-5.5-1.3-5.5-6A4.7 4.7 0 0 1 5.6 8.7c-.1-.3-.5-1.5.2-3.3 0 0 1-.3 3.3 1.2a11.6 11.6 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.8.2 3 .1 3.3a4.7 4.7 0 0 1 1.3 3.2c0 4.7-2.9 5.7-5.6 6 .5.4.9 1.1.9 2.2v3.2c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></symbol>
+<symbol id="signal" viewBox="0 0 74 15" fill="currentColor"><rect x="0" y="9" width="3.4" height="5" rx="1"/><rect x="5" y="6" width="3.4" height="8" rx="1"/><rect x="10" y="3" width="3.4" height="11" rx="1"/><rect x="15" width="3.4" height="14" rx="1"/><path d="M24 4q9-8 18 0l-2 2q-7-6-14 0zm3.4 3.5q5.6-5 11.2 0l-2 2q-3.6-3-7.2 0zm3 3.1q2.6-2.5 5.2 0L33 14z"/><rect x="47" y="1" width="24" height="12" rx="3.7" fill="none" stroke="currentColor" opacity=".5"/><rect x="49" y="3" width="20" height="8" rx="2"/><rect x="72" y="5" width="1.5" height="4" rx=".7"/></symbol>
+<symbol id="search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 16l5 5 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16M4 12h16"/></symbol>
+<symbol id="menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M3 10h18M3 14h18"/></symbol>
+<symbol id="catch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h12M9 12h12M9 18h12M2 6l1 1 2-2M2 12l1 1 2-2M2 18l1 1 2-2"/></symbol>
+<symbol id="back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4l-8 8 8 8"/></symbol>
+<symbol id="up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 15l7-7 7 7"/></symbol>
+<symbol id="next" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></symbol>
+<symbol id="external" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+<symbol id="mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8M9 5a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0Z"/></symbol>
+<symbol id="qr" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3h-1M14 20h3M20 20h.01"/></symbol>
+<symbol id="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></symbol>
+</defs></svg>
+<header id="top">
+<img class="sky" src="assets/sky.webp" alt="">
+<nav class="wrap"><a class="brand" href="#top"><img src="assets/hermie.webp" alt="">Hermie</a><a href="#faq">FAQ</a><a class="git" href="https://github.com/dantemoon1/hermes-bot"><svg aria-hidden="true"><use href="#github"/></svg>GitHub</a></nav>
+<div class="intro">
+<svg class="trail" viewBox="0 0 120 90" aria-hidden="true"><path d="M0 49C51 69 87 51 75 35S36 63 84 47Q103 40 112 3" stroke="#fff" stroke-width="2.3" opacity=".93" stroke-dasharray="5 6" stroke-linecap="round" fill="none"/></svg>
+<img class="fly left" src="assets/wing.webp" alt="">
+<img class="fly right" src="assets/coach.png" alt="">
+<svg class="spark" viewBox="0 0 40 52" aria-hidden="true"><path fill="#fff" d="M27 0Q27 15 40 16 27 17 27 33 26 18 14 16 26 15 27 0M10 28Q11 39 20 40 10 41 10 52 9 41 0 40 9 39 10 28"/></svg>
+<h1>Hermes in <span>your pocket.<svg viewBox="0 0 320 21" aria-hidden="true"><path fill="#194fe5" d="M3 15C78 -2 238 -3 314 12Q324 18 311 16C228 9 116 7 8 21Q-2 22 3 15"/></svg></span></h1>
+<p>Give your bots a job. Put your phone away.<br>Get a tap when it’s your call.</p>
+<div class="actions" id="hero-actions">
+<a class="action" id="cta-mac" href="https://github.com/dantemoon1/hermes-bot/releases/latest/download/Hermie.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for Mac</a>
+<button type="button" class="action secondary" id="cta-ios" data-open-waitlist><svg aria-hidden="true"><use href="#apple"/></svg><span>Request iOS access</span></button>
+</div>
+<div class="beta"><a href="https://github.com/dantemoon1/hermes-bot">Free and open source</a><span> · </span><span id="beta-note">iPhone &amp; iPad in private beta</span></div>
+</div>
+<div class="showcase" aria-label="Hermie on iPhone">
+<figure class="phone" aria-label="Bots and group chats"><div class="screen">
+<div class="status">9:41<svg aria-hidden="true"><use href="#signal"/></svg></div>
+<div class="toolbar"><span class="glass"><svg aria-hidden="true"><use href="#menu"/></svg></span><span class="grow"></span><span class="glass"><svg aria-hidden="true"><use href="#search"/></svg></span><span class="glass"><svg aria-hidden="true"><use href="#plus"/></svg></span></div>
+<div class="catch"><svg aria-hidden="true"><use href="#catch"/></svg><span class="grow">Catch up</span><svg aria-hidden="true"><use href="#next"/></svg></div>
+<div class="contact"><img src="assets/hermie.webp" alt=""><div><b>Hermie</b><small>I found the link in Notes.</small></div><i></i></div>
+<div class="contact"><img src="assets/wedge.webp" alt=""><div><b>Alfred</b><small>Two seats together!</small></div><i></i></div>
+<div class="contact"><img src="assets/tablet.webp" alt=""><div><b>Books</b><small>Ready for chapter 9?</small></div></div>
+<div class="contact"><img src="assets/coach.png" alt=""><div><b>Coach</b><small>Nice work on that mile.</small></div></div>
+<div class="contact"><img src="assets/daily.png" alt=""><div><b>Daily</b><small>Your afternoon is free.</small></div></div>
+<div class="groups">Group Chats</div><div class="contact"><img src="assets/daily.png" alt="">Weekend plans</div><div class="contact"><img src="assets/tablet.webp" alt="">Book club</div>
+</div></figure>
+<figure class="phone dark" aria-label="Spaces with a seven-day ticket price history"><div class="screen">
+<div class="status">9:41<svg aria-hidden="true"><use href="#signal"/></svg></div>
+<div class="toolbar"><b class="grow">Spaces</b><span class="glass"><svg aria-hidden="true"><use href="#plus"/></svg></span></div>
+<div class="space"><div class="row"><img src="assets/wedge.webp" alt="">Alfred</div><h3>Olivia Rodrigo</h3><small>Chicago · 2 tickets</small>
+<strong>$268</strong><span class="down">↓ $62</span>
+<svg viewBox="0 0 170 54" aria-hidden="true"><defs><linearGradient id="chart" x2="0" y2="1"><stop stop-color="#f87937" stop-opacity=".39"/><stop offset="1" stop-color="#f87937" stop-opacity="0"/></linearGradient></defs>
+<path d="M1 7H169M1 27H169M1 47H169" stroke="#ffffff20" stroke-dasharray="3 3"/>
+<path d="M2 7 28 18 55 13 81 28 110 22 138 35 164 45V54H2Z" fill="url(#chart)"/>
+<path d="M2 7 28 18 55 13 81 28 110 22 138 35 164 45" stroke="#ff8546" stroke-width="2.8" fill="none" stroke-linejoin="round"/><circle cx="164" cy="45" r="4" fill="#ff8546" stroke="#2e2e33"/></svg>
+<div class="row dates">Mon<span>Tue</span>Wed<span>Thu</span>Fri<span>Sat</span>Sun</div></div>
+<div class="space"><div class="row"><img src="assets/tablet.webp" alt="">Book club</div><h3>Project Hail Mary</h3><small>Chapter 8 of 30</small><div style="background:#47474c;border-radius:3em;margin:3cqw 0"><div style="width:27%;height:2cqw;border-radius:3em;background:#9773ff"></div></div></div>
+</div></figure>
+<figure class="phone center" aria-label="A sample live browser search in Alfred’s chat"><div class="screen">
+<div class="status">9:41<svg aria-hidden="true"><use href="#signal"/></svg></div>
+<div class="chathead row"><span class="glass"><svg aria-hidden="true"><use href="#back"/></svg></span><div class="person"><img src="assets/wedge.webp" alt=""><span>Alfred</span></div><span class="glass"><svg aria-hidden="true"><use href="#search"/></svg></span></div>
+<div class="ask">Find two seats together for Olivia Rodrigo in Chicago. $300 max with fees.</div>
+<div class="watch">
+<div class="row watchtop"><i></i><span class="grow" id="who">Live browser</span><button id="take">Take over</button><svg aria-hidden="true"><use href="#up"/></svg></div>
+<div class="concert">
+<div class="event"><b>Olivia Rodrigo</b><small>United Center · Sat, Jul 17</small></div>
+<svg class="arena" viewBox="0 0 252 110" role="img" aria-label="Arena seating with Section 100 highlighted in blue">
+<rect x="1" y="1" width="250" height="108" rx="52" fill="#e2e7ed"/>
+<rect x="19" y="15" width="214" height="80" rx="39" fill="#c6cfdb" stroke="white" stroke-width="4"/>
+<path d="M54 0v27M198 0v27M85 0v27M167 0v27M126 0v27M54 83v27M198 83v27M85 83v27M167 83v27M126 98v12M0 55h252M7 26l42 22M7 84l42-22M245 26l-42 22M245 84l-42-22M25 6l28 34M25 104l28-34M227 6l-28 34M227 104l-28-34" stroke="white" stroke-width="3"/>
+<rect x="42" y="32" width="168" height="46" rx="20" fill="#fff" stroke="white" stroke-width="6"/>
+<g fill="#e4e9f0"><rect x="81" y="33" width="38" height="20" rx="3"/><rect x="81" y="57" width="38" height="20" rx="3"/><rect x="123" y="33" width="38" height="20" rx="3"/><rect x="123" y="57" width="38" height="20" rx="3"/><path d="M165 33h23q20 0 20 20h-43zm0 44h23q20 0 20-20h-43z"/></g>
+<path fill="#505b69" d="M50 33h23v14h5v16h-5v14H50z"/>
+<rect x="100" y="74" width="52" height="25" rx="5" fill="#2160ed" stroke="white" stroke-width="2.8"/>
+<g fill="white" text-anchor="middle" font-family="Arial,sans-serif" font-weight="700"><text transform="translate(65 55) rotate(-90)" font-size="9">STAGE</text><text x="126" y="92" font-size="16">100</text></g>
+</svg>
+<div class="seat row"><div class="grow"><b>Section 100 · Row F</b><small>2 seats together</small></div><strong>$268</strong></div>
+</div>
+<div class="caption" aria-live="polite"><span class="spinner"><i></i><i></i><i></i></span><span class="grow" id="note">Checking the final price…</span><time>0:18</time></div>
+</div>
+</div></figure>
+</div>
+</header>
+<main>
+<section class="story wrap">
+<div class="ticketart">
+<svg viewBox="0 0 44 40" class="rays" aria-hidden="true"><path d="M27 20 13 7M36 15 33 3M20 31 3 29" fill="none" stroke="#2157f2" stroke-width="4.7" stroke-linecap="round"/></svg>
+<div class="stubback"></div>
+<div class="stub">
+<div class="stubmain">SAT · JUL 17<b>Olivia<br>Rodrigo</b>
+<svg viewBox="0 0 60 60" aria-hidden="true"><path d="M30 2C29 21 25 26 7 28Q30 31 30 54Q32 31 54 28Q31 26 30 2M47 1Q47 12 37 12Q47 12 47 23Q48 12 57 12Q47 12 47 1" fill="#fff3d4"/></svg>CHICAGO · IL</div><div class="bar"></div>
+</div>
+<div class="alert"><img src="assets/wedge.webp" alt=""><div class="grow"><b>Alfred</b>2 Olivia Rodrigo tickets<span>Sec 100, Row F · $268 total</span></div><button id="purchase" aria-pressed="false">Purchase</button></div>
+</div>
+<div class="text">
+<h2>Bots that actually work for you.</h2>
+<p>Hand off the annoying stuff. Booking tickets, grabbing a dinner reservation, tracking the latest drops. Your bots only bother you when they actually need you.</p>
+</div>
+</section>
+<section class="team"><img class="sky" src="assets/sky.webp" alt="">
+<div class="wrap">
+<div class="crew" aria-hidden="true"><img src="assets/tablet.webp" alt=""><img src="assets/hermie.webp" alt=""><img src="assets/daily.png" alt=""></div>
+<h2>Put the group chat to work.</h2>
+<p>Bring your bots together with an @mention. Let them check your calendar or search your Mac from your phone.</p>
+<div class="switch" role="group" aria-label="Group chats"><button data-room="weekend" aria-pressed="true"><span class="pile"><img src="assets/hermie.webp" alt=""><img src="assets/wedge.webp" alt=""></span>Weekend plans</button>
+<button data-room="books" aria-pressed="false"><span class="pile"><img src="assets/tablet.webp" alt=""><img src="assets/daily.png" alt=""></span>Book club</button></div>
+<div class="mac" aria-label="Two example conversations in Hermie">
+<aside>
+<div class="traffic"><i></i><i></i><i></i><span class="grow"></span><svg aria-hidden="true"><use href="#search"/></svg><svg aria-hidden="true"><use href="#plus"/></svg></div>
+<div class="homeface"><img src="assets/hermie.webp" alt="">Hermie</div>
+<div class="bot"><img src="assets/wedge.webp" alt="">Alfred</div>
+<div class="bot"><img src="assets/tablet.webp" alt="">Books</div>
+<div class="bot"><img src="assets/coach.png" alt="">Coach</div>
+<div class="bot"><img src="assets/daily.png" alt="">Daily</div>
+<small>Group Chats</small>
+<button data-room="weekend" aria-pressed="true"><span class="pile"><img src="assets/hermie.webp" alt=""><img src="assets/wedge.webp" alt=""></span>Weekend plans</button>
+<button data-room="books" aria-pressed="false"><span class="pile"><img src="assets/tablet.webp" alt=""><img src="assets/daily.png" alt=""></span>Book club</button>
+<div class="server"><svg aria-hidden="true"><use href="#menu"/></svg> Home<span class="grow"></span><svg aria-hidden="true"><use href="#catch"/></svg></div>
+</aside>
+<div class="thread" aria-live="polite">
+<div class="titlebar" id="titlebar"></div>
+<div class="chatlog" id="log"></div>
+<div class="spacer"></div>
+<div class="compose"><svg aria-hidden="true"><use href="#plus"/></svg><span class="grow" id="placeholder"></span><svg aria-hidden="true"><use href="#mic"/></svg></div>
+</div>
+</div>
+</div>
+</section>
+<section class="wrap highlights" aria-label="More ways to use Hermie">
+<article>
+<div class="demo sleep">
+<div>
+<div class="row"><img src="assets/coach.png" alt="">Coach</div>
+<div><strong>7h 24m</strong> <small>avg</small></div>
+<div class="change">↑ 28m <small>this week</small></div>
+</div>
+<div class="week" role="img" aria-label="Sleep this week, Monday through Sunday. Longest on Saturday.">
+<span style="--h:4.6em">M</span><span style="--h:5.1em">T</span><span style="--h:4.2em">W</span><span style="--h:5.4em">T</span><span style="--h:4.9em">F</span><span style="--h:6em">S</span><span style="--h:5.6em">S</span>
+</div>
+</div>
+<h2>Health &amp; sleep</h2>
+<p>See how you slept this week with Coach and Apple Health.</p>
+</article>
+<article>
+<div class="demo pick">
+<div class="faces" role="group" aria-label="Pick a face">
+<button aria-label="Wedge" aria-pressed="false" data-tint="235,110,45"><img src="assets/wedge.webp" alt=""></button>
+<button aria-label="Heart" aria-pressed="false" data-tint="230,73,139"><img src="assets/coach.png" alt=""></button>
+<button aria-label="Wings" aria-pressed="true" data-tint="36,87,245"><img src="assets/wing.webp" alt=""></button>
+<button aria-label="Tablet" aria-pressed="false" data-tint="133,92,245"><img src="assets/tablet.webp" alt=""></button>
+<button aria-label="Flower" aria-pressed="false" data-tint="36,87,245"><img src="assets/daily.png" alt=""></button>
+</div>
+<div class="colors" role="group" aria-label="Pick a color">
+<button aria-label="Blue" aria-pressed="true" style="--paint:#2457f5"></button>
+<button aria-label="Violet" aria-pressed="false" style="--paint:#8655fa"></button>
+<button aria-label="Pink" aria-pressed="false" style="--paint:#ed4786"></button>
+<button aria-label="Orange" aria-pressed="false" style="--paint:#f46c27"></button>
+<button aria-label="Mint" aria-pressed="false" style="--paint:#10b98d"></button>
+</div>
+</div>
+<h2>Make every bot yours</h2>
+<p>Pick a face, a color, a model, and a personality for each bot.</p>
+</article>
+<article>
+<div class="demo updates">
+<ul>
+<li><img src="assets/wedge.webp" alt=""><div><b>Alfred</b><small>Book Kiri Ramen for 5:30?</small></div><em>Waiting</em></li>
+<li><img src="assets/daily.png" alt=""><div><b>Daily</b><small>Book club is Thursday at 7.</small></div><i aria-label="Unread"></i></li>
+</ul>
+</div>
+<h2>Catch up</h2>
+<p>One quiet list of highlights and decisions waiting for you.</p>
+</article>
+<article>
+<div class="demo voice">
+<div class="sound"><span class="wave" aria-hidden="true"></span><button id="talk" aria-label="Hold to try a sample voice message"><svg aria-hidden="true"><use href="#mic"/></svg></button><span class="wave" aria-hidden="true"></span></div>
+<output id="transcript" for="talk">Hold to talk</output>
+</div>
+<h2>Voice</h2>
+<p>Say what you need. Hermie transcribes it right on your device.</p>
+</article>
+</section>
+<section class="wrap faq" id="faq">
+<div class="text"><h2>Your bots.<br>Your server.</h2><p>Connect to your own Hermes server. No extra account.</p>
+<p><a href="https://github.com/dantemoon1/hermes-bot">Free and open source <svg aria-hidden="true"><use href="#external"/></svg></a></p></div>
+<div>
+<details><summary>How do I get started? <svg aria-hidden="true"><use href="#plus"/></svg></summary><p>Connect to the <a href="https://github.com/NousResearch/hermes-agent">Hermes</a> gateway on your Mac or server. Starting fresh? <a href="https://github.com/dantemoon1/hermes-bot/releases/latest/download/Hermie.dmg">Download for Mac</a> and let Hermie help install Hermes. You cover your own hosting and model costs.</p></details>
+<details id="beta"><summary>Can I use it on iPhone or iPad? <svg aria-hidden="true"><use href="#plus"/></svg></summary><p id="beta-faq-copy">Both apps are in private beta through TestFlight. <button type="button" class="link-btn" data-open-waitlist>Request access</button> and we’ll email you an invite. Your chats and Spaces stay in sync across iPhone, iPad and Mac.</p></details>
+<details><summary>What if I close the app? <svg aria-hidden="true"><use href="#plus"/></svg></summary><p>Your bots keep working on your server. Follow progress on your Lock Screen, get encrypted notifications or open Catch up later. Routines can refresh a Space with results like the latest ticket prices. Keep your gateway reachable over a private connection such as Tailscale when you’re away.</p></details>
+<details><summary>What can my bots see? <svg aria-hidden="true"><use href="#plus"/></svg></summary><p>You choose which devices and apps to connect. Coach can use sleep and workouts from Health. Your Mac can look up notes, files and messages while it’s awake. Results go to your Hermes gateway and the providers you configure.</p></details>
+</div>
+</section>
+</main>
+<div class="footer"><footer class="wrap"><a href="#top" class="brand"><img src="assets/wing.webp" alt="">Hermie</a><small>Not affiliated with Nous Research.</small><a href="privacy/">Privacy</a><a href="https://github.com/dantemoon1/hermes-bot">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a><a href="https://github.com/dantemoon1/hermes-bot/releases/latest/download/Hermie.dmg">Download for Mac</a></footer></div>
 
-  <main>
-    <section class="hero" aria-labelledby="title">
-      <div class="sky" aria-hidden="true">
-        <div class="clouds"></div>
-        <div class="flight">
-          <svg viewBox="0 0 1440 540" preserveAspectRatio="none" fill="none">
-            <g stroke="white" stroke-width="3" stroke-linecap="round" stroke-dasharray="7 12">
-              <path d="M-12 285C80 317 182 255 145 219C110 185 58 266 152 278Q209 286 269 196"/>
-              <path d="M1451 218C1310 192 1329 358 1260 339C1214 326 1265 263 1304 324Q1336 383 1165 414"/>
-            </g>
-            <path id="glint" d="M0-14Q1-1 11 0 1 1 0 14-1 1-11 0-1-1 0-14" fill="white" transform="translate(357 123)"/>
-            <g fill="white">
-              <use href="#glint" transform="translate(564 34) scale(.66)"/>
-              <use href="#glint" transform="translate(869 117) scale(.74)"/>
-              <use href="#glint" transform="translate(71 238) scale(.8)"/>
-              <use href="#glint" transform="translate(4 49) scale(.55)"/>
-              <use href="#glint" transform="translate(-30 276) scale(.5)"/>
-              <circle cx="215" cy="137" r="3"/><circle cx="310" cy="334" r="3.5"/>
-              <circle cx="1225" cy="164" r="3"/><circle cx="1075" cy="338" r="3.5"/>
-            </g>
-          </svg>
-          <img class="fly hermie" src="assets/wing.webp" alt="">
-          <img class="fly garden" src="assets/flower.webp" alt="">
-          <img class="fly trips" src="assets/wedge.webp" alt="">
-          <img class="fly books" src="assets/tablet.webp" alt="">
+<dialog class="sheet" id="waitlist-dialog" aria-labelledby="waitlist-title">
+  <div class="sheet-card">
+    <button type="button" class="sheet-close" data-close-dialog aria-label="Close"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+    <div id="waitlist-form-wrap">
+      <img class="sheet-mark" src="assets/wing.webp" alt="">
+      <h2 id="waitlist-title">Get the TestFlight link</h2>
+      <p>Hermie for iPhone and iPad is in private beta. Leave your email and we’ll send you the TestFlight link when it’s ready.</p>
+      <form class="waitlist-form" id="waitlist-form" novalidate>
+        <input class="hp" type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
+        <div class="waitlist-row">
+          <input type="email" id="waitlist-email" name="email" required autofocus placeholder="you@example.com" autocomplete="email" inputmode="email" aria-label="Email address">
+          <button type="submit" id="waitlist-submit">Notify me</button>
         </div>
-      </div>
-      <h1 id="title">A home for your<br>Hermes bots.</h1>
-      <p class="intro">Hermie is a native Mac app for chatting with the bots on your own Hermes gateway.</p>
-      <a class="download" href="https://github.com/dantemoon1/hermes-bot/releases/latest/download/Hermes.Bot.dmg">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M16.9 1c.2 1.4-.5 2.9-1.3 3.9-.9 1-2.2 1.8-3.6 1.7-.2-1.3.4-2.8 1.3-3.7C14.1 1.9 15.6 1.1 16.9 1ZM20.9 8.6c-2.1 1.3-2.5 3-2.5 4.2 0 2.1 1.3 3.8 3.1 4.5-.4 1.2-1.1 2.5-2 3.8-1 1.4-1.9 2.2-3.2 2.2-1.4 0-2.1-.9-3.9-.9-1.7 0-2.6.9-3.8.9-1.3 0-2.3-1-3.3-2.4C2.6 17.2 1 11.8 3.7 8.5c1.1-1.3 2.6-2 4.2-2 1.6 0 3.2 1 4.2 1 1 0 2.9-1.2 4.6-1.1 1.3 0 3.1.4 4.2 2.2Z"/>
-        </svg>
-        Download for Mac
-      </a>
-      <p class="fine">Free &amp; open source <span>·</span> macOS 15+</p>
+        <div class="waitlist-status" id="waitlist-status" role="status" aria-live="polite"></div>
+      </form>
+    </div>
+    <div class="sheet-done" id="waitlist-done" hidden>
+      <div class="sheet-badge"><svg aria-hidden="true"><use href="#check"/></svg></div>
+      <h2 id="waitlist-done-title">You’re on the list.</h2>
+      <p>We’ll email <strong id="waitlist-done-email"></strong> when your TestFlight invite is ready.</p>
+      <button type="button" class="action" data-close-dialog>Done</button>
+    </div>
+  </div>
+</dialog>
 
-      <figure class="tour" aria-label="Explore Hermie for Mac">
-        <a class="window" href="assets/bot.webp" aria-label="Enlarge Mac screenshot" aria-describedby="screen">
-          <img id="screen" src="assets/bot.webp" width="1880" height="1200" fetchpriority="high" alt="Trips suggests a walk through Lisbon and a rainy day alternative, beside a list of bots and groups.">
-          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <circle cx="10" cy="10" r="7"/><path d="M15 15l6 6M10 7v6M7 10h6"/>
-          </svg>
-        </a>
-        <figcaption>
-          <div class="choices" role="group" aria-label="Mac screenshots" hidden>
-            <button type="button" aria-pressed="true" data-image="bot">Bot chat</button>
-            <button type="button" aria-pressed="false" data-image="details">Bot details</button>
-            <button type="button" aria-pressed="false" data-image="group">Group chat</button>
-            <button type="button" aria-pressed="false" data-image="chats">Chats</button>
-          </div>
-          <div class="captions" aria-live="polite">
-            <div id="bot">
-              <h2>One bot, one ongoing chat.</h2>
-              <p>Each Hermes profile gets a face and a permanent conversation. Pick Trips from the list and you’re back to planning Lisbon.</p>
-            </div>
-            <div id="details" hidden>
-              <h2>Tell Trips how you travel.</h2>
-              <p>Click a bot’s name to edit its personality, change its face or choose a model. Hermie saves your changes on your gateway.</p>
-            </div>
-            <div id="group" hidden>
-              <h2>Get everyone in the same room.</h2>
-              <p>Bring two to six bots into a group. Ask Trips and Garden to work out what needs watering before you leave, or use @ to ask just one of them.</p>
-            </div>
-            <div id="chats" hidden>
-              <h2>A separate place for one-offs.</h2>
-              <p>Start a fresh chat on your default profile. Give it its own model, branch off to try another idea or archive it when you’re done.</p>
-            </div>
-          </div>
-        </figcaption>
-      </figure>
-    </section>
-
-    <section id="mobile" class="wrap mobile">
-      <div class="devices">
-        <img class="ipad" src="assets/ipad.webp" loading="lazy" width="1350" height="950" alt="Hermie on iPad with the bot list and Lisbon itinerary side by side.">
-        <img class="iphone" src="assets/iphone.webp" loading="lazy" width="540" height="1174" alt="Hermie on iPhone showing the same bots and group chats.">
-      </div>
-      <div class="mobile-copy">
-        <p class="label">iPhone &amp; iPad</p>
-        <h2>Take your bots <br>with you.</h2>
-        <p>Open the same chats on your phone or iPad. Get a notification when a bot replies or needs your approval.</p>
-        <p class="availability">In private testing on TestFlight.</p>
-      </div>
-    </section>
-
-    <section class="wrap answers" aria-labelledby="faq">
-      <h2 id="faq">Before you install</h2>
-      <details open>
-        <summary>Do I need Hermes already?</summary>
-        <p>Hermie connects to <a href="https://github.com/NousResearch/hermes-agent">Hermes</a>, the open-source agent you run on your own computer or server. If you have a gateway, enter its address and sign in with your token or password. Starting fresh? Hermie can install Hermes on your Mac and help you choose a model provider.</p>
-      </details>
-      <details>
-        <summary>Where do my chats go?</summary>
-        <p>Messages and files go directly to your Hermes gateway. There’s no Hermie account or chat server. If you turn on mobile notifications, the relay passes on encrypted previews it can’t read. <a href="privacy/">Read about privacy</a>.</p>
-      </details>
-      <details>
-        <summary>What does it cost?</summary>
-        <p>Hermie is free and <a href="https://github.com/dantemoon1/hermes-bot">open source</a>. You bring your own model provider and hosting. Any charges for those are separate.</p>
-      </details>
-      <details>
-        <summary>How do I install it on my Mac?</summary>
-        <p><a href="https://github.com/dantemoon1/hermes-bot/releases/latest/download/Hermes.Bot.dmg">Download the disk image</a>, open it and drag Hermes Bot into Applications. It works on Apple silicon and Intel Macs running macOS 15 or later.</p>
-        <p>The file keeps the app’s original name, Hermes Bot, so earlier installs update in place. Once it’s open, it’s Hermie.</p>
-      </details>
-    </section>
-  </main>
-  <footer class="wrap">
-    <a class="brand" href="./"><img src="assets/hermie.webp" width="34" height="34" alt="">Hermie</a>
-    <span>Not affiliated with Nous Research.</span>
-    <a href="privacy/">Privacy</a>
-    <a href="https://github.com/dantemoon1/hermes-bot">GitHub</a>
-  </footer>
-  <dialog aria-label="Mac screenshot">
-    <form method="dialog"><button aria-label="Close">×</button></form>
-    <div class="zoom" tabindex="0" role="region" aria-label="Enlarged screenshot"></div>
-  </dialog>
+<dialog class="sheet" id="qr-dialog" aria-labelledby="qr-title">
+  <div class="sheet-card qr-card">
+    <button type="button" class="sheet-close" data-close-dialog aria-label="Close"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+    <h2 id="qr-title">Join on iPhone or iPad</h2>
+    <p>Scan with your camera to open Hermie in TestFlight.</p>
+    <div class="qr-wrap"><img id="qr-code" alt="TestFlight invitation QR code"></div>
+    <a class="action" id="qr-link" href="#">Open TestFlight</a>
+  </div>
+</dialog>
 </body>
 </html>

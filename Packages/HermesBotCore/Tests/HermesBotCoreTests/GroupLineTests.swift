@@ -1,5 +1,6 @@
 import Foundation
 import HermesKit
+import HermesBotUI
 import Testing
 @testable import HermesBotCore
 import PretendGateway
@@ -14,6 +15,66 @@ struct GroupLineTests {
             try #require(Date.now < deadline, "Still waiting after \(seconds) seconds: \(what)")
             try await Task.sleep(for: .milliseconds(25))
         }
+    }
+
+    @Test func aGroupDestinationWaitsForTheFirstListOnEachConnection() async throws {
+        let pretend = try await Pretend(whenBusy: "groups")
+        let suite = "GroupLineTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
+        let state = roster.groupState
+        #expect(state.awaitingGroupList)
+        await roster.load()
+        try await soon("the first list") { !state.awaitingGroupList }
+        #expect(roster.groups.contains { $0.id == "room-weekend" })
+        state.listedOnce = false
+        #expect(state.awaitingGroupList)
+        state.reset()
+        #expect(state.awaitingGroupList)
+        state.phase = .unsupported
+        #expect(!state.awaitingGroupList)
+    }
+
+    @Test func reloadBeforeSubmissionLeavesAnExplicitRetryWithTheSameFilesAndID() async throws {
+        let pretend = try await Pretend(whenBusy: "groups")
+        let suite = "GroupLineTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
+        await roster.load()
+        try await soon("the groups") { !roster.groups.isEmpty }
+        let group = try #require(roster.groups.first { $0.id == "room-weekend" })
+        let room = roster.room(for: group)
+        try await soon("the log") { room.phase == .loaded }
+        let file = PickedFile(name: "notes.txt", data: Data("hello".utf8), type: "text/plain", isPicture: false)
+        room.attachments = [file]
+        room.draft = "@garden lost receipt"
+        var outcomes: [Bool] = []
+        room.shareReview = ShareReview(begin: {}, finish: { outcomes.append($0) })
+        var accepted = 0
+        roster.send(in: group) { accepted += 1 }
+        let id = try #require(room.sending.first?.id)
+        room.draft = "next"
+        // A full reload advances the connection generation before the send task runs.
+        await roster.load()
+        try await soon("the interrupted send") { room.outgoing(id)?.going == .refused }
+        #expect(room.outgoing(id)?.picked == [file])
+        #expect(outcomes.isEmpty)
+        #expect(accepted == 0)
+        #expect(room.draft == "next")
+        #expect(room.attachments.isEmpty)
+        // The explicit retry itself loses the socket after acceptance. A retry of
+        // this event id still makes one message, with one copy of the file.
+        roster.deliver(id, in: group) { accepted += 1 }
+        try await soon("the accepted message") { room.sending.isEmpty }
+        let matches = room.events.filter { $0.kind == "message.user" && $0.payload["thread_id"]?.stringValue == id }
+        try #require(matches.count == 1)
+        #expect(outcomes == [true])
+        #expect(accepted == 1)
+        #expect(matches.first?.files.map(\.name) == ["notes.txt"])
+        #expect(room.draft == "next")
+        #expect(room.attachments.isEmpty)
     }
 
     @Test func seatsWorkAndTurnsAreSaidByName() async throws {
@@ -38,18 +99,23 @@ struct GroupLineTests {
         }
 
         let name = roster.name(of: seat)
-        #expect(roster.workLine(.init(memberID: seat.id, status: "running"), in: group, isStopping: false) == "\(name) is working…")
-        #expect(roster.workLine(.init(memberID: seat.id, status: "running", tool: "terminal"), in: group, isStopping: false) == "\(name) · terminal…")
-        #expect(roster.workLine(.init(memberID: seat.id, status: "running"), in: group, isStopping: true) == "Stopping…")
-        #expect(roster.workLine(.init(memberID: seat.id, status: "stopping"), in: group, isStopping: false) == "Stopping…")
-
-        #expect(roster.turnLine(GroupStatus(), in: group) == nil)
-        let one = GroupStatus(work: [.init(memberID: seat.id, status: "queued")])
-        #expect(roster.turnLine(one, in: group) == "\(name) is waiting for a turn")
+        let room = GroupRoom(id: group.id)
+        #expect(roster.teamProgress(in: group, room: room) == nil)
+        room.status = GroupStatus(work: [.init(memberID: seat.id, status: "queued")])
+        let began = try #require(room.workBegan)
+        let queued = WorkStep(member: name, title: "Up next", queued: true)
+        #expect(roster.teamProgress(in: group, room: room) ==
+                WorkProgress(began: began, team: name + " is up next", queued: true, steps: [queued]))
         if group.members.count > 1 {
             let other = group.members[1]
-            let two = GroupStatus(work: [.init(memberID: seat.id, status: "queued"), .init(memberID: other.id, status: "queued"), .init(memberID: other.id, status: "running")])
-            #expect(roster.turnLine(two, in: group) == "\(name) and \(roster.name(of: other)) are waiting for a turn")
+            let active = roster.name(of: other)
+            room.status = GroupStatus(work: [.init(memberID: seat.id, status: "queued"),
+                                             .init(memberID: other.id, status: "running", tool: "terminal")])
+            let steps = [WorkStep(member: active, title: "Terminal"), queued]
+            #expect(roster.teamProgress(in: group, room: room) == WorkProgress(began: began, team: active, steps: steps))
+            room.isStopping = true
+            #expect(roster.teamProgress(in: group, room: room) ==
+                    WorkProgress(began: began, stopping: true, team: active, steps: steps))
         }
     }
 

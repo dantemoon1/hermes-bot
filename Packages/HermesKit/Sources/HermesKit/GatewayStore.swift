@@ -51,6 +51,9 @@ public struct GatewayStore: Sendable {
         case gateway(SavedGateway)
         /// An address is saved, but its token is missing from the Keychain or can't be read.
         case unreadable(address: String)
+        /// An address is saved, but the Keychain is currently locked (`errSecInteractionNotAllowed`).
+        /// Retry once the device unlocks instead of asking the person to disconnect.
+        case locked(address: String)
         /// Hermes on this Mac, which takes no token: nothing secret is kept for it.
         case thisMac
         /// Signed in with a username and password.
@@ -60,7 +63,6 @@ public struct GatewayStore: Sendable {
     private let suite: String?
     private let service: String
     private static let addressKey = "gateway.address"
-    private static let plainHTTPKey = "gateway.plainHTTPChosen"
     private static let thisMacKey = "gateway.thisMac"
     private static let nicknameKey = "gateway.nickname"
     private static let nicknameStandingKey = "gateway.nicknameStanding"
@@ -161,7 +163,6 @@ public struct GatewayStore: Sendable {
         if !isThisMac { forgetNickname() }
         defaults.set(true, forKey: Self.thisMacKey)
         defaults.removeObject(forKey: Self.addressKey)
-        defaults.removeObject(forKey: Self.plainHTTPKey)
         defaults.removeObject(forKey: Self.providerKey)
         defaults.removeObject(forKey: Self.usernameKey)
     }
@@ -176,22 +177,32 @@ public struct GatewayStore: Sendable {
         defaults.string(forKey: Self.addressKey).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// Whether the person chose plain http for the saved address themselves. When they did
-    /// not, a token goes over http only while the address is a private one.
-    public var plainHTTPChosen: Bool { defaults.bool(forKey: Self.plainHTTPKey) }
-
     /// Reads what is saved. The Keychain may stop to ask the person's leave, so don't call
     /// this on the main thread.
     public func read() -> Saved {
         if isThisMac { return .thisMac }
         guard let address else { return .nothing }
         var query = item(for: address)
+        query[kSecReturnAttributes] = true
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
         var found: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess,
-              let data = found as? Data, let token = String(data: data, encoding: .utf8), !token.isEmpty
+        let status = SecItemCopyMatching(query as CFDictionary, &found)
+        if status == errSecInteractionNotAllowed { return .locked(address: address) }
+        guard status == errSecSuccess,
+              let row = found as? [CFString: Any],
+              let data = row[kSecValueData] as? Data,
+              let token = String(data: data, encoding: .utf8), !token.isEmpty
         else { return .unreadable(address: address) }
+        #if os(iOS)
+        if let accessible = row[kSecAttrAccessible] as? String,
+           accessible != (kSecAttrAccessibleAfterFirstUnlock as String) {
+            _ = SecItemUpdate(
+                item(for: address) as CFDictionary,
+                [kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock] as CFDictionary
+            )
+        }
+        #endif
         if let provider = defaults.string(forKey: Self.providerKey), !provider.isEmpty {
             return .signedIn(SavedSignIn(address: address, provider: provider, username: defaults.string(forKey: Self.usernameKey) ?? "", refreshToken: token))
         }
@@ -200,21 +211,21 @@ public struct GatewayStore: Sendable {
 
     /// Saves the gateway in place of any saved before. If the Keychain refuses, what was
     /// saved before is left as it was.
-    public func save(_ gateway: SavedGateway, plainHTTPChosen: Bool = false) throws {
-        try keep(gateway.token, for: gateway.address, plainHTTPChosen: plainHTTPChosen)
+    public func save(_ gateway: SavedGateway) throws {
+        try keep(gateway.token, for: gateway.address)
         defaults.removeObject(forKey: Self.providerKey)
         defaults.removeObject(forKey: Self.usernameKey)
     }
 
     /// Saves a signed-in gateway in place of any saved before, or the new token of the one
     /// already saved. If the Keychain refuses, what was saved before is left as it was.
-    public func save(_ signIn: SavedSignIn, plainHTTPChosen: Bool = false) throws {
-        try keep(signIn.refreshToken, for: signIn.address, plainHTTPChosen: plainHTTPChosen)
+    public func save(_ signIn: SavedSignIn) throws {
+        try keep(signIn.refreshToken, for: signIn.address)
         defaults.set(signIn.provider, forKey: Self.providerKey)
         defaults.set(signIn.username, forKey: Self.usernameKey)
     }
 
-    private func keep(_ secret: String, for address: String, plainHTTPChosen: Bool) throws {
+    private func keep(_ secret: String, for address: String) throws {
         let gateway = SavedGateway(address: address, token: secret)
         let previous = self.address
         // A name was given to the gateway it named, not to whatever comes after it.
@@ -222,15 +233,21 @@ public struct GatewayStore: Sendable {
         let token = Data(gateway.token.utf8)
         // An item may already be there for this address: the same gateway saved again, or one
         // left behind when preferences were cleared.
-        var status = SecItemUpdate(item(for: gateway.address) as CFDictionary, [kSecValueData: token] as CFDictionary)
+        var update: [CFString: Any] = [kSecValueData: token]
+        #if os(iOS)
+        update[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+        #endif
+        var status = SecItemUpdate(item(for: gateway.address) as CFDictionary, update as CFDictionary)
         if status == errSecItemNotFound {
             var new = item(for: gateway.address)
             new[kSecValueData] = token
+            #if os(iOS)
+            new[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+            #endif
             status = SecItemAdd(new as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw Failure.keychain(status) }
         defaults.set(gateway.address, forKey: Self.addressKey)
-        defaults.set(plainHTTPChosen, forKey: Self.plainHTTPKey)
         defaults.removeObject(forKey: Self.thisMacKey)
         if let previous, previous != gateway.address { SecItemDelete(item(for: previous) as CFDictionary) }
     }
@@ -239,7 +256,6 @@ public struct GatewayStore: Sendable {
     /// the address is forgotten either way, so the app does not go on using it.
     public func clear() throws {
         defaults.removeObject(forKey: Self.addressKey)
-        defaults.removeObject(forKey: Self.plainHTTPKey)
         defaults.removeObject(forKey: Self.thisMacKey)
         defaults.removeObject(forKey: Self.providerKey)
         defaults.removeObject(forKey: Self.usernameKey)

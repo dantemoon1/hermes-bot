@@ -12,7 +12,25 @@ export const deviceSchema = z.object({
 export type Device = z.infer<typeof deviceSchema>;
 
 const id = z.string().regex(/^[a-f0-9]{32}$/);
-/** Every kind of event this relay passes on. One it does not know is answered `ignored`. */
+export const activitySchema = z.object({
+  device_token: tokenSchema,
+  activity_token: tokenSchema,
+  thread_id: id,
+  started_at: z.number().int().positive(),
+}).strict();
+export type Activity = z.infer<typeof activitySchema>;
+
+// A separate kind lets an older relay ignore these and keep sending ordinary banners.
+export const changeSchema = z.object({
+  v: z.literal(1),
+  kind: z.literal('activity'),
+  thread_id: id,
+  changed_at: z.number().int().positive(), // Unix milliseconds at the hook, unchanged on retry
+  phase: z.enum(['working', 'waiting', 'finished', 'failed', 'stopped']),
+}).strict();
+export type Change = z.infer<typeof changeSchema>;
+
+/** Banner kinds. A kind from a newer plugin is answered `ignored`. */
 export const kinds = ['reply', 'approval', 'clarify', 'input', 'turn_error'] as const;
 
 /** Strict: a field that is not here could be something readable, and is refused. */
@@ -30,6 +48,9 @@ export type PushEvent = z.infer<typeof eventSchema>;
 export type Command =
   | { action: 'register'; device: Device }
   | { action: 'forget'; token: string }
+  | { action: 'track'; activity: Activity }
+  | { action: 'untrack'; token: string }
+  | { action: 'change'; change: Change }
   | { action: 'notify'; event: PushEvent };
 
 export async function sha256(value: string): Promise<string> {

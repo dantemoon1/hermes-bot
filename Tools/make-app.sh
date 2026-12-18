@@ -1,12 +1,12 @@
 #!/bin/sh
-# Builds "Hermes Bot.app" into build/.
+# Builds "Hermie.app" into build/.
 #
 #   Tools/make-app.sh                     signed for this Mac only (ad hoc), updates off
 #   SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" Tools/make-app.sh
 #                                         signed to give to other people
 #   NOTARY_PROFILE=name                   with a Developer ID: also has Apple notarise
 #                                         it, so it opens on other Macs without a warning,
-#                                         and makes build/Hermes Bot.dmg to hand out.
+#                                         and makes build/Hermie.dmg to hand out.
 #                                         Make the profile once with
 #                                         `xcrun notarytool store-credentials name`.
 #   VERSION=1.2.3 BUILD=42                the version shown, and a build number that only
@@ -30,9 +30,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-# The bundle's file keeps its name: Sparkle installs an update in place of the copy there,
-# and the release's disk image and feed are named after it. What a person reads is Hermie.
-NAME="Hermes Bot"
+# The bundle is named Hermie.app (preserving existing machine identifiers such as
+# BUNDLE_ID and CFBundleExecutable so Keychain, TCC permissions, and iCloud sync keep working).
+NAME="Hermie"
 SHOWN="Hermie"
 BUNDLE_ID="${BUNDLE_ID:-com.dantemoon1.hermes-bot}"
 VERSION="${VERSION:-0.2.0}"
@@ -124,6 +124,7 @@ if [ -n "$PROFILE" ]; then
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>com.apple.security.automation.apple-events</key><true/><key>com.apple.security.personal-information.calendars</key><true/><key>com.apple.security.personal-information.reminders</key><true/><key>com.apple.security.personal-information.addressbook</key><true/>
     <key>com.apple.application-identifier</key><string>$PREFIX.$BUNDLE_ID</string>
     <key>com.apple.developer.team-identifier</key><string>$TEAM</string>
     <key>keychain-access-groups</key>
@@ -158,7 +159,7 @@ PRODUCTS="$(swift build -c release --package-path App --product HermesBot $flags
 BIN="$PRODUCTS/HermesBot"
 
 APP="build/$NAME.app"
-# Only what this script makes is cleared: build/ holds other things too.
+# Only what this script makes is cleared: build/ holds other things too (design mock-ups).
 rm -rf "$APP" "build/$NAME.dmg" "build/$NAME.dmg.sha256" "build/$NAME.zip" build/appcast.xml build/AppIcon.iconset
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/HermesBot"
@@ -229,8 +230,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <dict>
         <key>NSAllowsArbitraryLoads</key><true/>
     </dict>
+    <key>NSBonjourServices</key>
+    <array><string>_hermie._tcp</string></array>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Hermie uses your Desktop folder for file searches and commands you allow.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Hermie uses your Documents folder for file searches and commands you allow.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Hermie uses your Downloads folder for file searches and commands you allow.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Hermie searches your private notes when you ask a bot.</string>
+    <key>NSContactsUsageDescription</key>
+    <string>Hermie looks up names, numbers and email addresses in your contacts when you ask a bot.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Hermie reads and creates calendar events when you ask a bot.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Hermie reads, creates and completes reminders when you ask a bot.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Hermie connects to your Hermes gateway, which may be on your local network.</string>$UPDATES$SYNCING
+    <string>Hermie connects to your Hermes server and can help nearby devices find it when you choose.</string>$UPDATES$SYNCING
 </dict>
 </plist>
 PLIST
@@ -250,7 +267,8 @@ if [ -n "$PROFILE" ]; then
     cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
     codesign --force $RUNTIME "$STAMP" --entitlements "$WORK/entitlements.plist" --sign "$IDENTITY" "$APP"
 else
-    sign "$APP"
+    echo '<plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/><key>com.apple.security.personal-information.calendars</key><true/><key>com.apple.security.personal-information.reminders</key><true/><key>com.apple.security.personal-information.addressbook</key><true/></dict></plist>' > "$WORK/entitlements.plist"
+    codesign --force $RUNTIME "$STAMP" --entitlements "$WORK/entitlements.plist" --sign "$IDENTITY" "$APP"
 fi
 codesign --verify --deep --strict "$APP"
 # Run once before it goes anywhere: macOS kills an app whose profile does not match its

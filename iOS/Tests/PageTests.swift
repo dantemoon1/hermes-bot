@@ -18,12 +18,13 @@ struct PageTests {
     final class Shown {
         let view: PageView
         let store: WKWebsiteDataStore
-        let keeper = PageFrame.Keeper()
+        let keeper: PageFrame.Keeper
         let window: UIWindow
         var news: [PageNews] = []
         var opened: [URL] = []
 
-        init(width: CGFloat = 340, height: CGFloat = 120) async throws {
+        init(width: CGFloat = 340, height: CGFloat = 120, space: Bool = false) async throws {
+            keeper = PageFrame.Keeper(isSpace: space)
             #expect(PageKeeping.canKeepIn)
             let rules = try #require(await PageKeeping.rules.value)
             store = try #require(PageKeeping.closedStore())
@@ -73,6 +74,40 @@ struct PageTests {
                 view.evaluateJavaScript(script) { value, error in done.resume(returning: value.map { "\($0)" } ?? "error: \(error?.localizedDescription ?? "nothing")") }
             }
         }
+    }
+
+    @Test func snapshotStopsAtTheCardEdgeAndRequiresAnAttachedPage() async throws {
+        let capture = SpaceCapture()
+        let shown = try await Shown(width: 340, height: 440, space: true)
+        defer { shown.done() }
+        capture.view = shown.view
+        shown.show("<div style='height:440px;background:green'>A tall Space</div>")
+        try await shown.wait("Space preview") { shown.height != nil }
+        let image = try #require(await capture.picture(height: 280))
+        #expect(image.size == CGSize(width: 340, height: 280))
+        shown.view.removeFromSuperview()
+        #expect(await capture.picture(height: 280) == nil)
+    }
+
+    @Test func spacesGetLayoutSignalsWithoutTheChatBridge() async throws {
+        let shown = try await Shown(space: true)
+        defer { shown.done() }
+        let source = """
+        <style>[data-space-view=card] .more {display:none}</style>
+        <div style="height:50px;width:var(--space-width)">Now</div><div class="more" style="height:120px">Later</div>
+        """
+        shown.show(PageKeeping.document(source, scheme: .dark, space: .card))
+        try await shown.wait("compact page") { shown.height != nil }
+        #expect(await shown.page("document.documentElement.dataset.spaceView") == "card")
+        #expect(await shown.page("document.querySelector('.more').offsetHeight") == "0")
+        #expect(await shown.page("typeof window.hermes?.send") == "undefined")
+        #expect(await shown.page("typeof window.webkit?.messageHandlers?.hermesSend") == "undefined")
+        #expect(await shown.page("getComputedStyle(document.documentElement).getPropertyValue('--space-max-height').trim()") == "280px")
+        shown.news.removeAll()
+        shown.show(PageKeeping.document(source, scheme: .light, space: .detail))
+        try await shown.wait("expanded page") { shown.height != nil }
+        #expect(await shown.page("document.querySelector('.more').offsetHeight") == "120")
+        #expect(await shown.page("typeof window.hermes?.send") == "undefined")
     }
 
     /// Counts whoever connects to a port on this Mac (the simulator shares its network).

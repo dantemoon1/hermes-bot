@@ -43,10 +43,59 @@ struct GroupComposer: View {
         typing = true
     }
 
+    private var canRecord: Bool {
+        room.draft.isEmpty && room.attachments.isEmpty && room.filesBeingRead == 0 &&
+            !room.status.isWorking && room.status.approvals.isEmpty && !room.isStopping &&
+            roster.runsGroups && !roster.isDeleting(group)
+    }
+
+    private func attachVoice(_ clip: VoiceClip) {
+        guard takesFiles, room.canAttach else { return }
+        room.attach([clip.url])
+        clip.keepWhileReading { [room] in room.filesBeingRead > 0 }
+    }
+
     var body: some View {
         let theme = Theme(scheme)
         let canStop = room.status.isWorking && !hasWords
         GlassEffectContainer(spacing: 8) {
+            VoiceComposer(voice: .draft(for: room), key: "group:\(group.id)", roster: roster,
+                          available: { canRecord },
+                          typing: typing, send: { words, accepted in
+                              room.draft = words
+                              roster.send(in: group, onAccepted: accepted)
+                              return room.draft.isEmpty
+                          },
+                          keep: { room.draft = $0 }, canAttach: takesFiles && room.canAttach, attach: attachVoice) {
+                ordinary(theme, canStop: canStop)
+            }
+            .id(ObjectIdentifier(room))
+        }
+        // The bots to name float above the box, over the chat.
+        .overlay(alignment: .top) {
+            Group {
+                if !mentions.isEmpty {
+                    GroupMentionMenu(handles: mentions, group: group, roster: roster, choose: choose)
+                        .padding(.leading, takesFiles ? 56 : 0)
+                }
+            }
+            .alignmentGuide(.top) { $0[.bottom] + 8 }
+        }
+        .onChange(of: mentions.isEmpty, initial: true) { namesShown(!mentions.isEmpty) }
+        .chatColumn()
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        // Return in this box is a new line, which would close the menu and name no one: with
+        // the menu open it names the bot typed, or the first, and adds no line. Not Shift-Return.
+        .onChange(of: room.draft) { old, new in
+            defer { asksForLine = false }
+            guard new == old + "\n", !asksForLine, let handle = returnChoice(for: old) else { return }
+            room.draft = old
+            choose(handle)
+        }
+    }
+
+    private func ordinary(_ theme: Theme, canStop: Bool) -> some View {
         HStack(alignment: .bottom, spacing: 8) {
             if takesFiles {
                 AttachPlus(
@@ -77,6 +126,8 @@ struct GroupComposer: View {
                         round("arrow.up", "Send", theme) { roster.send(in: group) }
                         .disabled(!hasWords)
                         .opacity(hasWords ? 1 : 0.35)
+                    } else if canRecord {
+                        VoiceMicrophone(theme: theme)
                     }
                 }
             }
@@ -84,29 +135,6 @@ struct GroupComposer: View {
             // Liquid Glass, with the plus beside it, as Messages has them; what is typed stays
             // readable over whatever scrolls under it. Still to a touch: it is typed in.
             .floating(in: RoundedRectangle(cornerRadius: 24, style: .continuous), theme: theme, glass: true, interactive: false)
-        }
-        }
-        // The bots to name float above the box, over the chat.
-        .overlay(alignment: .top) {
-            Group {
-                if !mentions.isEmpty {
-                    GroupMentionMenu(handles: mentions, group: group, roster: roster, choose: choose)
-                        .padding(.leading, takesFiles ? 56 : 0)
-                }
-            }
-            .alignmentGuide(.top) { $0[.bottom] + 8 }
-        }
-        .onChange(of: mentions.isEmpty, initial: true) { namesShown(!mentions.isEmpty) }
-        .chatColumn()
-        .padding(.top, 6)
-        .padding(.bottom, 8)
-        // Return in this box is a new line, which would close the menu and name no one: with
-        // the menu open it names the bot typed, or the first, and adds no line. Not Shift-Return.
-        .onChange(of: room.draft) { old, new in
-            defer { asksForLine = false }
-            guard new == old + "\n", !asksForLine, let handle = returnChoice(for: old) else { return }
-            room.draft = old
-            choose(handle)
         }
     }
 

@@ -59,21 +59,12 @@ struct GroupScreen: View {
                             roster.answer(approval, in: group, allow: allow)
                         }
                         .bubbleWidth()
+                        .id(approval.id)
                     }
-                    // Who is at work, one line each, while nothing is asked of the person.
-                    if room.status.approvals.isEmpty {
-                        ForEach(room.status.work.filter { $0.status != "queued" }, id: \.memberID) { work in
-                            WorkingMark(roster.look(ofMember: work.memberID, in: group), status: roster.workLine(work, in: group, isStopping: room.isStopping))
-                                .padding(.top, 4)
-                        }
-                        // Those whose turn has not come: one quiet line, not a mark each.
-                        if let waiting = roster.turnLine(room.status, in: group), !room.isStopping {
-                            Text(waiting)
-                                .font(.system(size: 13))
-                                .foregroundStyle(theme.secondaryText)
-                                .lineLimit(2)
-                                .padding(.leading, 4)
-                        }
+                    if let progress = roster.teamProgress(in: group, room: room) {
+                        WorkingMark(progress)
+                            .id(progress.began)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let problem = room.problem {
                         Text(problem)
@@ -132,6 +123,10 @@ struct GroupScreen: View {
             guard now.contains(where: { !before.contains($0) }) else { return }
             scrollPlace.letGo()
             withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) }
+        }
+        .revealDecision(PhoneNotifications.shared.pendingDecision?.groupRow(in: group.id, approvals: room.status.approvals)) { row in
+            scrollPlace.letGo()
+            position.scrollTo(id: row, anchor: .center)
         }
         .overlay { state(room, theme) }
         // Being deleted: nothing more can be said or changed in it, though Back still leaves.
@@ -448,7 +443,7 @@ private struct GroupApprovalCard: View {
         Card(theme) {
             HStack(spacing: 7) {
                 if let look { BotAvatar(look, size: 18) }
-                Text(approval.command.isEmpty ? "\(name) asks leave" : "\(name) asks to run a command")
+                Text(approval.command.isEmpty ? "\(name) needs approval" : "\(name) asks to run a command")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(theme.text)
             }

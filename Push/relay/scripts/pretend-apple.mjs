@@ -31,7 +31,8 @@ function refusal(request, body) {
   const good = signature && verify('sha256', Buffer.from(`${head}.${claims}`), { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'));
   if (!good) return [403, 'InvalidProviderToken'];
   if (Math.abs(JSON.parse(Buffer.from(claims, 'base64url')).iat - Date.now() / 1000) > 3600) return [403, 'ExpiredProviderToken'];
-  if (request.headers['apns-topic'] !== bundle) return [400, 'DeviceTokenNotForTopic'];
+  const activity = request.headers['apns-push-type'] === 'liveactivity';
+  if (request.headers['apns-topic'] !== (activity ? bundle + '.push-type.liveactivity' : bundle)) return [400, 'DeviceTokenNotForTopic'];
   if (Buffer.byteLength(body) > 4096) return [413, 'PayloadTooLarge'];
   if (token.startsWith('dead')) return [410, 'Unregistered'];
 }
@@ -46,7 +47,7 @@ createServer(async (request, response) => {
     return;
   }
   response.writeHead(200).end();
-  if (simulator) {
+  if (simulator && request.headers['apns-push-type'] === 'alert') {
     const file = join(mkdtempSync(join(tmpdir(), 'push-')), 'push.json');
     writeFileSync(file, body);
     execFile('xcrun', ['simctl', 'push', simulator, bundle, file], (error, out, err) => console.log((error ? err : out).trim()));

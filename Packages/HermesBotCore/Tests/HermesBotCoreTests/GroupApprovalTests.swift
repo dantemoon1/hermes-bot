@@ -65,10 +65,24 @@ struct GroupApprovalTests {
         try await soon("the approval") { !room.status.approvals.isEmpty }
         let asked = try #require(room.status.approvals.first)
 
+        let other = GroupApproval(memberID: asked.memberID, taskID: asked.taskID, generation: asked.generation,
+                                  requestID: asked.requestID, command: "ls", description: "")
+        roster.answer(other, in: group, allow: true)
+        #expect(room.answering.isEmpty)
+        // A cached card from a different connection has to match the gateway too, even
+        // when its id has not changed. The fake would accept it on id alone.
+        room.statusClient = nil
+        room.status.approvals = [other]
+        roster.answer(other, in: group, allow: true)
+        try await soon("the current command") { room.answering.isEmpty && room.status.approvals == [asked] }
         roster.answer(asked, in: group, allow: true)
+        roster.answer(asked, in: group, allow: false)
         #expect(room.answering.contains(asked.id))
         try await soon("the answer taken") { room.answering.isEmpty }
         #expect(room.problem == nil)
+        // Even if the gateway still lists it, a delayed tap must not answer it again.
+        roster.answer(asked, in: group, allow: false)
+        #expect(room.answering.isEmpty)
         // Never on screen again, from the moment it can be answered again.
         for _ in 0..<200 {
             #expect(room.status.approvals.isEmpty)
@@ -76,5 +90,26 @@ struct GroupApprovalTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         try await soon("the bots to finish") { !room.status.isWorking }
+    }
+
+    @Test func comingToTheFrontRechecksAnUnselectedGroupsApprovalWithoutANewLogEntry() async throws {
+        let pretend = try await Pretend(whenBusy: "groups")
+        let suite = "GroupApprovalTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roster = RosterModel(gateway: (pretend.address, "demo"), modeDefaults: defaults)
+        await roster.load()
+        try await soon("the groups") { !roster.groups.isEmpty }
+        let group = try #require(roster.groups.first { $0.id == "room-weekend" })
+        let room = roster.room(for: group)
+        try await soon("the first reading") { room.phase == .loaded && room.reading == nil }
+        let previous = approval("gone")
+        room.status.approvals = [previous]
+        let through = room.lastSeq
+        roster.cameToFront()
+        try await soon("the stale approval to clear", within: 2.5) { !roster.isWaiting(group) }
+        #expect(room.lastSeq == through)
+        roster.answer(previous, in: group, allow: true)
+        #expect(room.answering.isEmpty)
     }
 }

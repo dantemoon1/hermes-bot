@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
-import { ApnsSender, bannerPush, type ApnsSecrets } from '../src/apns';
+import { activityPush, ApnsSender, bannerPush, type ApnsSecrets } from '../src/apns';
 import { device, event } from './fixtures';
 
 const now = 1_800_000_000;
@@ -92,7 +92,7 @@ it('reads Apple’s answers', async () => {
 it('says nothing Apple could read', () => {
   expect(push().payload).toEqual({
     aps: {
-      alert: { title: 'Hermes Bot', body: 'New message' }, sound: 'default', 'mutable-content': 1,
+      alert: { title: 'Hermie', body: 'New message' }, sound: 'default', 'mutable-content': 1,
       'thread-id': event.thread_id, 'interruption-level': 'active',
     },
     v: 1, kind: 'reply', event_id: event.event_id, install_hash: hash, sealed: event.sealed,
@@ -113,4 +113,35 @@ it('leaves out words too long for Apple', () => {
   const long = bannerPush({ ...event, sealed: 'A'.repeat(4000) }, device, hash, now).payload as { sealed: string | null };
   expect(long.sealed).toBeNull();
   expect(new TextEncoder().encode(JSON.stringify(long)).length).toBeLessThanOrEqual(4096);
+});
+
+it('sends only the Live Activity phase to its token and topic', async () => {
+  const fetch = apple();
+  const sender = new ApnsSender(secrets);
+  const token = '9'.repeat(128);
+  for (const phase of ['working', 'waiting', 'finished', 'failed', 'stopped'] as const) {
+    const made = activityPush(device, token, phase, now);
+    expect(await sender.send(made)).toBe('sent');
+    const [url, init] = fetch.mock.calls.at(-1) as [string, RequestInit];
+    expect(url).toBe('https://api.sandbox.push.apple.com/3/device/' + token);
+    expect(init.headers).toMatchObject({
+      'apns-topic': device.bundle_id + '.push-type.liveactivity', 'apns-push-type': 'liveactivity', 'apns-priority': '10',
+    });
+    expect(init.headers).not.toHaveProperty('apns-collapse-id');
+    const end = phase !== 'working' && phase !== 'waiting';
+    expect(JSON.parse(String(init.body))).toEqual({
+      aps: {
+        timestamp: now, event: end ? 'end' : 'update', 'content-state': { phase },
+        ...(end ? { 'dismissal-date': now + 900 } : { 'stale-date': now + 1800 }),
+      },
+    });
+  }
+});
+
+it('uses Hermie in the fallback alert and keeps live updates and endings visible longer', () => {
+  expect((push().payload as { aps: { alert: { title: string } } }).aps.alert.title).toBe('Hermie');
+  expect((activityPush(device, '9'.repeat(128), 'working', now).payload as { aps: Record<string, unknown> }).aps)
+    .toMatchObject({ 'stale-date': now + 1800 });
+  expect((activityPush(device, '9'.repeat(128), 'finished', now).payload as { aps: Record<string, unknown> }).aps)
+    .toMatchObject({ 'dismissal-date': now + 900, event: 'end' });
 });

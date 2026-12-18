@@ -5,7 +5,7 @@
 #   BUILD=7 iOS/release.sh            archive, and export an .ipa to look at
 #   BUILD=7 UPLOAD=1 iOS/release.sh   the same, then upload it to App Store Connect
 #
-# BUILD is the build number (CFBundleVersion) of the app and its extension alike, and must be
+# BUILD is the build number (CFBundleVersion) of the app and its extensions alike, and must be
 # higher than any build of this version already uploaded. The version is MARKETING_VERSION in
 # project.yml. Everything is written under iOS/.build/release/<version>-<build>, which git
 # ignores, and begun afresh there unless that build was uploaded; the team id is never printed.
@@ -107,7 +107,26 @@ entitlement() { # <bundle> <key>
     codesign -d --entitlements - --xml "$1" 2>/dev/null >"$CHECK/entitlements.plist" || true
     plistValue "$CHECK/entitlements.plist" "$2"
 }
-for bundle in "$APP" "$EXT"; do
+WIDGET="$APP/PlugIns/HermieActivityWidget.appex"
+[ -d "$WIDGET" ] || fail "the exported app has no Live Activity extension."
+[ "$(plistValue "$APP/Info.plist" NSSupportsLiveActivities)" = true ] || fail "Live Activities are disabled."
+for bundle in "$APP" "$WIDGET"; do
+    entitlement "$bundle" com.apple.security.application-groups | grep -Fqw group.com.dantemoon1.hermes-bot.ios.controls \
+        || fail "missing Controls App Group."
+done
+SHARE="$APP/PlugIns/HermieShare.appex"
+[ -d "$SHARE" ] || fail "the exported app has no Share extension."
+plistValue "$APP/Info.plist" NSUserActivityTypes | grep -Fqw INSendMessageIntent || fail "missing messaging activity type."
+plistValue "$SHARE/Info.plist" NSExtension:NSExtensionAttributes:IntentsSupported | grep -Fqw INSendMessageIntent || fail "missing Share intent."
+SHARE_KEY="$(plistValue "$APP/Info.plist" ShareKeychainGroup)"
+case "$SHARE_KEY" in *.com.dantemoon1.hermes-bot.ios.share) ;; *) fail "missing Share Keychain group." ;; esac
+for bundle in "$APP" "$SHARE"; do
+    [ "$(plistValue "$bundle/Info.plist" ShareKeychainGroup)" = "$SHARE_KEY" ] || fail "Share Keychain groups disagree."
+    entitlement "$bundle" keychain-access-groups | grep -Fqw "$SHARE_KEY" || fail "missing Share Keychain access."
+    entitlement "$bundle" com.apple.security.application-groups | grep -Fqw group.com.dantemoon1.hermes-bot.ios.share \
+        || fail "missing Share App Group."
+done
+for bundle in "$APP" "$EXT" "$WIDGET" "$SHARE"; do
     name="$(basename "$bundle")"
     [ "$(plistValue "$bundle/Info.plist" CFBundleShortVersionString)" = "$VERSION" ] || fail "$name is not version $VERSION."
     [ "$(plistValue "$bundle/Info.plist" CFBundleVersion)" = "$BUILD" ] || fail "$name is not build $BUILD."
@@ -117,7 +136,7 @@ done
 [ "$(entitlement "$APP" aps-environment)" = production ] || fail "the exported app's aps-environment is not production; nothing was uploaded."
 [ "$(plutil -extract ITSAppUsesNonExemptEncryption raw -expect bool "$APP/Info.plist" 2>/dev/null)" = false ] \
     || fail "ITSAppUsesNonExemptEncryption is not false."
-echo "Exported: $IPA (aps-environment production, $VERSION ($BUILD) in the app and its extension)"
+echo "Exported: $IPA (aps-environment production, $VERSION ($BUILD) in the app and its extensions)"
 
 if [ "$UPLOAD" = 1 ]; then
     run upload xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$OUT/upload" \

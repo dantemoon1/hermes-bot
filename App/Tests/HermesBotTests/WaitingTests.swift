@@ -6,7 +6,7 @@ import Testing
 import PretendGateway
 
 /// A bot waiting on the person is visible from the sidebar, from outside the app while in the
-/// background, and even in a chat not yet opened this run.
+/// background, and even in a chat not yet opened this run (issues #53 and #49).
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(2)))
 struct WaitingTests {
@@ -132,7 +132,7 @@ struct WaitingTests {
         #expect(roster.waitingText(for: main) == nil)
     }
 
-    // MARK: Chats not opened this run
+    // MARK: Chats not opened this run (and #49)
 
     @Test func aRoutineApprovalInAnUnopenedChatIsDiscoveredAndNeverDeclined() async throws {
         let pretend = try await Pretend()
@@ -174,7 +174,7 @@ struct WaitingTests {
     }
 
     @Test func anUnclaimedConnectionCardOpensItsBotsChatInsteadOfBeingDropped() async throws {
-        // A connection card pushed for a chat not yet opened is claimed by opening
+        // Covers #49: a connection card pushed for a chat not yet opened is claimed by opening
         // that bot's chat in the background and shown in the sidebar rather than dropped at 10 s.
         let pretend = try await Pretend()
         let (roster, _, _) = try await open(pretend)
@@ -470,7 +470,7 @@ struct WaitingTests {
         let garden = try #require(roster.bots.first { $0.name == "garden" })
         // The approval is still asked when the late opening comes, then another turn of the
         // chat ends while it is being looked at again, and both looks fail. The end made the
-        // request obsolete, so falling back must not put it up.
+        // request obsolete, so falling back must not put it up (Codex on PR 59).
         try await staleResume(pretend, chat: "chat-garden", keep: true, failRecheck: true)
         let chat = roster.chat(for: garden)
         await chat.load(garden, from: roster)

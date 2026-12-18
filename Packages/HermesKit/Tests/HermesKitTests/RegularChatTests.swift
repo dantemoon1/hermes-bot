@@ -10,7 +10,7 @@ struct RegularChatTests {
         let address: String
         let port: Int
 
-        init(mode: String = "interrupt") async throws {
+        init(mode: String = "interrupt", walletPython: String? = nil) async throws {
             let script = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
@@ -19,12 +19,14 @@ struct RegularChatTests {
                 .deletingLastPathComponent()
                 .appendingPathComponent("Tools/fake-gateway.py")
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = ["python3", script.path, "0", mode]
+            process.arguments = [walletPython ?? "python3", script.path, "0", mode]
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             let portFile = FileManager.default.temporaryDirectory
                 .appendingPathComponent("hermeskit-pretend-\(UUID().uuidString)")
             var env = ProcessInfo.processInfo.environment
+            env["HERMIE_WALLET"] = walletPython == nil ? nil : "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["HERMES_PRETEND_PORT_FILE"] = portFile.path
             process.environment = env
             try process.run()

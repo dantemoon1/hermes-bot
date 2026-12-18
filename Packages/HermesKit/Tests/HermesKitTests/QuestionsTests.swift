@@ -64,7 +64,7 @@ struct QuestionsTests {
 
     @Test func everyWindowRequestIsAnsweredAtOnce() throws {
         let empty = IncomingRequest.reply(.result(.object(["value": .string("")])))
-        for method in ["preview.read", "terminal.read", "display.install.sudo", "vault.code", "vault.save_login", "vault.unlock_prompt"] {
+        for method in ["preview.read", "terminal.read", "display.install.sudo"] {
             #expect(try ask(method, #"{"session_id":"s"}"#) == empty, "\(method)")
         }
         #expect(try ask("theme.pick", #"{"session_id":"s","picker":"accent"}"#) == .reply(.result(.object(["cancelled": .bool(true)]))))
@@ -149,6 +149,329 @@ struct QuestionsTests {
         let secret = BotQuestion(id: "k", sessionID: "s", route: .request(.string("k")), kind: .secret(name: "KEY", prompt: ""))
         #expect(GatewayClient.result(for: secret, .value("abc")) == .object(["value": .string("abc")]))
         #expect(GatewayClient.result(for: secret, .skipped) == .object(["value": .string("")]))
+    }
+
+    @Test func privatePromptsCannotCrossSocketsOrClients() async throws {
+        let greeting = #"{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}"#
+        let (gateway, endpoint) = try await FakeGateway.start(greeting: greeting) { id, _ in
+            [#"{"jsonrpc":"2.0","id":\#(id),"result":{}}"#]
+        }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "demo")
+        await client.connect()
+        _ = await client.sessionAuthorityOnceGreeted()
+        let snapshot = try json(#"""
+        {"open_requests":[
+          {"id":"c","method":"plugin.request","params":{"plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example","label":"Work","summary":"Visa 4242"}}},
+          {"id":"l","method":"vault.save_login","params":{"origin":"https://field.example","site":"Field"}},
+          {"id":"v","method":"vault.code","params":{"site":"Field","hint":"Sent by SMS"}}
+        ]}
+        """#)
+        let waiting = await client.takeWaiting(in: snapshot, sessionID: "s")
+        #expect(waiting.count == 3)
+        await client.disconnect()
+        let other = GatewayClient(endpoint: endpoint, token: "demo")
+        for replacement in [other, client] {
+            await replacement.connect()
+            _ = await replacement.sessionAuthorityOnceGreeted()
+            for question in waiting {
+                await #expect(throws: WalletError.unavailable) {
+                    try await replacement.answer(question, with: .skipped, profile: "default")
+                }
+                await replacement.decline(question)
+            }
+            await replacement.disconnect()
+        }
+        #expect(gateway.responses.isEmpty)
+    }
+
+    @Test func unavailableCheckoutViewerDeclinesSoTheNextViewerCanAnswer() async throws {
+        let greeting = #"{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}"#
+        let (gateway, endpoint) = try await FakeGateway.start(greeting: greeting) { _, _ in [] }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "demo")
+        await client.connect()
+        _ = await client.sessionAuthorityOnceGreeted()
+        gateway.push(#"{"jsonrpc":"2.0","id":"c","method":"plugin.request","params":{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example","label":"Work","summary":"Visa 4242"}}}"#)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while gateway.responses.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect((gateway.responses.first?["error"] as? [String: Any])?["code"] as? Int == 4404)
+        await client.disconnect()
+    }
+
+    @Test func aCheckoutCodeRequestIsPutToThePersonOnlyWithAuthority() throws {
+        let params = #"""
+        {"session_id":"live-7","plugin":"hermie-device","name":"checkout_cvc",
+         "payload":{"origin":"https://field.example","label":"Personal","summary":"Visa 4242"}}
+        """#
+        func read(_ params: String, authority: Bool = true, method: String = "plugin.request") throws -> IncomingRequest {
+            IncomingRequest.read(method: method, id: .string("srq-7"), params: try json(params), authority: authority)
+        }
+
+        // Only the session authority puts it: anywhere else nothing answers, so the window
+        // that does show the chat is left to answer instead.
+        #expect(try read(params, authority: false) == .leaveOpen)
+
+        guard case .ask(let question) = try read(params) else { Issue.record("not asked"); return }
+        #expect(question.id == "srq-7")
+        #expect(question.sessionID == "live-7")
+        #expect(question.route == .request(.string("srq-7")))
+        #expect(question.kind == .checkoutCVC(origin: "https://field.example", label: "Personal",
+                                              summary: "Visa 4242"))
+        #expect(question.waits == nil)
+
+        // Once `GatewayClient` admits a live request as an event, `BotQuestion(event)` must decode it too.
+        let event = GatewayEvent(type: "plugin.request", payload: try json(params), sessionID: "live-7", requestID: .string("srq-7"))
+        #expect(BotQuestion(event) == question)
+
+        // Something else asked through the plugin is not this app's to answer.
+        guard case .reply(.error(let unknown, _)) = try read(params.replacingOccurrences(of: "checkout_cvc", with: "something_else")) else {
+            Issue.record("not refused"); return
+        }
+        #expect(unknown == -32601)
+    }
+
+    @Test func aMalformedCheckoutCodeRequestIsRefusedOutright() throws {
+        let refusal = IncomingRequest.reply(.error(code: -32602, message: "Invalid checkout security code request."))
+        let good = #""origin":"https://field.example","label":"Personal","summary":"Visa 4242""#
+        let cases = [
+            // No chat to put it in.
+            #"{"plugin":"hermie-device","name":"checkout_cvc","payload":{\#(good)}}"#,
+            // No payload at all.
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc"}"#,
+            // Not https, not an origin, or too long.
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"http://field.example","label":"Personal","summary":"Visa 4242"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example/checkout","label":"Personal","summary":"Visa 4242"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example?x=1","label":"Personal","summary":"Visa 4242"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://user@field.example","label":"Personal","summary":"Visa 4242"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field example","label":"Personal","summary":"Visa 4242"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://","label":"Personal","summary":"Visa 4242"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://\#(String(repeating: "a", count: 263))","label":"Personal","summary":"Visa 4242"}}"#,
+            // A blank or overlong line, or one that would act on the card.
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example","label":"  ","summary":"Visa 4242"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example","label":"Personal","summary":"\#(String(repeating: "a", count: 65))"}}"#,
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example","label":"Personal\nMore","summary":"Visa 4242"}}"#,
+            // Nothing named.
+            #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{}}"#
+        ]
+        for params in cases {
+            #expect(IncomingRequest.read(method: "plugin.request", id: .string("srq-7"),
+                                         params: try json(params), authority: true) == refusal, "\(params)")
+        }
+        // A line of exactly the limit is still fine.
+        let exact = #"{"session_id":"s","plugin":"hermie-device","name":"checkout_cvc","payload":{"origin":"https://field.example","label":"\#(String(repeating: "a", count: 64))","summary":"Visa 4242"}}"#
+        guard case .ask = IncomingRequest.read(method: "plugin.request", id: .string("srq-7"),
+                                               params: try json(exact), authority: true) else {
+            Issue.record("a 64 character line was refused"); return
+        }
+    }
+
+    @Test func aCheckoutCodeGoesBackAsItsOwnValueOrNotAtAll() {
+        let question = BotQuestion(id: "c", sessionID: "s", route: .request(.string("c")),
+                                   kind: .checkoutCVC(origin: "https://field.example", label: "Personal",
+                                                      summary: "Visa 4242"))
+        #expect(GatewayClient.result(for: question, .value("847"))
+                == .object(["ok": .bool(true), "value": .object(["cvc": .string("847")])]))
+        #expect(GatewayClient.result(for: question, .value("1234"))
+                == .object(["ok": .bool(true), "value": .object(["cvc": .string("1234")])]))
+        // Skipped, cancelled, empty or anything that is not a code: the host fills nothing.
+        for answer in [QuestionAnswer.skipped, .value(""), .value("12"), .value("12345"),
+                       .value("84a"), .value(" 847"), .value("٨٤٧")] {
+            #expect(GatewayClient.result(for: question, answer) == .object(["ok": .bool(false)]), "\(answer)")
+        }
+        // What was typed is never described by the answer.
+        #expect(!String(describing: QuestionAnswer.value("847")).contains("847"))
+    }
+
+    // MARK: The browser vault
+
+    /// What the session authority puts for a login to save: where it is for, and its name.
+    private static let vaultLoginParams = #"""
+    {"session_id":"live-8","origin":"https://field.example","site":"Field"}
+    """#
+
+    /// A one-time code, with the hint Hermes sometimes gives.
+    private static let vaultCodeParams = #"""
+    {"session_id":"live-8","site":"Field","hint":"Sent by SMS to +1 555 0100"}
+    """#
+
+    private func vaultRead(_ method: String, _ params: String, authority: Bool = true) throws -> IncomingRequest {
+        IncomingRequest.read(method: method, id: .string("srq-8"), params: try json(params), authority: authority)
+    }
+
+    @Test func aVaultLoginIsPutToThePersonOnlyWithAuthority() throws {
+        // Only the session authority puts it. The legacy sidecar turns a unanimous 4404 into a
+        // nonempty value its vault callback can mistake for input, so nothing answers there.
+        #expect(try vaultRead("vault.save_login", Self.vaultLoginParams, authority: false) == .leaveOpen)
+
+        guard case .ask(let question) = try vaultRead("vault.save_login", Self.vaultLoginParams) else {
+            Issue.record("not asked"); return
+        }
+        #expect(question.id == "srq-8")
+        #expect(question.sessionID == "live-8")
+        #expect(question.route == .request(.string("srq-8")))
+        #expect(question.kind == .vaultSaveLogin(origin: "https://field.example", site: "Field"))
+        #expect(question.waits == nil)
+
+        // Once `GatewayClient` admits a live request as an event, `BotQuestion(event)` must decode it too.
+        let event = GatewayEvent(type: "vault.save_login", payload: try json(Self.vaultLoginParams),
+                                 sessionID: "live-8", requestID: .string("srq-8"))
+        #expect(BotQuestion(event) == question)
+    }
+
+    @Test func aVaultCodeIsPutToThePersonOnlyWithAuthority() throws {
+        #expect(try vaultRead("vault.code", Self.vaultCodeParams, authority: false) == .leaveOpen)
+
+        guard case .ask(let question) = try vaultRead("vault.code", Self.vaultCodeParams) else {
+            Issue.record("not asked"); return
+        }
+        #expect(question.sessionID == "live-8")
+        #expect(question.kind == .vaultCode(site: "Field", hint: "Sent by SMS to +1 555 0100"))
+        let event = GatewayEvent(type: "vault.code", payload: try json(Self.vaultCodeParams),
+                                 sessionID: "live-8", requestID: .string("srq-8"))
+        #expect(BotQuestion(event) == question)
+        // A hint is optional.
+        let plain = try #require(BotQuestion(GatewayEvent(
+            type: "vault.code", payload: try json(#"{"session_id":"s","site":"Field"}"#),
+            sessionID: "s", requestID: .string("r"))))
+        #expect(plain.kind == .vaultCode(site: "Field", hint: ""))
+    }
+
+    @Test func theUnlockPromptIsNeverShownHere() throws {
+        for authority in [false, true] {
+            let read = try vaultRead("vault.unlock_prompt", #"{"session_id":"s","backend":"x"}"#, authority: authority)
+            if authority {
+                #expect(read == .reply(.error(code: 4404, message: "Hermie cannot show this vault request.")))
+            } else {
+                #expect(read == .leaveOpen)
+            }
+        }
+    }
+
+    @Test func aMalformedVaultLoginIsRefusedOutright() throws {
+        let refusal = IncomingRequest.reply(.error(code: -32602, message: "Invalid vault login request."))
+        let site = #""site":"Field""#
+        let origin = #""origin":"https://field.example""#
+        let cases = [
+            // No chat to put it in.
+            #"{\#(origin),\#(site)}"#,
+            #"{"session_id":"","origin":"https://field.example","site":"Field"}"#,
+            // Nothing named.
+            #"{"session_id":"s"}"#,
+            #"{"session_id":"s",\#(site)}"#,
+            #"{"session_id":"s",\#(origin)}"#,
+            // Not https, not an origin, or with credentials, a path, a query or a fragment.
+            #"{"session_id":"s","origin":"http://field.example",\#(site)}"#,
+            #"{"session_id":"s","origin":"https://field.example/checkout",\#(site)}"#,
+            #"{"session_id":"s","origin":"https://field.example?x=1",\#(site)}"#,
+            #"{"session_id":"s","origin":"https://field.example#done",\#(site)}"#,
+            #"{"session_id":"s","origin":"https://user@field.example",\#(site)}"#,
+            #"{"session_id":"s","origin":"https://user:pw@field.example",\#(site)}"#,
+            #"{"session_id":"s","origin":"field.example",\#(site)}"#,
+            #"{"session_id":"s","origin":"https://field example",\#(site)}"#,
+            #"{"session_id":"s","origin":"https://",\#(site)}"#,
+            // A blank or overlong site, or one that would act on the card.
+            #"{"session_id":"s",\#(origin),"site":"  "}"#,
+            #"{"session_id":"s",\#(origin),"site":"   \n "}"#,
+            #"{"session_id":"s",\#(origin),"site":"Field\nMore"}"#,
+            #"{"session_id":"s",\#(origin),"site":"\#(String(repeating: "a", count: 129))"}"#,
+            #"{"session_id":"s",\#(origin),"site":42}"#
+        ]
+        for params in cases {
+            #expect(try vaultRead("vault.save_login", params) == refusal, "\(params)")
+        }
+        // A site of exactly the limit is still fine.
+        let exact = #"{"session_id":"s",\#(origin),"site":"\#(String(repeating: "a", count: 128))"}"#
+        guard case .ask = try vaultRead("vault.save_login", exact) else {
+            Issue.record("a 128 character site was refused"); return
+        }
+    }
+
+    @Test func aMalformedVaultCodeRequestIsRefusedOutright() throws {
+        let refusal = IncomingRequest.reply(.error(code: -32602, message: "Invalid vault code request."))
+        let site = #""site":"Field""#
+        let cases = [
+            // No chat to put it in.
+            #"{\#(site)}"#,
+            #"{"session_id":"","site":"Field"}"#,
+            // Nothing named.
+            #"{"session_id":"s"}"#,
+            #"{"session_id":"s","site":"  "}"#,
+            #"{"session_id":"s","site":"Field\r\nMore"}"#,
+            #"{"session_id":"s","site":"\#(String(repeating: "a", count: 129))"}"#,
+            // A hint that would act on the card, or that is too long.
+            #"{"session_id":"s",\#(site),"hint":"Sent\nby SMS"}"#,
+            #"{"session_id":"s",\#(site),"hint":"\#(String(repeating: "a", count: 257))"}"#,
+            #"{"session_id":"s",\#(site),"hint":7}"#
+        ]
+        for params in cases {
+            #expect(try vaultRead("vault.code", params) == refusal, "\(params)")
+        }
+        // Empty and missing hints are the same, and a hint of exactly the limit is fine.
+        let longest = String(repeating: "a", count: 256)
+        for (fragment, expected) in [(nil, ""), (",\"hint\":\"\"", ""), (#","hint":"\#(longest)""#, longest)] as [(String?, String)] {
+            let params = #"{"session_id":"s",\#(site)\#(fragment ?? "")}"#
+            guard case .ask(let question) = try vaultRead("vault.code", params) else {
+                Issue.record("a hint was refused: \(params)"); continue
+            }
+            #expect(question.kind == .vaultCode(site: "Field", hint: expected), "\(params)")
+        }
+    }
+
+    @Test func aVaultLoginGoesBackAsAJSONStringOrNotAtAll() throws {
+        let question = BotQuestion(id: "v", sessionID: "s", route: .request(.string("v")),
+                                   kind: .vaultSaveLogin(origin: "https://field.example", site: "Field"))
+        let credentials = try #require(VaultLoginCredentials(identifier: "  me@example.com ", password: "hunter2"))
+        // Trimmed, and a JSON object inside the value string, as Hermes's vault reads it.
+        #expect(credentials.identifier == "me@example.com")
+        let result = GatewayClient.result(for: question, .vaultSaveLogin(credentials))
+        let value = try #require(result["value"]?.stringValue)
+        let inner = try json(value)
+        #expect(inner["identifier"] == .string("me@example.com"))
+        #expect(inner["password"] == .string("hunter2"))
+        // Skipped, cancelled or nothing at all: an empty value, which Hermes counts as declined.
+        for answer in [QuestionAnswer.vaultSaveLogin(nil), .skipped, .value("x")] {
+            #expect(GatewayClient.result(for: question, answer) == .object(["value": .string("")]), "\(answer)")
+            #expect(GatewayClient.result(for: question, answer)["value"]?.stringValue == "")
+        }
+        // A login with no identifier, or no password, is no login.
+        #expect(VaultLoginCredentials(identifier: "   ", password: "hunter2") == nil)
+        #expect(VaultLoginCredentials(identifier: "me@example.com", password: "") == nil)
+        // A password keeps its spaces; only the identifier is trimmed.
+        let spaced = try #require(VaultLoginCredentials(identifier: "me", password: " with space "))
+        #expect(spaced.password == " with space ")
+    }
+
+    @Test func aVaultCodeGoesBackTrimmedOrNotAtAll() throws {
+        let question = BotQuestion(id: "v", sessionID: "s", route: .request(.string("v")),
+                                   kind: .vaultCode(site: "Field", hint: "Sent by SMS"))
+        #expect(GatewayClient.result(for: question, .vaultCode(" 482910 ")) == .object(["value": .string("482910")]))
+        #expect(GatewayClient.result(for: question, .vaultCode(" 482 910 ")) == .object(["value": .string("482 910")]))
+        // Skipped, cancelled, empty or anything Hermes would not take as a code: none.
+        for answer in [QuestionAnswer.vaultCode(nil), .vaultCode(""), .vaultCode("   "), .value("482910"),
+                       .vaultCode("48\n2910"), .vaultCode(String(repeating: "9", count: 65)), .skipped] {
+            #expect(GatewayClient.result(for: question, answer) == .object(["value": .string("")]), "\(answer)")
+        }
+        // A code of exactly the limit is taken.
+        #expect(GatewayClient.result(for: question, .vaultCode(String(repeating: "9", count: 64)))
+                == .object(["value": .string(String(repeating: "9", count: 64))]))
+    }
+
+    @Test func aVaultAnswerNeverDescribesWhatWasTyped() throws {
+        let credentials = try #require(VaultLoginCredentials(identifier: "me@example.com", password: "hunter2"))
+        #expect(credentials.description == "VaultLoginCredentials(hidden)")
+        for answer in [QuestionAnswer.vaultSaveLogin(credentials), .vaultCode("482910")] {
+            let readings = [String(describing: answer), String(reflecting: answer), "\(answer)"]
+            var dumped = ""
+            dump(answer, to: &dumped)
+            for reading in readings + [dumped] {
+                for secret in ["hunter2", "me@example.com", "482910"] {
+                    #expect(!reading.contains(secret), "\(secret) showed in \(reading)")
+                }
+            }
+        }
     }
 
     @Test func anAnswerNeverDescribesWhatWasTyped() {
@@ -287,6 +610,28 @@ struct QuestionsTests {
         #expect(gateway.params(of: "client.capabilities").count == 1)
     }
 
+    @Test func olderAuthorityCanDeclineTheClientLabelWithoutLosingQuestions() async throws {
+        let greeting = #"{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}"#
+        let calls = Calls()
+        let (gateway, endpoint) = try await FakeGateway.start(greeting: greeting) { id, method in
+            if method == "client.capabilities", calls.next() == 1 {
+                return [#"{"jsonrpc":"2.0","id":\#(id),"error":{"code":-32602,"message":"unexpected client"}}"#]
+            }
+            return [#"{"jsonrpc":"2.0","id":\#(id),"result":{"canonical_clarify_batch":true}}"#]
+        }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "t")
+        await client.answerQuestions()
+        await client.connect()
+        await client.questionsAdvertised()
+        let callsMade = gateway.params(of: "client.capabilities")
+        #expect(callsMade.count == 2)
+        #expect(callsMade.first?["client"] != nil)
+        #expect(callsMade.last?["client"] == nil)
+        #expect(callsMade.last?["server_requests"] as? Bool == true)
+        #expect(await client.asksQuestionsTogether)
+    }
+
     @Test func clarifyAsOneSetIsAskedForOnlyWhereTheAuthoritySaysItCan() async throws {
         let greeting = #"{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}"#
         let (gateway, endpoint) = try await FakeGateway.start(greeting: greeting) { id, method in
@@ -302,6 +647,10 @@ struct QuestionsTests {
         try await client.send("hi", in: LiveChat(sessionID: "live-1"), profile: "default")
         #expect(gateway.params(of: "prompt.submit").first?["clarify_batch"] as? Bool == true)
 
+        let label = try #require(gateway.params(of: "client.capabilities").first?["client"] as? [String: String])
+        #expect(label == ["name": "hermie", "version": "cards-1+actions-1+orders-1+wallet-1"])
+        #expect(gateway.params(of: "prompt.submit").first?["text"] as? String == "hi")
+
         // The older route never sees the field.
         let (older, olderEndpoint) = try await FakeGateway.start()
         defer { older.stop() }
@@ -310,6 +659,7 @@ struct QuestionsTests {
         await other.connect()
         await other.questionsAdvertised()
         _ = try? await other.send("hi", in: LiveChat(sessionID: "live-1"), profile: "default")
+        #expect(older.params(of: "client.capabilities").first?["client"] == nil)
         #expect(older.params(of: "prompt.submit").first?["clarify_batch"] == nil)
     }
 
@@ -422,6 +772,68 @@ struct QuestionsTests {
         private let lock = NSLock()
         private var count = 0
         func next() -> Int { lock.withLock { count += 1; return count } }
+    }
+
+    @Test(arguments: [true, false])
+    func vaultBystanderNeverAnswersForTheOwner(authority: Bool) async throws {
+        let greeting = #"{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":\#(authority)}}}"#
+        let (gateway, endpoint) = try await FakeGateway.start(greeting: greeting) { id, _ in
+            [#"{"jsonrpc":"2.0","id":\#(id),"result":{"declines_not_shown":true}}"#]
+        }
+        defer { gateway.stop() }
+        let client = GatewayClient(endpoint: endpoint, token: "demo")
+        await client.answerQuestions()
+        // A window that can show the chat: only then is a question held rather than refused.
+        let events = await client.events()
+        let heard = Task {
+            var asked: [String] = []
+            for await event in events {
+                if let question = BotQuestion(event) { asked.append(question.id) }
+            }
+            return asked
+        }
+        await client.connect()
+        await client.questionsAdvertised()
+        // What the session authority puts to a viewer: with authority it is this app's to ask,
+        // and without it nothing answers, so the window that does show the chat is left to.
+        let offered = [
+            ("vault.save_login", #"{"session_id":"s","origin":"https://field.example","site":"Field"}"#),
+            ("vault.code", #"{"session_id":"s","site":"Field","hint":"Sent by SMS"}"#),
+        ]
+        for (method, params) in offered {
+            gateway.push(#"{"jsonrpc":"2.0","id":"live-\#(method)","method":"\#(method)","params":\#(params)}"#)
+            let snapshot = try json(#"{"open_requests":[{"id":"resume-\#(method)","method":"\#(method)","params":\#(params)}]}"#)
+            let waiting = await client.takeWaiting(in: snapshot, sessionID: "s")
+            #expect(waiting.count == (authority ? 1 : 0), "\(method)")
+        }
+        // Unlocking an external manager keeps its master password on the host, so it is never
+        // shown here even with authority. On the older sidecar nothing answers it either.
+        for (id, params) in [("live-vault.unlock_prompt", #"{"session_id":"s","backend":"x"}"#),
+                             ("resume-vault.unlock_prompt", #"{"session_id":"s","backend":"x"}"#)] {
+            if id.hasPrefix("live") {
+                gateway.push(#"{"jsonrpc":"2.0","id":"\#(id)","method":"vault.unlock_prompt","params":\#(params)}"#)
+            } else {
+                let snapshot = try json(#"{"open_requests":[{"id":"\#(id)","method":"vault.unlock_prompt","params":\#(params)}]}"#)
+                #expect(await client.takeWaiting(in: snapshot, sessionID: "s").isEmpty)
+            }
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        // A later response proves all earlier frames were processed on the socket.
+        gateway.push(#"{"jsonrpc":"2.0","id":"barrier","method":"theme.pick","params":{}}"#)
+        while !gateway.responses.contains(where: { $0["id"] as? String == "barrier" }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(gateway.responses.contains { $0["id"] as? String == "barrier" })
+        let responses = gateway.responses.filter { $0["id"] as? String != "barrier" }
+        // The two unlock prompts (one live, one in the snapshot), and nothing else.
+        #expect(responses.count == (authority ? 2 : 0))
+        for response in responses {
+            #expect(response["result"] == nil)
+            #expect((response["error"] as? [String: Any])?["code"] as? Int == 4404)
+        }
+        // With authority the two prompts reach the window as questions; without it, nothing.
+        await client.disconnect()
+        #expect(Set(await heard.value) == (authority ? ["live-vault.save_login", "live-vault.code"] : []))
     }
 
     @Test func windowRequestsAreDeclinedWhereTheGatewayCountsDeclines() throws {

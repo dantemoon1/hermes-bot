@@ -5,7 +5,7 @@ import Testing
 struct SyncedGatewayTests {
     @Test func aGatewayComesBackAsItWasKeptWithTheLastUsedFirst() throws {
         let store = SyncedGatewayStore(SyncedItemsInMemory())
-        let old = SyncedGateway(address: "http://nas.local:9119", name: "Home", plainHTTPChosen: true, way: .token, usedAt: Date(timeIntervalSince1970: 1), secret: "t0ken")
+        let old = SyncedGateway(address: "http://nas.local:9119", name: "Home", way: .token, usedAt: Date(timeIntervalSince1970: 1), secret: "t0ken")
         let new = SyncedGateway(address: "https://hermes.example.com", way: .password(username: "sam"), usedAt: Date(timeIntervalSince1970: 2), secret: "p4ss")
         try store.keep(old)
         try store.keep(new)

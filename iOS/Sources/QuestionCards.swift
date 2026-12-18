@@ -23,6 +23,12 @@ struct QuestionCard: View {
             case .secret(let name, let prompt): valueCard(symbol: "lock", title: "Secret value", subject: name.isEmpty ? "(no name given)" : name, says: prompt, field: "Value", theme)
             case .sudo(let command): valueCard(symbol: "key", title: "Admin password for \(gatewayName)", subject: command.isEmpty ? "(no command given)" : command, says: nil, field: "Password", theme)
             case .clarify(let clarify): ClarifyCard(asked: asked, clarify: clarify, target: target, questions: chat.questions)
+            case .checkoutCVC(let origin, let label, let summary):
+                CheckoutCVCCard(asked: asked, origin: origin, label: label, summary: summary) { answer($0) }
+            case .vaultSaveLogin(let origin, let site):
+                VaultSaveLoginCard(asked: asked, origin: origin, site: site) { answer($0) }
+            case .vaultCode(let site, let hint):
+                VaultCodeCard(asked: asked, site: site, hint: hint) { answer($0) }
             case .connection(let connection):
                 ConnectionCard(asked: asked, connection: connection, target: target, look: look, gatewayName: gatewayName,
                                mayAct: { chat.questions.mayAct(asked.instance) },
@@ -124,23 +130,7 @@ struct QuestionCard: View {
 }
 
 /// The frame every card shares: the bubble's look, at its width.
-struct Card<Content: View>: View {
-    let theme: Theme
-    @ViewBuilder let content: Content
-
-    init(_ theme: Theme, @ViewBuilder content: () -> Content) {
-        self.theme = theme
-        self.content = content()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) { content }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(theme.bubble, in: RoundedRectangle(cornerRadius: 20))
-            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(theme.bubbleEdge))
-    }
-}
+typealias Card<Content: View> = ReplySurface<Content>
 
 struct CardHeader: View {
     let symbol: String
@@ -268,7 +258,154 @@ private struct ValueCard: View {
     }
 }
 
-/// Questions with choices, one at a time: lettered rows in
+/// A one-time card security code the merchant asked for. The code is typed in a sheet and
+/// goes straight into the answer: it is never kept, logged or shown again here.
+private struct CheckoutCVCCard: View {
+    let asked: ChatQuestions.Asked
+    let origin: String
+    let label: String
+    let summary: String
+    let answer: (QuestionAnswer) -> Bool
+    @State private var entering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        Card(theme) {
+            CardHeader(symbol: "creditcard.and.123", title: "Security code needed",
+                       waits: asked.question.waits, since: asked.asked, theme: theme)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: label)
+                    .font(.system(size: 16))
+                    .foregroundStyle(theme.text)
+                Text(verbatim: ShownText.visible(summary, oneLine: true))
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.secondaryText)
+                Text(verbatim: ShownText.visible(origin, oneLine: true))
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let problem = asked.problem {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            HStack(spacing: 8) {
+                CardButton("Cancel", theme: theme) { _ = answer(.skipped) }
+                CardButton("Enter code", isPrimary: true, theme: theme) { entering = true }
+            }
+        }
+        .sheet(isPresented: $entering) {
+            CheckoutCVCSheet(merchantOrigin: origin, cardLabel: label, cardSummary: summary,
+                             onSubmit: { code in
+                                 entering = false
+                                 _ = answer(.value(code))
+                             },
+                             onCancel: { entering = false })
+        }
+    }
+}
+
+/// A login the browser vault will save for a site. It is typed in a sheet and goes straight
+/// into the answer: it is never kept, logged or shown again here.
+private struct VaultSaveLoginCard: View {
+    let asked: ChatQuestions.Asked
+    let origin: String
+    let site: String
+    let answer: (QuestionAnswer) -> Bool
+    @State private var entering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        Card(theme) {
+            CardHeader(symbol: "key.fill", title: "Sign in",
+                       waits: asked.question.waits, since: asked.asked, theme: theme)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: ShownText.visible(site, oneLine: true))
+                    .font(.system(size: 16))
+                    .foregroundStyle(theme.text)
+                Text(verbatim: ShownText.visible(origin, oneLine: true))
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let problem = asked.problem {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            HStack(spacing: 8) {
+                CardButton("Skip", theme: theme) { _ = answer(.vaultSaveLogin(nil)) }
+                CardButton("Sign in", isPrimary: true, theme: theme) { entering = true }
+            }
+        }
+        .sheet(isPresented: $entering) {
+            VaultSaveLoginSheet(origin: origin, site: site,
+                                onSubmit: { identifier, password in
+                                    entering = false
+                                    _ = answer(.vaultSaveLogin(VaultLoginCredentials(identifier: identifier,
+                                                                                     password: password)))
+                                },
+                                onCancel: { entering = false })
+        }
+    }
+}
+
+/// A one-time code a site has just sent. It is typed in a sheet and goes straight into the
+/// answer: it is never kept, logged or shown again here.
+private struct VaultCodeCard: View {
+    let asked: ChatQuestions.Asked
+    let site: String
+    let hint: String
+    let answer: (QuestionAnswer) -> Bool
+    @State private var entering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let theme = Theme(scheme)
+        Card(theme) {
+            CardHeader(symbol: "lock.shield", title: "Verification code",
+                       waits: asked.question.waits, since: asked.asked, theme: theme)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: ShownText.visible(site, oneLine: true))
+                    .font(.system(size: 16))
+                    .foregroundStyle(theme.text)
+                if !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(verbatim: ShownText.visible(hint, oneLine: true))
+                        .font(.system(size: 14))
+                        .foregroundStyle(theme.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let problem = asked.problem {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            HStack(spacing: 8) {
+                CardButton("Skip", theme: theme) { _ = answer(.vaultCode(nil)) }
+                CardButton("Enter code", isPrimary: true, theme: theme) { entering = true }
+            }
+        }
+        .sheet(isPresented: $entering) {
+            VaultCodeSheet(site: site, hint: hint,
+                           onSubmit: { code in
+                               entering = false
+                               _ = answer(.vaultCode(code))
+                           },
+                           onCancel: { entering = false })
+        }
+    }
+}
+
+/// Questions with choices, one at a time, as the reference shows them: lettered rows in
 /// a card. A tap answers a question that takes one answer; one that takes several has
 /// Done. The message box takes a typed answer meanwhile.
 private struct ClarifyCard: View {

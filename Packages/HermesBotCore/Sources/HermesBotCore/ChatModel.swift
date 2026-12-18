@@ -15,6 +15,23 @@ final class ApprovalsHold {
     var count = 0
 }
 
+/// A restored share keeps a lease on its original files while being edited.
+/// The app records a possible submission before sending and releases the
+/// backup only on acknowledgement. Losing the process releases the lease.
+@MainActor
+public final class ShareReview {
+    let begin: () throws -> Void
+    let finish: (Bool) -> Void
+    // A later refusal of a manual retry cannot rule out the first delivery.
+    fileprivate enum Pending { case withWords, filesOnly }
+    fileprivate var unconfirmed: Pending?
+
+    public init(begin: @escaping () throws -> Void, finish: @escaping (Bool) -> Void) {
+        self.begin = begin
+        self.finish = finish
+    }
+}
+
 /// One bot's chat: what is stored, and the message being answered right now.
 @MainActor
 @Observable
@@ -28,8 +45,100 @@ public final class ChatModel {
         case unavailable(String)
     }
 
+    public let goals = ChatGoals()
     public private(set) var phase = Phase.loading
+    public private(set) var addedSpace: SpacePanel?
+    public func clearAddedSpace() { addedSpace = nil }
+
+    /// Only explicit creation requests get a place in the feed. A later ordinary
+    /// turn must never restart an old card or inherit its recovery controls.
+    public struct SpaceCreation: Identifiable, Equatable {
+        public enum Status { case creating, waiting, review, uncertain, failed }
+        public let id = UUID()
+        public let subject: String
+        public let began = Date()
+        public fileprivate(set) var status: Status = .creating
+        fileprivate var send: Int
+        fileprivate var load: Int = 0
+        fileprivate var afterRow: Int?
+        fileprivate var submittedMessage: String?
+        fileprivate var preview: String?
+        /// True only for the immediate clarifying-question follow-up after an explicit Space creation.
+        fileprivate var canContinue = true
+        /// When keeping a confirmed action card as a Space, its 12-hex card reference.
+        fileprivate var cardReference: String? = nil
+
+        /// For card-Space builds, only auto-pin the exact expected `hermie-card-<ref>.html` file
+        /// so the card recognizes the saved panel across devices instead of offering Keep again.
+        fileprivate static func acceptsPreview(_ path: String, cardReference: String?) -> Bool {
+            guard let cardReference else { return true }
+            return URL(fileURLWithPath: path).lastPathComponent.lowercased()
+                == SpaceRequest.cardFilename(for: cardReference)
+        }
+
+        fileprivate func acceptsPreview(_ path: String) -> Bool {
+            Self.acceptsPreview(path, cardReference: cardReference)
+        }
+    }
+
+    private var creationInFlight: SpaceCreation?
+    public var spaceCreation: SpaceCreation? {
+        guard var item = creationInFlight, !isAbandoned else { return nil }
+        if item.status == .creating, item.send == sendCount, questions.isWaiting {
+            item.status = .waiting
+        }
+        return item
+    }
+
+    /// True while a Space build for the confirmed action card `reference` is actively running.
+    public func isBuildingCardSpace(_ reference: String) -> Bool {
+        guard let item = spaceCreation,
+              item.status == .creating || item.status == .waiting else { return false }
+        return item.cardReference == reference.lowercased()
+    }
+
+    /// True when the chat can start a new Space creation turn right now.
+    public var canSendSpace: Bool {
+        !isWorking && !isAbandoned && !questions.isWaiting && putAside == nil && confirming == nil && unsentSpace == nil
+    }
+
+    public func dismissCreation(_ id: UUID) {
+        guard let item = spaceCreation, item.id == id, item.status != .creating, item.status != .waiting else { return }
+        // Dismissing the tile never discards a recoverable request in chat.
+        creationInFlight = nil
+    }
+
+    public func keptPreview(at path: String) {
+        guard creationInFlight?.preview == path else { return }
+        creationInFlight = nil
+    }
+
+    public struct UnsentSpace: Equatable, Sendable {
+        public let message: String
+        public let creating: Bool
+        public let unconfirmed: Bool
+        public let reason: String?
+        fileprivate let afterRow: Int?
+        fileprivate let send: Int
+    }
+    public private(set) var unsentSpace: UnsentSpace?
+    public func clearUnsentSpace() {
+        if let pending = unsentSpace, pending.send == creationInFlight?.send { creationInFlight = nil }
+        if unsentSpace?.send == sendCount { sendProblem = nil }
+        unsentSpace = nil
+    }
+
+    private struct SpaceSubmission {
+        let creating: Bool
+        let load: Int
+    }
+    private struct SpaceChatBusy: Error {}
+    @ObservationIgnored private var keepingSpace: Task<Void, Never>?
+
+    public let replyActions = ReplyActions()
+
     /// The stored chat, as last read.
+    public private(set) var handoffs: [Int: [Handoff]] = [:]
     private(set) var stored: [TranscriptItem] = []
     /// The newest row of the stored chat as last read in and shown: what "on screen as far
     /// as it goes" is checked against before a regular chat is noted as read.
@@ -42,7 +151,23 @@ public final class ChatModel {
     /// Each bubble's text with its formatting worked out once, not on every redraw.
     public private(set) var styled: [TranscriptItem.ID: [StyledBlock]] = [:]
     /// What is typed and not yet sent. Kept here so it survives selecting another bot.
-    public var draft = ""
+    @ObservationIgnored var shareReview: ShareReview?
+    // Only a tap on the Space starter arms this draft. Pasting a prompt,
+    // undoing an older turn or receiving a share cannot opt into auto-add.
+    @ObservationIgnored private var starterSpaceBot: Bot.ID?
+    public var draft = "" {
+        didSet {
+            if oldValue != draft { resolvingDevice?.cancel(); resolvingDevice = nil }
+            if starterSpaceBot != nil, ChatRequest.split(draft)?.request != .space(.build) { starterSpaceBot = nil }
+            if draft.isEmpty, attachments.isEmpty, putAside == nil { shareReview = nil }
+            // Once the person edits a returned draft, even deleting and retyping
+            // the same words, a late receipt may only take back the original picks.
+            guard putAside == nil, draft != oldValue, !givenBack.isEmpty else { return }
+            let prefix = returnedWords
+            guard !prefix.isEmpty, draft != prefix, !draft.hasPrefix(prefix + "\n") else { return }
+            for index in givenBack.indices { givenBack[index].words = "" }
+        }
+    }
     /// The person's last message and the bot's last answer to it, as stored: the only turn
     /// Retry and Undo act on.
     struct LatestTurn: Equatable {
@@ -78,7 +203,7 @@ public final class ChatModel {
     }
     /// Reactions on stored rows, by row.
     public private(set) var reactions: [Int: [Reaction]] = [:]
-    /// The emoji offered for reacting.
+    /// The emoji offered for reacting, as the sketch the owner chose has them.
     public static let quickReactions = ["👍", "❤️", "😂", "😮", "🙏", "👀"]
     /// This gateway keeps no reactions, so none are offered.
     private(set) var cannotReact = false
@@ -123,12 +248,51 @@ public final class ChatModel {
         if messageDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { messageDraft = text }
         focusAsks += 1
     }
-    /// Why the last message didn't go through or wasn't finished, until the next one is sent.
-    public private(set) var sendProblem: String?
+    public var offersStarterIdeas: Bool {
+        phase == .loaded && items.isEmpty && notes.isEmpty && !isWorking && !isAbandoned &&
+        !cannotSend && !questions.isWaiting && putAside == nil && confirming == nil &&
+        draft.isEmpty && attachments.isEmpty && filesBeingRead == 0 && shareReview == nil &&
+        unsentSpace == nil && sendProblem == nil && spaceCreation == nil
+    }
+
+    public enum StarterIdea { case space, routine, connection }
+
+    public func suggest(_ idea: StarterIdea, for bot: Bot, in roster: RosterModel) {
+        guard offersStarterIdeas, roster.chats[bot.id] === self, !roster.deleting.contains(bot.id),
+              let starter = bot.starter, roster.bots.first(where: { $0.id == bot.id })?.starter == starter else { return }
+        switch idea {
+        case .space:
+            suggest(SpaceRequest.build.message(starter.space.text))
+            starterSpaceBot = bot.id
+        case .routine: suggest(ChatRequest.newRoutine.message(starter.routine.text))
+        case .connection: suggest(starter.connection.text)
+        }
+    }
+
+    private enum SendIssue {
+        case reported(String)
+        case unconfirmed(String)
+        case lostStream(afterRow: Int)
+    }
+    private var sendIssue: SendIssue?
+
+    /// History can settle a missing receipt or a lost stream, never an unrelated error.
+    public private(set) var sendProblem: String? {
+        get {
+            switch sendIssue {
+            case .reported(let text), .unconfirmed(let text): text
+            case .lostStream: "Lost the connection while the bot was answering. The rest will be here when the chat is opened again."
+            case nil: nil
+            }
+        }
+        set { sendIssue = newValue.map(SendIssue.reported) }
+    }
     /// This gateway can't take messages, so there is nothing to type into.
     public private(set) var cannotSend = false
     /// What the person has picked to go with the next message.
-    public private(set) var attachments: [PickedFile] = []
+    public private(set) var attachments: [PickedFile] = [] {
+        didSet { if attachments.isEmpty, draft.isEmpty, putAside == nil { shareReview = nil } }
+    }
     /// What went with the message now on its way, shown under it until the stored chat,
     /// which knows what was attached, takes its place.
     public private(set) var sentAttachments: [PickedFile] = []
@@ -143,6 +307,19 @@ public final class ChatModel {
     /// Not while the bot is answering: what is attached goes with a message of its own.
     public var canAttach: Bool { !cannotAttach && !cannotSend && !isWorking && attachments.count + filesBeingRead < Self.mostAttachments }
     static let mostAttachments = 10
+
+    /// Move an unsent share into an empty composer as a unit. Never put it in
+    /// the answer to a clarification, even if its text field looks empty.
+    public func acceptShare(_ words: String, files: [PickedFile], review: ShareReview? = nil) -> Bool {
+        guard !isAbandoned, !isWorking, !cannotSend, putAside == nil, !questions.isWaiting,
+              draft.isEmpty, attachments.isEmpty, filesBeingRead == 0,
+              files.count <= Self.mostAttachments, files.isEmpty || canAttach else { return false }
+        draft = words
+        attachments = files
+        shareReview = review
+        attachProblem = nil
+        return true
+    }
 
     /// Takes files the person picked, dropped or pasted. Read off the main thread; one
     /// that is too large or cannot be read is left out, and said; so are `lost` photos that
@@ -242,14 +419,34 @@ public final class ChatModel {
         scrollCount += 1
     }
 
-    public func dismissNote(_ id: Int) { notes.removeAll { $0.id == id } }
+    var resolvingDevice: Task<Void, Never>?
+    public var checkingDevice: Bool { resolvingDevice != nil }
+    weak var activeCompanion: (any DeviceCompanion)?
+    public internal(set) var companionNotes: [Int: any DeviceCard] = [:]
+    public internal(set) var deviceNotes: [Int: DeviceOperation] = [:]
+    public internal(set) var pendingDevice: DeviceOperation?
+    public func dismissNote(_ id: Int) {
+        companionNotes[id] = nil
+        deviceNotes[id] = nil
+        notes.removeAll { $0.id == id }
+    }
+
+    var canAnswerDeviceRead: Bool { canStop && addedInFlight == 0 }
+
+    func submitDevice(_ words: String, read: DeviceRead, to bot: Bot, through roster: RosterModel) -> Bool {
+        guard !isWorking, shareReview == nil, !questions.isWaiting, attachments.isEmpty else { return false }
+        return send(words, hidden: false, given: true, to: ChatTarget(bot), through: roster, deviceRead: read)
+    }
 
     /// Counts the times the stored chat has been put on screen, to know whether a read took.
     public private(set) var shows = 0
+    /// Incremented only on non-paging fresh history reads, so card reveal retries after a
+    /// concurrent chat-open refresh without self-cancelling during older-page loads.
+    public private(set) var refreshes = 0
     /// Changes to approvals asked for and not yet answered. No message goes meanwhile.
     var approvalsChanging = 0
     /// The roster's hold while it writes approval modes from Settings or to a new bot, shared
-    /// by every chat, those made meanwhile too.
+    /// by every chat, those made meanwhile too (SWE-2.1 on PR 60).
     var approvalsHold: ApprovalsHold?
     /// Whether messages are held for a change to approvals, this chat's own or the roster's.
     public var approvalsHeld: Bool { approvalsChanging > 0 || (approvalsHold?.count ?? 0) > 0 }
@@ -271,7 +468,7 @@ public final class ChatModel {
         attachments = Array((files + attachments).prefix(Self.mostAttachments))
     }
     /// Goes up with each message sent, for the view to follow it to the end of the chat.
-    private(set) var sendCount = 0
+    public private(set) var sendCount = 0
 
     /// How far the message being sent has got.
     private enum Stage {
@@ -312,11 +509,55 @@ public final class ChatModel {
     private var owesATurn = false { didSet { followWork() } }
     /// Turns seen to begin while the current answer has been followed.
     private var turnsBegun = 0
-    /// Words given back to the composer in this exchange, as they now stand at its start.
-    private var givenBack = ""
+    /// A submission without a receipt is never repeated automatically. Only a new
+    /// user row matching what went over the wire can settle it. Keep file identities,
+    /// not another copy of the data or a filename that could be picked again.
+    private struct MissingReceipt {
+        let afterRow: Int?
+        let submitted: String
+        let earlierMatches: Int
+        let pictures: Int
+        let queuedPaths: [String]
+        let files: Set<PickedFile.ID>
+
+        /// Stored history carries no submission ID, so words, file references and a
+        /// picture count can equally be another device's message. Only the places the
+        /// older route gave each picture belong to this send alone. The session
+        /// authority moves pictures on acceptance, so its rows can't be told apart.
+        var identifiesSubmission: Bool { pictures > 0 && queuedPaths.count == pictures }
+
+        func found(in messages: [ChatMessage]) -> Bool {
+            guard let afterRow else { return false }
+            var skip = earlierMatches
+            for row in messages where row.id > afterRow && row.isPersons {
+                let parts = SentParts(stored: row.text)
+                // asSent includes every exact file reference, before the gateway
+                // adds the context block. Two different paths can share a basename.
+                // The older route stores the queued paths verbatim. The session
+                // authority moves staged pictures to new paths on acceptance.
+                guard parts.asSent == submitted, parts.images.count == pictures,
+                      queuedPaths.isEmpty || parts.images == queuedPaths else { continue }
+                if skip == 0 { return true }
+                skip -= 1
+            }
+            return false
+        }
+    }
+
+    /// Words returned in send order, ahead of anything typed meanwhile. A definite
+    /// refusal stays in the box even if a neighbouring message proves to have arrived.
+    @ObservationIgnored private var givenBack: [(words: String, receipt: MissingReceipt?)] = []
     /// What the person has sent in this exchange, to tell their unanswered message in the
     /// stored chat from someone else's.
-    private var ours: [String] = []
+    private struct Submission {
+        let text: String
+        let hidden: Bool
+        var part: Int? = nil
+    }
+    private var ours: [Submission] = []
+    /// A cached transcript can miss matching messages sent from another device.
+    /// Keep a separate boundary for the current send, even if the person leaves.
+    @ObservationIgnored private var turnBoundary: Int?
 
     /// The message just sent and the answer arriving, until the stored chat has them. A
     /// hidden one, sent by a page, is not shown as the person's.
@@ -343,13 +584,41 @@ public final class ChatModel {
         }
     }
     private var stage = Stage.opening { didSet { followWork() } }
-    private var sending: Task<Void, Never>? { didSet { followWork() } }
+    private var sending: Task<Void, Never>? {
+        didSet {
+            if sending == nil { replyActions.finishedTurn() }
+            followWork()
+        }
+    }
     private var stopRequested = false { didSet { followWork() } }
     private(set) var isAbandoned = false
     /// How many times in a row a waiting message is found still unanswered, three seconds
     /// apart, before it is given up on. Five minutes, unless a test wants less.
     var quietChecksAllowed = 100
     private var live: (chat: LiveChat, client: GatewayClient)?
+    private(set) var liveStoredID: String?
+    /// Live browser watch & takeover state for this chat (frames stay in memory only).
+    public let browserWatch = BrowserWatchModel()
+    public var browserWatchSessionID: String? { live?.chat.sessionID ?? liveStoredID }
+    private static func isBrowserTool(_ name: String) -> Bool {
+        name.hasPrefix("browser_") || name == "browser" || name == "hermie_wallet"
+    }
+
+    /// True while the current turn (or an earlier carried-on turn) has invoked a browser or checkout tool.
+    public var isUsingBrowser: Bool {
+        turn?.tools.contains(where: Self.isBrowserTool) == true
+    }
+
+    /// True only when the shown active turn slice itself is still running and has invoked a
+    /// browser or checkout tool, so a stale inline card or finished turn waiting on a queued
+    /// follow-up does not swallow ordinary or completed text.
+    private var currentTurnUsesBrowser: Bool {
+        guard let shown = shownTurn, shown.isWorking else { return false }
+        return shown.currentParts.contains { part in
+            guard case .used(let names) = part.content else { return false }
+            return names.contains(where: Self.isBrowserTool)
+        }
+    }
     private var lastStoredDate: Date?
     /// Counts reads of the stored chat, so one that was overtaken, by a newer read or by a
     /// message being sent, leaves the chat alone.
@@ -364,6 +633,16 @@ public final class ChatModel {
     /// A message of ours is with the bot, or on its way, and not finished with.
     public var isWorking: Bool { sending != nil }
 
+    /// An outbound send or attachment upload is still awaiting gateway acknowledgement.
+    public var isSubmitting: Bool {
+        (sending != nil && (stage == .opening || stage == .submitting)) || addedInFlight > 0
+    }
+
+    /// Whether a phone-tool grant preserved across a sleep/wake disconnect still belongs to this chat.
+    func matchesPhoneResume(turnNumber: Int, target: ChatTarget, in roster: RosterModel) -> Bool {
+        sendCount == turnNumber && !isAbandoned && !stopRequested && belongs(to: target, in: roster)
+    }
+
     /// The bot has the message and is not saying anything right now.
     public var isWaitingForWords: Bool {
         // Waiting on the person, not working: the question says so itself.
@@ -375,20 +654,79 @@ public final class ChatModel {
         return true
     }
 
-    /// What the bot is doing while nothing is being said, in a word or two. Nil until the
-    /// gateway has taken the message: before that there is nothing known to say.
-    public var waitingStatus: String? {
-        guard isWaitingForWords, stage == .answering else { return nil }
-        // Asked to stop, and not yet stopped.
-        if stopRequested { return "Stopping…" }
-        // Waiting its turn behind another answer, or after one that has finished: the
-        // bot is not thinking about this yet, or any more.
-        if owesATurn || turn?.isWorking == false { return nil }
-        switch turn?.parts.last?.content {
-        // It has used a tool, or said something and gone back to work.
-        case .used?, .said?: return "Working…"
-        case .added?, nil: return "Thinking…"
+    /// Keep the original start through a question. FaceWork.asking has no start date.
+    var workBegan: Date? {
+        if let doing, doing.isAtWork, doing.stage != .stopping { return doing.began }
+        return questions.open.first?.asked
+    }
+
+    /// While the last run of tools is in the typing bubble, don't repeat it in
+    /// the transcript. As soon as words arrive it takes its normal place again.
+    private var currentTools: [String] {
+        guard isWaitingForWords, case .used(let tools)? = shownTurn?.parts.last?.content else { return [] }
+        return tools
+    }
+
+    /// True while an expanded `BrowserWatchView` is actively absorbing this turn's interim
+    /// narration and working indicator, so updates stay attached below the frame instead of
+    /// piling up as separate bubbles above it.
+    public var absorbsLiveBrowserNarration: Bool {
+        guard browserWatch.isVisibleInChat,
+              browserWatch.snapshot.display == .inline || browserWatch.snapshot.display == .fullScreen,
+              !browserWatch.snapshot.controlling,
+              currentTurnUsesBrowser,
+              let doing, doing.isAtWork, !questions.isWaiting
+        else { return false }
+        #if DEBUG
+        if deviceTurn?.waiting == true { return false }
+        #endif
+        return true
+    }
+
+    #if DEBUG
+    func setLiveTurnForTesting(_ turn: LiveTurn?, working: Bool) {
+        sent = turn == nil ? nil : ("prompt", .now, false)
+        shownTurn = turn
+        doing = working ? FaceWork(of: "test", stage: .working) : nil
+    }
+    #endif
+
+    /// Live narration updates and elapsed clock for `BrowserWatchView`'s attached footer.
+    public var browserWatchActivity: BrowserWatchActivity? {
+        guard absorbsLiveBrowserNarration, let doing else { return nil }
+        let notes: [String] = (shownTurn?.currentParts ?? []).compactMap { part in
+            guard case .said(let text) = part.content else { return nil }
+            let visible = ShownText.visible(text, oneLine: false, prose: true)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return visible.isEmpty ? nil : visible
         }
+        return BrowserWatchActivity(began: doing.began, notes: notes, stopping: stopRequested)
+    }
+
+    public var transcript: [TranscriptItem] {
+        var rows = items
+        if absorbsLiveBrowserNarration, let parts = shownTurn?.currentParts, !parts.isEmpty {
+            let liveIDs = Set(parts.map { partID($0) })
+            rows.removeAll { item in
+                switch item {
+                case .bot(let id, _), .activity(let id, _): return liveIDs.contains(id)
+                case .user, .fromBot, .date, .notice: return false
+                }
+            }
+        }
+        if !currentTools.isEmpty, case .activity? = rows.last { rows.removeLast() }
+        return rows
+    }
+
+    public var progress: WorkProgress? {
+        #if DEBUG
+        if deviceTurn?.waiting == true { return nil }
+        #endif
+        // A streamed sentence can be a progress update. Keep the same clock until
+        // the turn ends, even if the chat keeps listening for another turn.
+        guard let doing, doing.isAtWork, !questions.isWaiting else { return nil }
+        return WorkProgress(began: doing.began, stopping: stopRequested,
+                            steps: currentTools.map { WorkStep(tool: ShownText.visible($0, oneLine: true)) })
     }
 
     // MARK: The bot's face
@@ -415,7 +753,7 @@ public final class ChatModel {
         } else if case .said? = turn?.parts.last?.content, turn?.isWorking == true {
             now = .writing
         } else if stage != .answering || owesATurn || turn?.isWorking == false {
-            // As `waitingStatus`: nothing is known to say about it.
+            // Waiting for a turn or its receipt.
             now = .waiting
         } else {
             now = .working
@@ -577,13 +915,105 @@ public final class ChatModel {
         }
     }
 
+    public func decisionRow(_ request: String) -> String? {
+        questions.all.last { $0.question.id == request }.map { "decision-\($0.id)" }
+    }
+
+    /// The block an order, booking, email or event card is drawn at, by its 12-hex
+    /// reference, while its reply is among the rows read.
+    public func cardRow(_ reference: String) -> String? {
+        guard let anchor = replyActions.anchor(forReference: reference),
+              stored.contains(where: { $0.id == anchor.itemID }) else { return nil }
+        return ChatFind.partID(anchor.itemID, anchor.blockID)
+    }
+
+    /// Outcome of searching loaded and older chat history for a linked action card.
+    public enum CardReveal: Equatable, Sendable {
+        case found(String)
+        case missing
+        case deferred
+    }
+
+    /// Finds a card, distinguishing a definitive miss (invalid reference or history exhausted)
+    /// from a temporary block (chat is answering or a history read failed). Refreshes the
+    /// latest page before treating a cached miss as definitive, and waits for any in-flight
+    /// older-page read rather than aborting.
+    public func revealCardResult(_ reference: String, target: ChatTarget, from roster: RosterModel) async -> CardReveal {
+        guard ReplyActions.isReference(reference) else { return .missing }
+        if let row = cardRow(reference) { return .found(row) }
+        guard belongs(to: target, in: roster), phase == .loaded else { return .deferred }
+        while isLoadingOlder {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return .deferred }
+        }
+        if let row = cardRow(reference) { return .found(row) }
+        guard belongs(to: target, in: roster), phase == .loaded, !isWorking else { return .deferred }
+        // Refresh the latest page before treating a cached short transcript as a definitive miss.
+        let showsBefore = shows
+        let refreshed = await read(target, from: roster, countRefresh: false)
+        if !refreshed && shows == showsBefore {
+            // If scroll-triggered paging superseded our refresh, wait for it right here
+            // instead of deferring while `refreshes` won't bump for a paging read.
+            while isLoadingOlder {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return .deferred }
+            }
+            if shows == showsBefore {
+                if let row = cardRow(reference) { return .found(row) }
+                return .deferred
+            }
+        }
+        // Each page shown widens the window, which stops at what Hermes gives in one read.
+        for _ in 0...(Self.mostShown / Self.pageSize) {
+            if let row = cardRow(reference) { return .found(row) }
+            guard belongs(to: target, in: roster), phase == .loaded else { return .deferred }
+            if !hasOlder { return .missing }
+            if isWorking { return .deferred }
+            guard await loadOlder(target, from: roster) else {
+                if let row = cardRow(reference) { return .found(row) }
+                return !hasOlder && belongs(to: target, in: roster) && phase == .loaded ? .missing : .deferred
+            }
+        }
+        if let row = cardRow(reference) { return .found(row) }
+        return !hasOlder && belongs(to: target, in: roster) && phase == .loaded ? .missing : .deferred
+    }
+
+    /// Finds a card, reading older pages in until it is there or the chat goes back no
+    /// further. Nil for a card that is gone (deleted, undone) or currently unreachable.
+    public func revealCard(_ reference: String, target: ChatTarget, from roster: RosterModel) async -> String? {
+        if case .found(let row) = await revealCardResult(reference, target: target, from: roster) {
+            return row
+        }
+        return nil
+    }
+
+    /// The newest card with a final result said after the given read mark, for Catch Up.
+    /// Without a mark, the newest of all.
+    public func latestSettledCard(since mark: Date?) -> String? {
+        guard let mark else { return replyActions.latestSettledReference(afterRow: nil) }
+        var readRow: Int?
+        var oldest: Int?
+        for item in stored {
+            let row: Int
+            switch item {
+            case .user(let id, _), .bot(let id, _), .fromBot(let id, _), .notice(let id, _): row = id
+            case .date, .activity: continue
+            }
+            guard row >= 0 else { continue }
+            oldest = min(oldest ?? row, row)
+            if let date = storedDates[item.id], date.timeIntervalSince(mark) <= 0.01 {
+                readRow = max(readRow ?? row, row)
+            }
+        }
+        // Everything read in is newer than the mark.
+        return replyActions.latestSettledReference(afterRow: readRow ?? oldest.map { $0 - 1 } ?? .max)
+    }
+
     /// Where each question that is over sits among the rows: after the last row said before
     /// it was asked, by row id; under nil, above every row. Questions still open come
     /// after everything, and are not here.
     public var settledQuestions: [TranscriptItem.ID?: [ChatQuestions.Asked]] {
         let over = questions.all.filter { !$0.isOpen }
         guard !over.isEmpty else { return [:] }
-        let rows = items
+        let rows = transcript
         var dated: [(id: TranscriptItem.ID, date: Date)] = []
         for item in rows {
             let date: Date? = switch item {
@@ -653,7 +1083,7 @@ public final class ChatModel {
             case .said(let text):
                 let id = TranscriptItem.bot(id: partID(part), text: "").id
                 // The words that have just arrived come in grey and turn to full colour a
-                // moment later.
+                // moment later, as the reference's do.
                 var fresh = text.count
                 if case .said(let was)? = before?.parts.first(where: { $0.id == part.id })?.content, text.hasPrefix(was) {
                     fresh = text.count - was.count
@@ -698,6 +1128,9 @@ public final class ChatModel {
 
     /// Stable identity for SwiftUI view continuity across draft-to-persisted chat promotion.
     public let viewID = UUID()
+    #if DEBUG
+    public private(set) var deviceTurn: DeviceTurn?
+    #endif
 
     /// The chat as it is open on this connection, if it is: one opened on a connection since
     /// lost is not this one's.
@@ -709,6 +1142,12 @@ public final class ChatModel {
     /// the target as it then was: it is made once that read is done, so nothing overtakes it.
     @ObservationIgnored private var readAfterOlder: ChatTarget?
 
+    /// A queued view action can outlive sign-out or the promotion of New Chat.
+    /// A matching profile name or session ID alone doesn't identify the owner.
+    func belongs(to target: ChatTarget, in roster: RosterModel) -> Bool {
+        !isAbandoned && roster.chats[target.key] === self
+    }
+
     /// Reads a page more of the chat's history, above what is shown. True when it is shown.
     /// The window stays as it was if it is not (the read failed, or a message sent meanwhile
     /// set it aside).
@@ -719,7 +1158,7 @@ public final class ChatModel {
 
     @discardableResult
     public func loadOlder(_ target: ChatTarget, from roster: RosterModel) async -> Bool {
-        guard canLoadOlder else { return false }
+        guard canLoadOlder, belongs(to: target, in: roster) else { return false }
         isLoadingOlder = true
         let was = window, olderBefore = olderShown
         window = min(window + Self.pageSize, Self.mostShown)
@@ -750,13 +1189,7 @@ public final class ChatModel {
     }
 
     public func load(_ target: ChatTarget, from roster: RosterModel) async {
-        if target.isDraft {
-            stored = []
-            hasOlder = false
-            phase = .loaded
-            shows += 1
-            return
-        }
+        guard belongs(to: target, in: roster) else { return }
         if isLoadingOlder {
             readAfterOlder = target
             return
@@ -765,65 +1198,76 @@ public final class ChatModel {
     }
 
     @discardableResult
-    private func read(_ target: ChatTarget, from roster: RosterModel) async -> Bool {
-        switch target.kind {
-        case .bot(let bot):
-            return await read(bot, from: roster)
+    private func read(_ requested: ChatTarget, from roster: RosterModel, countRefresh: Bool = true) async -> Bool {
+        // Mid-answer the stored chat is behind what is on screen.
+        guard !isWorking, belongs(to: requested, in: roster) else { return false }
+        let target: ChatTarget
+        switch requested.kind {
         case .draft:
-            stored = []
-            hasOlder = false
             phase = .loaded
             shows += 1
+            if countRefresh && !isLoadingOlder { refreshes += 1 }
             return true
-        case .regular:
-            guard !isWorking, !isAbandoned else { return false }
-            loadCount += 1
-            let thisLoad = loadCount
-            let asked = window
-            let clock = reactionClock
-            do {
-                let messages = try await roster.messages(for: target, limit: asked)
-                guard thisLoad == loadCount, !isAbandoned else { return false }
-                freshen(show(messages, asked: asked, readFrom: clock), of: target, through: roster)
-                roster.didShow(target)
-                return true
-            } catch is CancellationError {
-                return false
-            } catch {
-                guard thisLoad == loadCount, !isAbandoned else { return false }
-                if phase != .loaded {
-                    phase = .failed(roster.text(for: error))
-                }
-                return false
+        case .bot(let bot):
+            // A view may still have the bot as it was before its first send.
+            let current = roster.bots.first(where: { $0.id == bot.id }) ?? bot
+            if current.chat == nil {
+                guard sent == nil else { return false }
+                // The profile survived removal of its chat on another device.
+                // Keep the composer, but never reuse that session for a new send.
+                live = nil
+                lastRow = 0
             }
+            target = ChatTarget(current)
+            if phase != .loaded { phase = .loading }
+        case .regular:
+            target = requested
         }
-    }
-
-    /// True when what was read is shown.
-    @discardableResult
-    private func read(_ bot: Bot, from roster: RosterModel) async -> Bool {
-        // Mid-answer the stored chat is behind what is on screen; it is read when the answer ends.
-        guard !isWorking, !isAbandoned else { return false }
         loadCount += 1
         let thisLoad = loadCount
-        if phase != .loaded { phase = .loading }
         let clock = reactionClock
         let asked = window
         do {
-            let messages = try await roster.messages(for: bot, limit: asked)
-            guard thisLoad == loadCount, !Task.isCancelled, !isAbandoned else { return false }
-            freshen(show(messages, asked: asked, readFrom: clock), of: bot, through: roster)
-            // On screen as far as this copy of the bot knew: the roster may count it read.
-            roster.didShow(bot)
+            let messages = try await roster.messages(for: target, limit: asked)
+            guard thisLoad == loadCount, !Task.isCancelled, belongs(to: target, in: roster),
+                  !historyIsBehind(messages) else { return false }
+            freshen(show(messages, asked: asked, readFrom: clock), of: target, through: roster)
+            if countRefresh && !isLoadingOlder { refreshes += 1 }
+            if case .bot(let bot) = target.kind,
+               let pending = creationInFlight, pending.preview == nil, pending.load == roster.loadCount,
+               let afterRow = pending.afterRow, let submittedMessage = pending.submittedMessage,
+               !questions.isWaiting,
+               let path = SpacePanel.storedPreview(for: submittedMessage, after: afterRow, in: messages),
+               pending.acceptsPreview(path),
+               !bot.spacePanels.contains(where: { $0.path == path }) {
+                keepSpace(at: path, for: bot, through: roster, in: pending.load)
+            }
+            roster.didShow(target)
             return true
         } catch {
-            // A load that was cancelled or overtaken has nothing to report. Nor does a
-            // failed re-read: the chat already on screen is better than an error.
-            guard thisLoad == loadCount, !Task.isCancelled, !(error is CancellationError), phase != .loaded else { return false }
+            // A failed re-read leaves the chat already on screen alone.
+            guard thisLoad == loadCount, !Task.isCancelled, belongs(to: target, in: roster),
+                  !(error is CancellationError), phase != .loaded else { return false }
             let text = roster.text(for: error)
-            if case GatewayError.unsupported = error { phase = .unavailable(text) } else { phase = .failed(text) }
+            if case GatewayError.unsupported = error, !target.isRegular {
+                phase = .unavailable(text)
+            } else {
+                phase = .failed(text)
+            }
             return false
         }
+    }
+
+    /// The socket can drop between the first words and the gateway storing
+    /// the reply. A successful read of just the prompt and tool calls would
+    /// erase those words. Let a newer turn or the stored reply take over.
+    private func historyIsBehind(_ messages: [ChatMessage]) -> Bool {
+        guard case .lostStream(let row) = sendIssue, sent != nil, let question = ours.last?.text else { return false }
+        guard let last = messages.last(where: { $0.id > row && $0.role == "user" }) else {
+            return !messages.contains { $0.id > row && $0.role == "assistant" && !$0.text.isEmpty }
+        }
+        return isOurs(last.text) && turn?.reply.isEmpty == false &&
+            !Self.hasStoredReply(to: question, after: row, in: messages)
     }
 
     /// Shows the stored chat, and says which files the bot's replies new since it was last
@@ -857,6 +1301,32 @@ public final class ChatModel {
         }, uniquingKeysWith: { first, _ in first })
         let styledBefore = styled
         stored = dated.map(\.item)
+        handoffs = Handoff.byActivity(in: messages, items: stored)
+        // Retain unrelated, partial and older notices in the timeline.
+        if !handoffs.isEmpty {
+            let folded = Set(handoffs.values.joined().compactMap(\.noticeID))
+            stored.removeAll { if case .notice(let id, _) = $0 { return folded.contains(id) }; return false }
+        }
+        reconcileSubmissions(in: messages)
+        // A lost acknowledgement can retire the recovery copy, but authorizes
+        // neither a retry nor adding a Space from history.
+        if let pending = unsentSpace, pending.unconfirmed, let boundary = pending.afterRow, messages.contains(where: {
+            $0.id > boundary && $0.isPersons && $0.text == pending.message
+        }) {
+            let recovered = creationInFlight
+            clearUnsentSpace()
+            if recovered?.send == pending.send {
+                creationInFlight = recovered
+                creationInFlight?.status = .review
+            }
+        }
+        // On return from a notification the same model can outlive the socket. An
+        // early read may still have only the question and tools. Keep the original
+        // row boundary across those reads, even if the same question was asked before.
+        if case .lostStream(let row) = sendIssue, let question = ours.last?.text,
+           Self.hasStoredReply(to: question, after: row, in: messages) {
+            sendIssue = nil
+        }
         storedDates = Dictionary(dated.compactMap { row in row.date.map { (row.item.id, $0) } }, uniquingKeysWith: { first, _ in first })
         liveDates = [:]
         lastStoredDate = messages.last?.date
@@ -874,9 +1344,18 @@ public final class ChatModel {
         confirmedReactions = confirmed
         latest = Self.latestTurn(in: messages, shown: stored)
         let shownAsPersons = Set(stored.compactMap { if case .user(let id, _) = $0 { id } else { nil } })
-        turnsNotThePersons = messages
-            .filter { $0.isPersons && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { !shownAsPersons.contains($0.id) }
+        // Hermes rewinds hidden requests with their preceding visible turn.
+        // Never let a multi-turn /undo cross an action or a status check.
+        var protectedTurns = [Bool]()
+        for row in messages where row.role == "user" {
+            if row.isPersons, !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                protectedTurns.append(!shownAsPersons.contains(row.id))
+            }
+            if ActionOutcome.identifier(row.text) != nil, !protectedTurns.isEmpty {
+                protectedTurns[protectedTurns.count - 1] = true
+            }
+        }
+        turnsNotThePersons = protectedTurns
         // Fewer rows than were asked for is all of them.
         turnsAreAll = messages.count < asked
         askingAgain = nil
@@ -903,6 +1382,14 @@ public final class ChatModel {
             default: return nil
             }
         }, uniquingKeysWith: { first, _ in first })
+        replyActions.reconcile(stored, styled: styled, messages: messages)
+        if let words = latest?.words, replyActions.summary(words) != nil { latest = nil }
+        // Older gateways may echo a submission without preserving display_kind.
+        stored.removeAll { item in
+            if case .user(_, let text) = item { return replyActions.summary(text) != nil }
+            return false
+        }
+        replyActions.collapseWalletRevisions(&stored, styled: styled)
         linesRead = Self.pageLines(in: messages, styled: styled)
         let newestBefore = lastRow
         lastRow = messages.map(\.id).max() ?? lastRow
@@ -945,10 +1432,6 @@ public final class ChatModel {
     /// fetched: what was kept of them is let go, and every page in the chat showing one is
     /// read again, with the files beside it, and drawn again if it changed. A picture or
     /// card already on screen keeps what it showed; the new reply's own is fetched afresh.
-    private func freshen(_ named: (pages: Set<String>, files: Set<String>), of bot: Bot, through roster: RosterModel) {
-        freshen(named, of: ChatTarget(bot), through: roster)
-    }
-
     private func freshen(_ named: (pages: Set<String>, files: Set<String>), of target: ChatTarget, through roster: RosterModel) {
         guard !named.pages.isEmpty || !named.files.isEmpty else { return }
         roster.forget(named.pages.union(named.files), of: target)
@@ -1026,7 +1509,7 @@ public final class ChatModel {
             } else if message.role == "user", message.isHidden, let lastPage {
                 let words = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 // Only what a page could have sent: not one of Hermes's own notices to the bot.
-                if PageWords.mayBeSent(words) {
+                if ActionOutcome.identifier(words) == nil, !Goal.isContinuation(words), PageWords.mayBeSent(words) {
                     lines[lastPage.key] = PageLine(words: words, path: lastPage.path, row: message.id)
                 }
             }
@@ -1168,6 +1651,10 @@ public final class ChatModel {
     static func latestTurn(in messages: [ChatMessage], shown: [TranscriptItem]) -> LatestTurn? {
         guard let index = messages.lastIndex(where: { $0.isPersons && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
         let asked = messages[index]
+        // Retry and rewind must never resubmit or erase a possible external action.
+        guard !messages[index...].contains(where: {
+            $0.role == "user" && ActionOutcome.identifier($0.text) != nil
+        }) else { return nil }
         // The last turn must be shown as the person's. Hermes's unmarked notice of background
         // work is counted as a turn here (`isPersons`), since a Hermes from before its session
         // rules may count it and its undo would then take the notice: so no Undo or Retry past one.
@@ -1217,7 +1704,7 @@ public final class ChatModel {
     /// Sets the person's reaction on a stored row; the same one again takes it off. Shown at
     /// once, and sent after any still on its way for that row, so the gateway ends as shown.
     public func react(_ emoji: String, to row: Int, of target: ChatTarget, through roster: RosterModel) {
-        guard canReact(row) else { return }
+        guard canReact(row), belongs(to: target, in: roster) else { return }
         let before = reactions[row] ?? []
         let chosen: String? = before.first(where: \.isPersons)?.emoji == emoji ? nil : emoji
         reactions[row] = before.filter { !$0.isPersons } + (chosen.map { [Reaction(emoji: $0, author: "user")] } ?? [])
@@ -1267,7 +1754,7 @@ public final class ChatModel {
     /// Takes the person's last message back out of the chat, with the answer to it, and puts
     /// its words in the composer unless something is already typed there.
     public func undo(_ target: ChatTarget, through roster: RosterModel) {
-        guard let latest, canUndo(latest.asked) else { return }
+        guard let latest, canUndo(latest.asked), belongs(to: target, in: roster) else { return }
         // Nothing can be sent or read in meanwhile; there is nothing to stop.
         loadCount += 1
         sendProblem = nil
@@ -1343,12 +1830,124 @@ public final class ChatModel {
     /// of the draft, which is left alone, and nothing picked goes with them: a message a
     /// slash command hands back. False when nothing could be sent just now.
     @discardableResult
-    public func send(to target: ChatTarget, through roster: RosterModel, words: String? = nil) -> Bool {
+    public func send(to target: ChatTarget, through roster: RosterModel, words: String? = nil, onAccepted: (@MainActor () -> Void)? = nil) -> Bool {
+        guard belongs(to: target, in: roster) else { return false }
         let fromBox = words == nil
+        // Trimming an empty reference would send only its hidden instructions.
+        if fromBox, let reference = draftReference(for: target),
+           reference.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
         let text = (words ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         // Not while a picked file is still being read: it would be left for the next message.
         guard !text.isEmpty || (fromBox && !attachments.isEmpty), !fromBox || filesBeingRead == 0 else { return false }
-        return send(text, hidden: false, given: !fromBox, to: target, through: roster)
+        if fromBox, let bot = target.bot, starterSpaceBot == bot.id, shareReview == nil,
+           draftReference(for: target)?.request == .space(.build) {
+            guard !isWorking, unsentSpace == nil, !questions.isWaiting, putAside == nil, confirming == nil,
+                  roster.chats[bot.id] === self, !roster.deleting.contains(bot.id) else { return false }
+            let started = send(text, hidden: false, to: target, through: roster,
+                               receipt: { if $0 == true { onAccepted?() } },
+                               space: SpaceSubmission(creating: true, load: roster.loadCount))
+            if started { markCreating(text, load: roster.loadCount) }
+            return started
+        }
+        guard fromBox, let review = shareReview else {
+            return send(text, hidden: false, given: !fromBox, to: target, through: roster, receipt: { accepted in
+                if accepted == true { onAccepted?() }
+            })
+        }
+        do { try review.begin() } catch {
+            sendProblem = "Couldn’t save this share. Open Hermie and check your connection."
+            return false
+        }
+        let filesOnly = draft.isEmpty
+        let started = send(text, hidden: false, to: target, through: roster, receipt: { [weak self] accepted in
+            if accepted == nil { review.unconfirmed = filesOnly ? .filesOnly : .withWords }
+            if let accepted, accepted || review.unconfirmed == nil { review.finish(accepted) }
+            if accepted == true { onAccepted?() }
+            // Rejected or uncertain, the returned share is still literal text,
+            // even with whitespace or another draft typed after it.
+            if accepted != true, let self, !self.isAbandoned, self.shareReview == nil,
+               !self.messageDraft.isEmpty || !self.attachments.isEmpty {
+                self.shareReview = review
+            }
+        })
+        if started { shareReview = nil } else if review.unconfirmed == nil { review.finish(false) }
+        return started
+    }
+
+    /// A lost acknowledgement can arrive in history while the recovery
+    /// controls are on screen. Check once more before an explicit retry.
+    public func retrySpace(_ pending: UnsentSpace, to bot: Bot, through roster: RosterModel) async -> Bool {
+        guard pending == unsentSpace, !isWorking, !isAbandoned, roster.chats[bot.id] === self else { return false }
+        let load = roster.loadCount
+        if pending.unconfirmed {
+            if bot.chat == nil { _ = await roster.refreshBots() }
+            guard load == roster.loadCount, let current = roster.bots.first(where: { $0.id == bot.id }),
+                  current.chat != nil, bot.chat == nil || bot.chat?.id == current.chat?.id,
+                  pending == unsentSpace, !isLoadingOlder, await read(ChatTarget(current), from: roster),
+                  load == roster.loadCount, !Task.isCancelled else { return false }
+            if unsentSpace == nil { return true }
+        }
+        guard pending == unsentSpace else { return false }
+        return sendSpace(pending.message, creating: pending.creating, to: bot, through: roster)
+    }
+
+    /// An explicit send from Spaces is visible in chat, but owns neither the
+    /// chat draft nor its attachments. It can only start a fresh turn.
+    @discardableResult
+    public func sendSpace(_ message: String, creating: Bool, to bot: Bot, through roster: RosterModel) -> Bool {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pending = unsentSpace, pending.message != text || pending.creating != creating { return false }
+        guard !text.isEmpty, !isWorking, !isAbandoned, !questions.isWaiting, putAside == nil, confirming == nil,
+              roster.chats[bot.id] === self, !roster.deleting.contains(bot.id),
+              let current = roster.bots.first(where: { $0.id == bot.id }) else { return false }
+        let space = SpaceSubmission(creating: creating, load: roster.loadCount)
+        let started = send(text, hidden: false, given: true, to: ChatTarget(current), through: roster, space: space)
+        if started {
+            unsentSpace = nil
+            if creating { markCreating(text, load: roster.loadCount) }
+        }
+        return started
+    }
+
+    private func markCreating(_ text: String, load: Int) {
+        let subject = ChatRequest.split(text)?.body ?? text
+        creationInFlight = SpaceCreation(
+            subject: String(subject.prefix(200)),
+            send: sendCount,
+            load: load,
+            cardReference: CardSpaceDetails.cardReference(in: text)
+        )
+    }
+
+    func sendGoalTurn(_ words: String, for bot: Bot, through roster: RosterModel, delivery: GoalDelivery) -> Bool {
+        guard !isWorking else { return false }
+        // Resume returns model instructions. Hermes Desktop also submits these as
+        // hidden so they never appear as the person's own words.
+        return send(words, hidden: delivery.resuming, given: true, to: ChatTarget(bot), through: roster, goal: delivery)
+    }
+
+    func sendWalletChange(_ text: String, to target: ChatTarget, through roster: RosterModel,
+                          receipt: @escaping (Bool?) -> Void = { _ in }) -> Bool {
+        guard !isWorking, text.hasPrefix("Hermie checkout change ") else { return false }
+        return send(text, hidden: true, given: true, to: target, through: roster, receipt: receipt)
+    }
+
+    /// A reviewed card never takes the current draft or its attachments.
+    func sendAction(_ text: String, to target: ChatTarget, through roster: RosterModel, receipt: @escaping (Bool?) -> Void) -> Bool {
+        guard !isWorking, ActionOutcome.identifier(text) != nil else { return false }
+        return send(text, hidden: true, given: true, to: target, through: roster, receipt: receipt)
+    }
+
+    /// Mac and phone tool grants attached to mid-turn follow-ups, keyed by `sendCount` so each
+    /// `deliver` loop expires only its own follow-up grants when it finishes.
+    private var addedMacTools: [Int: [(client: GatewayClient, id: String)]] = [:]
+    private var addedPhoneTools: [Int: [(client: GatewayClient, id: String)]] = [:]
+
+    private enum TurnOrigin {
+        case composer, retry, space, goal, deviceRead, commandOrChip, hidden
+
+        /// Any visible turn initiated by the person gets Mac and phone device tools; only hidden callbacks stay out.
+        var allowsDeviceTools: Bool { self != .hidden }
     }
 
     /// Sends `text`, from the composer or, `hidden`, from a page. A hidden one leaves the
@@ -1358,24 +1957,46 @@ public final class ChatModel {
     /// than the box (a slash command): they leave the box and what is attached alone.
     /// `rewinding` is the turn it is asked again in place of (Retry).
     @discardableResult
-    private func send(_ text: String, hidden: Bool, given: Bool = false, to target: ChatTarget, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil) -> Bool {
+    private func send(_ text: String, hidden: Bool, given: Bool = false, to target: ChatTarget, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil, space: SpaceSubmission? = nil, goal: GoalDelivery? = nil, deviceRead: DeviceRead? = nil) -> Bool {
         // Nothing goes while a change to approvals is on its way: it would run under the old ones.
-        guard !cannotSend, phase == .loaded, !approvalsHeld else { return false }
+        guard belongs(to: target, in: roster), !cannotSend, phase == .loaded, !approvalsHeld else { return false }
+        if let team = ChatRequest.split(text)?.request.team {
+            guard !isWorking, let lead = target.bot, team.available(for: lead, in: roster) else {
+                sendProblem = isWorking ? "Wait for this reply before asking the team." : "Choose available teammates before sending."
+                return false
+            }
+        }
+        let original = hidden || given || rewinding != nil ? nil : draft
+        let direct = original?.trimmingCharacters(in: .whitespacesAndNewlines) == text && shareReview == nil
+        let origin: TurnOrigin = if hidden { .hidden }
+            else if rewinding != nil { .retry }
+            else if space != nil { .space }
+            else if goal != nil { .goal }
+            else if deviceRead != nil { .deviceRead }
+            else if given { .commandOrChip }
+            else { .composer }
         // Words alone can join an answer under way; what is attached waits for a message
         // of its own, and stays in the box until then.
         if canAddToTurn, !text.isEmpty, let live, var answer = turn {
             // Everything the loop following the answer goes by is set here, at once, so it
             // cannot decide the chat is done between this message going and its arriving.
-            if !hidden, !given { draft = "" }
+            if original != nil {
+                givenBack = []
+                draft = ""
+            }
             sendProblem = nil
+            #if DEBUG
+            deviceTurn?.cancel()
+            #endif
             let part = answer.add(text)
             if hidden { hiddenParts.insert(part) }
             publish(answer)
             addedInFlight += 1
+            roster.noteOutboundSendStarted()
             followsOn = true
             activity += 1
             if !hidden { scrollCount += 1 }
-            ours.append(text)
+            ours.append(Submission(text: text, hidden: hidden, part: part))
             let thisSend = sendCount
             // One after another, in the order typed: sent side by side, two messages could
             // reach the bot the wrong way round.
@@ -1398,15 +2019,65 @@ public final class ChatModel {
                     do {
                         if seen != nil { Self.lastPageMessage = .now }
                         let begunBefore = turnsBegun
-                        let receipt = try await live.client.send(text, in: live.chat, profile: target.profile, hidden: hidden)
-                        arrived = true
-                        took = true
-                        if !hidden { Self.personSent() }
-                        // Not taken into the running turn, it gets a turn of its own. That turn
-                        // may already have been seen to begin, before this receipt got here.
-                        if receipt != .joined, thisSend == sendCount, turnsBegun == begunBefore { owesATurn = true }
-                        // Stop was pressed while it was on its way: it must not start the bot again.
-                        if stopRequested { try? await live.client.stop(live.chat, profile: target.profile) }
+                        let isCurrentTurn: @MainActor @Sendable () -> Bool = { [weak self = self, weak roster = roster] in
+                            guard let self, let roster else { return false }
+                            return sendCount == thisSend && isWorking && !isAbandoned && !stopRequested &&
+                                belongs(to: target, in: roster) && roster.webClient === live.client
+                        }
+                        let addedMac: MacTool? = origin.allowsDeviceTools ? roster.macLink.tool(bot: target.profile, client: live.client, current: isCurrentTurn) : nil
+                        let addedPhone: PhoneTool? = origin.allowsDeviceTools ? roster.deviceConnections?.tool(client: live.client, current: isCurrentTurn) : nil
+                        // Record before awaiting send so if the socket drops and `deliver`'s defer runs first,
+                        // this follow-up's grant ID is already tracked (removed below on `.joined` or definite refusal).
+                        if let addedPhone {
+                            addedPhoneTools[thisSend, default: []].append((live.client, addedPhone.id))
+                        }
+                        do {
+                            let receipt = try await live.client.send(text, in: live.chat, profile: target.profile, hidden: hidden, macTool: addedMac, phoneTool: addedPhone)
+                            if let addedMac, receipt != .joined {
+                                if thisSend == sendCount, isFollowing {
+                                    addedMacTools[thisSend, default: []].append((live.client, addedMac.id))
+                                } else {
+                                    Task { await live.client.expireMacTool(addedMac.id) }
+                                }
+                            }
+                            if let addedPhone {
+                                if receipt == .joined {
+                                    addedPhoneTools[thisSend]?.removeAll { $0.id == addedPhone.id }
+                                } else if thisSend != sendCount || !isFollowing {
+                                    addedPhoneTools[thisSend]?.removeAll { $0.id == addedPhone.id }
+                                    Task { await live.client.expirePhoneTool(addedPhone.id) }
+                                }
+                            }
+                            arrived = true
+                            took = true
+                            if !hidden { personSent(to: target, through: roster) }
+                            // Not taken into the running turn, it gets a turn of its own. That turn
+                            // may already have been seen to begin, before this receipt got here.
+                            if receipt != .joined, thisSend == sendCount, turnsBegun == begunBefore { owesATurn = true }
+                            // Stop was pressed while it was on its way: it must not start the bot again.
+                            if stopRequested { try? await live.client.stop(live.chat, profile: target.profile) }
+                        } catch {
+                            let definiteRefusal: Bool = switch error {
+                            case GatewayError.unsupported, GatewayError.notConnected: true
+                            case GatewayError.rejected(4090, let message) where !message.localizedCaseInsensitiveContains("nothing was sent"): false
+                            case GatewayError.rejected: true
+                            default: false
+                            }
+                            if let addedPhone {
+                                if definiteRefusal || stopRequested || thisSend != sendCount {
+                                    addedPhoneTools[thisSend]?.removeAll { $0.id == addedPhone.id }
+                                } else if !isFollowing && !isAbandoned {
+                                    // `deliver`'s defer already drained `addedPhoneTools`: append directly.
+                                    let stored = target.storedChat ?? BotChat(id: live.chat.sessionID)
+                                    roster.preservePhoneTurns(
+                                        [addedPhone.id], session: live.chat.sessionID, storedChat: stored,
+                                        profile: target.profile, target: target, chat: self,
+                                        turnNumber: thisSend, append: true
+                                    )
+                                }
+                            }
+                            throw error
+                        }
                     } catch {
                         switch error {
                         // 4090 covers "it may be queued" as well as a refusal; the gateway's
@@ -1434,10 +2105,19 @@ public final class ChatModel {
                         answer.takeBack(part)
                         publish(answer)
                     }
-                    if let index = ours.lastIndex(of: text) { ours.remove(at: index) }
-                    if !hidden { giveBackAdded(text) }
+                    ours.removeAll { $0.part == part }
                 }
-                if let problem, !stopRequested { sendProblem = problem }
+                if !hidden, !took {
+                    // Only earlier person rows can consume matches. By this point
+                    // the ordered send task has taken any earlier refusals back.
+                    let earlierMatches = ours.prefix { $0.part != part }.filter { !$0.hidden && $0.text == text }.count
+                    giveBackAdded(original ?? text, receipt: arrived ? MissingReceipt(
+                        afterRow: turnBoundary, submitted: text, earlierMatches: earlierMatches, pictures: 0, queuedPaths: [], files: []
+                    ) : nil)
+                }
+                if let problem, !stopRequested {
+                    sendIssue = arrived && !hidden ? .unconfirmed(problem) : .reported(problem)
+                }
                 poke?()
             }
             return true
@@ -1454,12 +2134,15 @@ public final class ChatModel {
         }
         sendCount += 1
         if !hidden { scrollCount += 1 }
-        ours = [text]
+        ours = [Submission(text: text, hidden: hidden)]
         hiddenParts = []
         owesATurn = false
-        givenBack = ""
-        // What is typed is the person's own when a message is asked again.
-        if !hidden, !given, rewinding == nil { draft = "" }
+        // A fresh send from the box takes ownership of what was returned. A page,
+        // command or Retry leaves the draft and any outstanding receipt alone.
+        if original != nil {
+            givenBack = []
+            draft = ""
+        }
         sendProblem = nil
         stopRequested = false
         stage = .opening
@@ -1479,29 +2162,94 @@ public final class ChatModel {
         askingAgain = rewinding?.asked
         faceOf = target.key
         doing = FaceWork(of: faceOf)
-        sending = Task { await deliver(text, hidden: hidden, with: files, to: target, through: roster, seen: seen, receipt: receipt, rewinding: rewinding) }
+        #if DEBUG
+        if direct, files.isEmpty, space == nil, goal == nil, let bot = target.bot, roster.deviceConnections?.isSample == true {
+            deviceTurn = DeviceTurn(text, bot: bot, chat: self, roster: roster)
+        }
+        #endif
+        let guide = direct && files.isEmpty && target.bot != nil && space == nil && goal == nil &&
+            roster.deviceConnections?.companion != nil && DeviceGuide.requested(text)
+        var continuingCreation: Int?
+        if space == nil, !hidden, rewinding == nil, goal == nil, target.bot != nil,
+           let pending = creationInFlight, pending.status == .review, pending.preview == nil,
+           pending.canContinue, pending.load == roster.loadCount {
+            creationInFlight?.send = sendCount
+            creationInFlight?.status = .creating
+            creationInFlight?.canContinue = false
+            creationInFlight?.afterRow = nil
+            creationInFlight?.submittedMessage = nil
+            continuingCreation = pending.load
+        }
+        roster.clearPhoneTurns(for: target.key)
+        roster.noteOutboundSendStarted()
+        sending = Task { await deliver(text, guide: guide, deviceTools: origin.allowsDeviceTools, original: original, hidden: hidden, with: files, to: target, through: roster, seen: seen, receipt: receipt, rewinding: rewinding, space: space, continuingCreation: continuingCreation, goal: goal, deviceRead: deviceRead) }
         return true
     }
 
-    private func deliver(_ text: String, hidden: Bool = false, with files: [PickedFile] = [], to target: ChatTarget, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil) async {
+    private func personSent(to target: ChatTarget, through roster: RosterModel) {
+        guard !isAbandoned else { return }
+        Self.personSent()
+        guard case .bot(let bot) = target.kind else { return }
+        roster.didMessageBot?(bot.id)
+    }
+
+    private func deliver(_ text: String, guide: Bool = false, deviceTools: Bool = false, original: String?, hidden: Bool = false, with files: [PickedFile] = [], to target: ChatTarget, through roster: RosterModel, seen: (@MainActor () -> Bool)? = nil, receipt: ((Bool?) -> Void)? = nil, rewinding: LatestTurn? = nil, space: SpaceSubmission? = nil, continuingCreation: Int? = nil, goal: GoalDelivery? = nil, deviceRead: DeviceRead? = nil) async {
+        #if DEBUG
+        let device = deviceTurn
+        defer {
+            device?.end()
+            if deviceTurn === device { deviceTurn = nil }
+        }
+        #endif
         // Kept here as well as in `turn`, so nothing that clears the screen can leave this waiting.
         var answer = LiveTurn()
         var accepted = false
+        turnBoundary = lastRow
         // Whether the gateway took it, said once: as soon as it did, or when it is known it did not.
         var told = false
         func tell(_ took: Bool?) {
             guard !told else { return }
             told = true
+            // A cancelled creation that never went needs no retry. A missing
+            // acknowledgement still needs review, even if Stop was tapped.
+            if let original, space != nil, took != true {
+                // A chat starter has ordinary composer recovery, including any attachments.
+                // Keep its intent only for the exact draft known never to have gone.
+                if creationInFlight?.send == sendCount {
+                    creationInFlight = nil
+                    if took == false, draft == original, !isAbandoned { starterSpaceBot = target.bot?.id }
+                }
+            } else if let space, !isAbandoned, space.load == roster.loadCount, took != true,
+               !(space.creating && stopRequested && took == false) {
+                if space.creating, creationInFlight?.send == sendCount {
+                    creationInFlight?.status = took == nil ? .uncertain : .failed
+                }
+                unsentSpace = UnsentSpace(message: text, creating: space.creating, unconfirmed: took == nil,
+                                          reason: took == nil ? nil : sendProblem,
+                                          afterRow: turnBoundary, send: sendCount)
+            } else if continuingCreation != nil, took != true, creationInFlight?.send == sendCount {
+                // Keep a failed or unconfirmed clarifying-question follow-up resumable on retry.
+                creationInFlight?.status = .review
+                creationInFlight?.canContinue = true
+            }
             receipt?(took)
         }
         defer { tell(false) }
-        // Words not sent go back to the composer, unless a page sent them.
-        let unsent = hidden ? "" : text
+        // Spaces and pages handle their own recovery, apart from the composer.
+        let returnToBox = !hidden && (space == nil || original != nil) && goal == nil && ActionOutcome.identifier(text) == nil
+        let unsent = returnToBox ? original ?? text : ""
+        func takeBackSubmission() {
+            giveBack(unsent)
+            if space == nil || original != nil { giveBack(files) }
+        }
         /// Takes back what was handed over for this message, while it has not gone.
         var staged: (() -> Void)?
         defer { if !accepted { staged?() } }
         var activeTarget = target
+        var queuedPaths: [String] = []
         do {
+            guard belongs(to: target, in: roster) else { throw CancellationError() }
+            if let space, space.load != roster.loadCount { throw CancellationError() }
             let client = try await roster.liveClient()
             // Left for another gateway meanwhile: that connection is not this chat's to use.
             guard !isAbandoned else { throw CancellationError() }
@@ -1510,6 +2258,7 @@ public final class ChatModel {
             await roster.personalitySettled(for: activeTarget)
             try Task.checkCancellation()
             guard !isAbandoned else { throw CancellationError() }
+            if let goal, !goal.matches(self, roster, client) { throw CancellationError() }
             var open = try await liveChat(of: activeTarget, on: client, through: roster)
             if activeTarget.isDraft {
                     // What the chat was made with, which after a first try whose answer was lost
@@ -1534,6 +2283,10 @@ public final class ChatModel {
             // Pictures from a message that did not go may still be waiting in this chat.
             // Nothing is sent into it until they are known to be gone.
             open = try await emptied(open, of: activeTarget, on: client, through: roster)
+            if space != nil { try await checkIdle(open, of: activeTarget, on: client) }
+            #if DEBUG
+            let deviceEvents = device == nil ? nil : await client.events()
+            #endif
             let steps = await client.turnEvents(in: open)
             try Task.checkCancellation()
             // What is attached is handed to the gateway first, and the message then names it.
@@ -1546,6 +2299,15 @@ public final class ChatModel {
                 let targetForTakeBack = activeTarget
                 staged = { [weak self] in self?.takeBack(in: into, on: client, for: targetForTakeBack, through: roster) }
                 (message, pictures) = try await attach(files, to: text, in: open, on: client, for: activeTarget, through: roster)
+                queuedPaths = roster.picturesWaiting(in: open) ?? []
+            }
+            // Even an open chat can miss an identical message from another device.
+            // Check after staging files. A failed check still allows the send, but
+            // history alone cannot then settle a lost acknowledgement.
+            if !target.isDraft,
+               let id = target.storedChat?.id ?? open.storedID {
+                let before = try? await client.chatMessages(sessionID: id, profile: target.profile, limit: 1)
+                turnBoundary = before.map { max(lastRow, $0.last?.id ?? 0) }
             }
             // Any soul saved while the files went, and a page's turn.
             guard await soulsThenPage(seen, for: activeTarget, through: roster) else {
@@ -1557,13 +2319,95 @@ public final class ChatModel {
             // A change to approvals asked for while this waited goes first: sent now, it
             // would run under the approvals being left. Nothing is awaited from here to the send.
             guard !approvalsHeld else { throw ApprovalsWereChanging() }
+            if let space {
+                guard space.load == roster.loadCount, !questions.isWaiting, putAside == nil, confirming == nil,
+                      roster.chats[target.key] === self, !roster.deleting.contains(target.key),
+                      roster.bots.contains(where: { $0.id == target.key }) else { throw CancellationError() }
+            }
+            if let goal {
+                try await goal.verify(self, roster, client, open)
+                guard !approvalsHeld else { throw ApprovalsWereChanging() }
+            }
+            if let team = ChatRequest.split(text)?.request.team,
+               target.bot.map({ team.available(for: $0, in: roster) }) != true {
+                throw GatewayError.rejected(code: 0, message: "Choose available teammates before sending.")
+            }
             stage = .submitting
             if seen != nil { Self.lastPageMessage = .now }
-            let receipt = try await client.send(message, in: open, profile: activeTarget.profile, pictures: pictures, hidden: hidden, rewinding: rewinding?.rewind, fence: fence)
+            #if DEBUG
+            let offer = device?.offer
+            #else
+            let offer: JSONValue? = nil
+            #endif
+            let turnNumber = sendCount
+            let isCurrentTurn: @MainActor @Sendable () -> Bool = { [weak self, weak roster] in
+                guard let self, let roster else { return false }
+                return sendCount == turnNumber && isWorking && !isAbandoned && !stopRequested &&
+                    belongs(to: target, in: roster) && roster.webClient === client
+            }
+            let mac = deviceTools ? roster.macLink.tool(bot: target.profile, client: client, current: isCurrentTurn) : nil
+            let phone = deviceTools ? roster.deviceConnections?.tool(client: client, current: isCurrentTurn) : nil
+            var acceptedReceipt: SendReceipt?
+            var admissionUncertain = false
+            var turnFinishedCleanly = false
+            defer {
+                if let mac { Task { await client.expireMacTool(mac.id) } }
+                if let phone { Task { await client.expirePhoneTool(phone.id) } }
+                if let extraMacs = addedMacTools.removeValue(forKey: turnNumber) {
+                    for extra in extraMacs {
+                        Task { await extra.client.expireMacTool(extra.id) }
+                    }
+                }
+                let extraPhones = addedPhoneTools.removeValue(forKey: turnNumber) ?? []
+                for extra in extraPhones {
+                    Task { await extra.client.expirePhoneTool(extra.id) }
+                }
+                if (accepted || admissionUncertain) && !turnFinishedCleanly && !stopRequested && !isAbandoned {
+                    var preservedIDs: [String] = []
+                    if let phone, acceptedReceipt != .joined { preservedIDs.append(phone.id) }
+                    preservedIDs.append(contentsOf: extraPhones.map(\.id))
+                    if !preservedIDs.isEmpty {
+                        let stored = activeTarget.storedChat ?? BotChat(id: open.sessionID)
+                        roster.preservePhoneTurns(
+                            preservedIDs, session: open.sessionID, storedChat: stored,
+                            profile: activeTarget.profile, target: activeTarget, chat: self,
+                            turnNumber: turnNumber
+                        )
+                    }
+                } else {
+                    roster.clearPhoneTurns(for: activeTarget.key)
+                }
+            }
+            let receipt: SendReceipt
+            do {
+                receipt = try await client.send(message, in: open, profile: activeTarget.profile, pictures: pictures,
+                                                hidden: hidden, rewinding: rewinding?.rewind, fence: fence, deviceOffer: offer, deviceRead: deviceRead, deviceGuide: guide, macTool: mac, phoneTool: phone)
+            } catch {
+                let definiteRefusal: Bool = switch error {
+                case GatewayError.unsupported, GatewayError.notConnected: true
+                case GatewayError.rejected(4090, let message) where !message.localizedCaseInsensitiveContains("nothing was sent"): false
+                case GatewayError.rejected: true
+                default: false
+                }
+                if !definiteRefusal { admissionUncertain = true }
+                throw error
+            }
+            acceptedReceipt = receipt
+            #if DEBUG
+            if receipt == .started, offer != nil, let deviceEvents {
+                device?.listen(deviceEvents, on: client, in: open)
+            }
+            #endif
             accepted = true
+            let creatingLoad = space?.creating == true ? space?.load : continuingCreation
+            if let creatingLoad, creationInFlight?.send == turnNumber {
+                creationInFlight?.load = creatingLoad
+                creationInFlight?.afterRow = turnBoundary
+                creationInFlight?.submittedMessage = message
+            }
             tell(true)
             staged = nil
-            if !hidden { Self.personSent() }
+            if !hidden { personSent(to: activeTarget, through: roster) }
             // They went with it.
             roster.picturesWent(in: open)
             try Task.checkCancellation()
@@ -1740,6 +2584,8 @@ public final class ChatModel {
                     answer.endStopped()
                     publish(answer)
                 }
+            } else {
+                turnFinishedCleanly = true
             }
             if stopRequested {
                 sendProblem = nil
@@ -1748,7 +2594,15 @@ public final class ChatModel {
             } else if case .failed(let reason) = answer.outcome {
                 sendProblem = reason.isEmpty ? "The bot couldn't finish its answer." : reason
             }
-            settle(activeTarget, through: roster, readStored: true)
+            // Session authority queues even a fresh turn. A joined or multi-turn
+            // answer, or one steered mid-flight, cannot identify a new Space.
+            var creation: (load: Int, afterRow: Int)?
+            if let creatingLoad = (space?.creating == true ? space?.load : continuingCreation),
+               let spaceBoundary = turnBoundary, receipt != .joined, turnsBegun == 1, !answer.hasAdditions,
+               ours.count == 1, answer.outcome == .complete, !stopRequested, sendProblem == nil {
+                creation = (creatingLoad, spaceBoundary)
+            }
+            settle(activeTarget, through: roster, readStored: true, creation: creation)
         } catch {
             if let rewinding, stage == .opening || stage == .submitting {
                 // A retry that did not go: the gateway's chat says what is left. The words are
@@ -1774,11 +2628,14 @@ public final class ChatModel {
             switch stage {
             case .opening:
                 // Never sent. Put the words back; say why, unless it was Stop.
-                giveBack(unsent)
-                giveBack(files)
+                takeBackSubmission()
                 if case GatewayError.unsupported = error { cannotSend = true }
                 // A page that went out of sight before its message could go: nothing to say.
-                if error is ApprovalsWereChanging {
+                if goal != nil, error is CancellationError, !stopRequested {
+                    sendProblem = "Couldn’t verify the goal. The next message wasn’t sent."
+                } else if error is SpaceChatBusy {
+                    sendProblem = "This bot is still working. Try again when it’s done."
+                } else if error is ApprovalsWereChanging {
                     sendProblem = Self.heldForApprovals
                 } else if !stopRequested, !(error is PageOutOfSight) {
                     // For a bot or draft with no chat yet, what the gateway lacks is starting one.
@@ -1799,8 +2656,7 @@ public final class ChatModel {
                 }
                 if refused {
                     if case GatewayError.unsupported = error { cannotSend = true }
-                    giveBack(unsent)
-                    giveBack(files)
+                    takeBackSubmission()
                     // The open chat may be what the gateway refused; open it afresh next time.
                     live = nil
                     sendProblem = GatewayProblem.sendText(for: error, onThisMac: roster.isThisMac, signedIn: roster.isSignedIn)
@@ -1809,6 +2665,7 @@ public final class ChatModel {
                     var mayHaveIt = false
                     if case GatewayError.rejected(4090, _) = error { mayHaveIt = true }
                     if case GatewayError.rejected(_, let message) = error, message.localizedCaseInsensitiveContains("nothing was sent") { mayHaveIt = false }
+                    if mayHaveIt, returnToBox { noteMissingReceipt(unsent, files: files, queuedPaths: queuedPaths) }
                     tell(mayHaveIt ? nil : false)
                     settle(activeTarget, through: roster, readStored: mayHaveIt)
                 } else {
@@ -1816,19 +2673,36 @@ public final class ChatModel {
                     // stop it if that was asked, and let the stored chat say what happened.
                     let open = live
                     if !accepted {
+                        takeBackSubmission()
                         tell(nil)
-                        giveBack(unsent)
-                        giveBack(files)
                         live = nil
                         sendProblem = "The message may not have been sent. Check the chat before sending it again."
+                        if returnToBox { noteMissingReceipt(unsent, files: files, queuedPaths: queuedPaths) }
                     }
                     settle(activeTarget, through: roster, readStored: true, stopping: stopRequested ? open : nil)
                 }
             default:
                 // Lost mid-answer. What arrived stays on screen until the chat is read again.
                 live = nil
-                sendProblem = "Lost the connection while the bot was answering. The rest will be here when the chat is opened again."
+                if sendIssue == nil { sendIssue = .lostStream(afterRow: turnBoundary ?? lastRow) }
                 settle(activeTarget, through: roster, readStored: false)
+            }
+        }
+    }
+
+    /// Another device can be using the bot even if our chat looks idle.
+    /// On older gateways without the active list, ask about this chat alone.
+    private func checkIdle(_ open: LiveChat, of target: ChatTarget, on client: GatewayClient) async throws {
+        let ids = [open.sessionID, open.storedID, target.storedChat?.id, target.storedChat?.liveID].compactMap { $0 }
+        let profile = await client.usesSessionAuthority ? target.profile : nil
+        do {
+            let active = try await client.chatsAtWork(profile: profile)
+            if active.contains(where: { $0.mayBeAsking && (ids.contains($0.id) || ids.contains($0.storedID)) }) {
+                throw SpaceChatBusy()
+            }
+        } catch GatewayError.unsupported {
+            if let chat = target.storedChat, await client.isAnswering(in: chat, profile: target.profile) == true {
+                throw SpaceChatBusy()
             }
         }
     }
@@ -1923,7 +2797,7 @@ public final class ChatModel {
             }.joined(separator: "\n")
         }
         // What the stored chat will hold for it, to know it for our own.
-        ours = [message]
+        ours = [Submission(text: message, hidden: false)]
         return (message, pictures)
     }
 
@@ -1992,22 +2866,91 @@ public final class ChatModel {
     /// One of our own messages, as the stored chat holds it: alone, or joined to others the
     /// gateway merged it with while they waited.
     private func isOurs(_ stored: String) -> Bool {
+        Self.includesMessage(in: stored, matching: ours.map(\.text))
+    }
+
+    private static func includesMessage(in stored: String, matching sent: [String]) -> Bool {
         // Without what the gateway adds after a message that had attachments.
         let stored = SentParts(stored: stored).asSent
         let pieces = stored.components(separatedBy: "\n\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        return ours.contains { stored.trimmingCharacters(in: .whitespacesAndNewlines) == $0 || pieces.contains($0) }
+        return sent.contains { stored.trimmingCharacters(in: .whitespacesAndNewlines) == $0 || pieces.contains($0) }
     }
 
-    /// Puts the words of an added message that was not sent back in the composer: after any
-    /// given back before it, so they read in the order sent, and ahead of anything typed since.
-    private func giveBackAdded(_ text: String) {
-        if !givenBack.isEmpty, messageDraft.hasPrefix(givenBack) {
-            let typed = messageDraft.dropFirst(givenBack.count)
-            givenBack += "\n" + text
-            messageDraft = givenBack + typed
+    static func hasStoredReply(to question: String, after row: Int, in messages: [ChatMessage]) -> Bool {
+        guard let asked = messages.lastIndex(where: {
+            $0.id > row && $0.role == "user" && includesMessage(in: $0.text, matching: [question])
+        }) else { return false }
+        // Another device or a background task may already have started a new turn.
+        for message in messages[(asked + 1)...] {
+            if message.role == "user" { break }
+            if message.id > row, message.role == "assistant", message.toolCalls.isEmpty,
+               !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        }
+        return false
+    }
+
+    private func noteMissingReceipt(_ words: String, files: [PickedFile], queuedPaths: [String]) {
+        guard let submitted = ours.first?.text, let problem = sendProblem else { return }
+        // Stop intentionally returns the words even when the bot took the message.
+        if !stopRequested { sendIssue = .unconfirmed(problem) }
+        givenBack = [(stopRequested ? "" : words, MissingReceipt(
+            afterRow: turnBoundary, submitted: submitted, earlierMatches: 0,
+            pictures: files.filter(\.isPicture).count, queuedPaths: queuedPaths, files: Set(files.map(\.id))
+        ))]
+    }
+
+    private var returnedWords: String {
+        givenBack.map(\.words).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// A later edit to the returned words belongs to the person. Only remove the
+    /// unchanged prefix we inserted, never a substring elsewhere in their draft.
+    private func reconcileSubmissions(in messages: [ChatMessage]) {
+        guard !givenBack.isEmpty else { return }
+        let prefix = returnedWords
+        let before = givenBack.count
+        var ids: Set<PickedFile.ID> = []
+        // A matching row settles an ordinary draft. Retiring a saved share loses its
+        // only copy, so that needs a row this send alone could have made. Anything
+        // less leaves the share, its files and the notice for the person to review.
+        let savedShare = shareReview?.unconfirmed != nil
+        givenBack.removeAll { returned in
+            guard let receipt = returned.receipt, !savedShare || receipt.identifiesSubmission,
+                  receipt.found(in: messages) else { return false }
+            ids.formUnion(receipt.files)
+            return true
+        }
+        guard givenBack.count < before else { return }
+        // Removing the last attachment can release a file-only share's lease.
+        let review = shareReview
+        if !ids.isEmpty { attachments.removeAll { ids.contains($0.id) } }
+        let hasReturnedWords = !prefix.isEmpty && (messageDraft == prefix || messageDraft.hasPrefix(prefix + "\n"))
+        // The matching stored row confirms the share. Retire its saved copy
+        // exactly once, leaving any independent draft in the composer.
+        if let review, let pending = review.unconfirmed, givenBack.isEmpty,
+           hasReturnedWords || (pending == .filesOnly && !ids.isEmpty) {
+            shareReview = nil
+            review.finish(true)
+        }
+        if hasReturnedWords {
+            let suffix = messageDraft.dropFirst(prefix.count)
+            messageDraft = returnedWords.isEmpty ? String(suffix.dropFirst()) : returnedWords + suffix
+        }
+        if !givenBack.contains(where: { $0.receipt != nil }), case .unconfirmed = sendIssue {
+            sendIssue = nil
+        }
+    }
+
+    /// Several messages can be on their way mid-answer. Return them in send order.
+    private func giveBackAdded(_ text: String, receipt: MissingReceipt?) {
+        let prefix = returnedWords
+        if !prefix.isEmpty, messageDraft.hasPrefix(prefix) {
+            let typed = messageDraft.dropFirst(prefix.count)
+            givenBack.append((text, receipt))
+            messageDraft = returnedWords + typed
         } else {
-            givenBack = text
-            messageDraft = messageDraft.isEmpty ? text : text + "\n" + messageDraft
+            givenBack = [(text, receipt)]
+            putAhead(text)
         }
     }
 
@@ -2023,14 +2966,14 @@ public final class ChatModel {
     /// live, so nothing can be sent into that gap and then wiped by the read.
     private func settle(
         _ target: ChatTarget, through roster: RosterModel, readStored: Bool,
-        stopping open: (chat: LiveChat, client: GatewayClient)? = nil
+        stopping open: (chat: LiveChat, client: GatewayClient)? = nil, creation: (load: Int, afterRow: Int)? = nil
     ) {
         stage = .settling
         // Words gathered and not yet shown are shown: what arrived stays on screen if the
         // chat is not read again.
         if let pending = pendingTurn {
             display(pending)
-            if case .regular(let chat) = target.kind, !pending.reply.isEmpty {
+            if !isAbandoned, case .regular(let chat) = target.kind, !pending.reply.isEmpty {
                 roster.updateRegularChatPreview(chat.id, text: pending.reply, bumpLastActive: true)
             }
         }
@@ -2041,7 +2984,18 @@ public final class ChatModel {
         // A new task: this one may have been cancelled by Stop, and a cancelled task can
         // neither stop the bot nor read the chat.
         let adding = adding
+        let finishing = sendCount
+        let expectedCardRef = creationInFlight?.send == finishing ? creationInFlight?.cardReference : nil
+        let cancelled = stopRequested
+        let failed = sendProblem != nil
         sending = Task {
+            defer {
+                if creationInFlight?.send == finishing, creationInFlight?.status == .creating,
+                   creationInFlight?.preview == nil {
+                    if cancelled { creationInFlight = nil }
+                    else { creationInFlight?.status = failed ? .failed : .review }
+                }
+            }
             // A message added mid-answer may still be on its way. Nothing new is sent into
             // this chat until it has landed or been given up.
             await adding?.value
@@ -2049,20 +3003,28 @@ public final class ChatModel {
             // Before the stored chat takes the place of what was shown live: a page in a reply
             // shown only live is read again too.
             pagesAnswered(well: readStored && sendProblem == nil && !stopRequested)
-            if readStored, !isAbandoned {
+            if !isAbandoned, readStored || givenBack.contains(where: { $0.receipt != nil }) {
                 let clock = reactionClock
                 let asked = window
                 var shown: ChatTarget?
                 switch target.kind {
                 case .bot(let bot):
                     // The roster first: an answer can move the chat on to a new id.
-                    _ = await roster.refreshBots()
+                    let refreshed = await roster.refreshBots()
                     // Checked again before the read, which goes to whatever gateway is current.
                     // A bot whose first chat the roster does not yet show has no stored chat to
                     // read: what is on screen stays, rather than being taken for an empty chat.
-                    if !isAbandoned, let now = roster.bots.first(where: { $0.id == bot.id }), now.chat != nil || bot.chat != nil {
+                    if !isAbandoned, let now = roster.bots.first(where: { $0.id == bot.id }), now.chat != nil {
                         let resolved = ChatTarget(now)
                         if let messages = try? await roster.messages(for: resolved, limit: asked), !isAbandoned {
+                            if let creation, refreshed, creation.load == roster.loadCount, !questions.isWaiting,
+                               now.chat?.id == (bot.chat?.id ?? live?.chat.storedID),
+                               let message = ours.first?.text, let reply = turn?.reply,
+                               let path = SpacePanel.preview(for: message, after: creation.afterRow, reply: reply, in: messages),
+                               SpaceCreation.acceptsPreview(path, cardReference: expectedCardRef),
+                               !bot.spacePanels.contains(where: { $0.path == path }) {
+                                keepSpace(at: path, for: now, through: roster, in: creation.load)
+                            }
                             freshen(show(messages, asked: asked, readFrom: clock), of: resolved, through: roster)
                             shown = resolved
                         }
@@ -2084,7 +3046,7 @@ public final class ChatModel {
                 // need not read it in again.
                 if let shown {
                     roster.didShow(shown)
-                } else if target.isRegular {
+                } else if !isAbandoned, target.isRegular {
                     // The stored chat could not be read: it is tried again, so an answer
                     // watched as it came is still noted as read.
                     roster.catchUpRegularShowing(force: true)
@@ -2092,7 +3054,30 @@ public final class ChatModel {
             }
             sending = nil
             // The turn is over: the sidebar's line is the gateway's again.
-            if case .regular(let chat) = target.kind { roster.endLivePreview(chat.id) }
+            if !isAbandoned, case .regular(let chat) = target.kind { roster.endLivePreview(chat.id) }
+        }
+    }
+
+    /// A slow download must not tie up the composer. The work belongs to the
+    /// chat, so it continues when another screen is showing.
+    private func keepSpace(at path: String, for bot: Bot, through roster: RosterModel, in load: Int) {
+        let earlier = keepingSpace
+        let finishing = sendCount
+        if creationInFlight?.send == finishing { creationInFlight?.preview = path }
+        keepingSpace = Task {
+            await earlier?.value
+            var saved = false
+            defer {
+                if creationInFlight?.send == finishing, !saved {
+                    creationInFlight?.preview = nil
+                    creationInFlight?.status = .review
+                }
+            }
+            guard !isAbandoned, let panel = await roster.keepNewSpace(at: path, for: bot, in: load),
+                  !isAbandoned, load == roster.loadCount, roster.chats[bot.id] === self else { return }
+            saved = true
+            addedSpace = panel
+            if creationInFlight?.send == finishing { creationInFlight = nil }
         }
     }
 
@@ -2103,6 +3088,8 @@ public final class ChatModel {
     /// from or write to whatever gateway comes next.
     func abandon() {
         isAbandoned = true
+        browserWatch.teardown()
+        keepingSpace?.cancel()
         sending?.cancel()
         commandOpen?.cancel()
         // Nothing asked about here may be agreed to for whatever gateway comes next.
@@ -2115,6 +3102,21 @@ public final class ChatModel {
 
     /// The chat is no longer showing: what it was asking goes, as answered with Cancel.
     public func leave() {
+        if browserWatch.mode != .fullScreen {
+            browserWatch.setMode(.collapsed)
+        }
+        resolvingDevice?.cancel()
+        resolvingDevice = nil
+        activeCompanion?.cancelAll()
+        activeCompanion = nil
+        for id in companionNotes.keys { dismissNote(id) }
+        pendingDevice?.cancel()
+        for (id, operation) in deviceNotes where operation.source != .reminders || operation.action.isRead {
+            dismissNote(id)
+        }
+        #if DEBUG
+        deviceTurn?.cancel()
+        #endif
         leaves += 1
         readMarkWhenTurnedTo = nil
         let pending = confirming
@@ -2129,6 +3131,7 @@ public final class ChatModel {
             // One that is over and still in place is not waited on again.
             if sending == task { return }
         }
+        await keepingSpace?.value
     }
 
     public func stop(_ bot: Bot) {
@@ -2139,6 +3142,9 @@ public final class ChatModel {
     /// is doing in this chat and drops anything waiting behind it.
     public func stop(_ target: ChatTarget) {
         guard canStop else { return }
+        #if DEBUG
+        deviceTurn?.cancel()
+        #endif
         stopRequested = true
         guard stage == .answering, let live else {
             // Not known to be with the bot yet: stop the sending itself.
@@ -2227,7 +3233,7 @@ public final class ChatModel {
                 )
             } catch let error as GatewayError {
                 // A plain refusal of the same asking made no chat, so the next try is a new one.
-                if case .rejected = error { roster.regularState.draftCreation = nil }
+                if case .rejected = error, belongs(to: target, in: roster) { roster.regularState.draftCreation = nil }
                 throw error
             }
             started = true
@@ -2240,6 +3246,7 @@ public final class ChatModel {
         guard !isAbandoned else { throw CancellationError() }
         if !started, !held { roster.opened(open) }
         live = (open, client)
+        liveStoredID = target.storedChat?.liveID ?? open.storedID
         // Questions the bot or chat was already waiting on there, and any that came before this.
         roster.chatOpened(open, of: target, on: client)
         return open
@@ -2265,7 +3272,10 @@ public final class ChatModel {
         let fresh = try await client.openChat(chat, profile: target.profile)
         let held = await client.usesSessionAuthority
         guard !isAbandoned else { throw CancellationError() }
-        if live == nil || (live?.chat == open && live?.client === client) { live = (fresh, client) }
+        if live == nil || (live?.chat == open && live?.client === client) {
+            live = (fresh, client)
+            liveStoredID = chat.liveID
+        }
         // Opened again under another live id, pictures may wait in it as in any chat handed back.
         if fresh.sessionID != open.sessionID, !held { roster.opened(fresh) }
         roster.chatOpened(fresh, of: target, on: client)
@@ -2274,7 +3284,8 @@ public final class ChatModel {
 
     /// What the person sent: bold, italics, code and links inside a line, and otherwise as typed.
     private static func style(_ text: String) -> [StyledBlock] {
-        [StyledBlock(id: 0, kind: .paragraph, raw: text, text: inline(text))]
+        let shown = ChatRequest.split(text)?.body ?? text
+        return [StyledBlock(id: 0, kind: .paragraph, raw: shown, text: inline(shown))]
     }
 
     /// What a bot said, with its headings, lists, quotes and code blocks laid out. Blocks
@@ -2287,7 +3298,7 @@ public final class ChatModel {
                 return StyledBlock(id: block.id, kind: .paragraph, raw: block.text, text: AttributedString(block.text))
             }
             // Not one still grey at its end: that is styled again, in full colour.
-            if block.id < before.count, before[block.id].kind == block.kind, before[block.id].raw == block.text, !before[block.id].isGreyed {
+            if block.id < before.count, before[block.id].kind == block.kind, before[block.id].presentation == block.presentation, before[block.id].actionID == block.actionID, before[block.id].raw == block.text, !before[block.id].isGreyed {
                 return before[block.id]
             }
             switch block.kind {
@@ -2298,7 +3309,9 @@ public final class ChatModel {
             case .table:
                 return StyledBlock(
                     id: block.id, kind: .table, raw: block.text, text: AttributedString(),
-                    cells: ReplyFormat.rows(ofTable: block.text).map { $0.map(inline) }
+                    cells: ReplyFormat.rows(ofTable: block.text).map { row in
+                        row.map { block.presentation?.isAction == true ? AttributedString($0) : inline($0) }
+                    }, presentation: block.presentation, actionID: block.actionID
                 )
             default: return StyledBlock(id: block.id, kind: block.kind, raw: block.text, text: inline(block.text))
             }
@@ -2365,17 +3378,33 @@ public struct StyledBlock: Identifiable, Equatable {
     /// As it was written, to tell whether it has changed.
     public let raw: String
     public var text: AttributedString
+    public let presentation: ReplyPresentation?
+    public let actionID: String?
+    public var showsSearchMatches = false
     /// A table's cells, row by row, headings first. Empty for every other kind.
     public var cells: [[AttributedString]] = []
     /// Its last words are in grey, having only just arrived.
     var isGreyed = false
 
-    public init(id: Int, kind: ReplyBlock.Kind, raw: String, text: AttributedString, cells: [[AttributedString]] = [], isGreyed: Bool = false) {
+    public init(id: Int, kind: ReplyBlock.Kind, raw: String, text: AttributedString, cells: [[AttributedString]] = [], presentation: ReplyPresentation? = nil, actionID: String? = nil, isGreyed: Bool = false) {
+        self.presentation = presentation
+        self.actionID = actionID
         self.id = id
         self.kind = kind
         self.raw = raw
         self.text = text
         self.cells = cells
         self.isGreyed = isGreyed
+    }
+}
+
+extension RosterModel {
+    /// Inspect existing chats only. Reading the feed must not create sessions.
+    public var creatingSpaces: [(bot: Bot, chat: ChatModel, item: ChatModel.SpaceCreation)] {
+        bots.compactMap { bot in
+            guard !deleting.contains(bot.id), let chat = chats[bot.id], let item = chat.spaceCreation,
+                  !bot.spacePanels.contains(where: { $0.path == item.preview }) else { return nil }
+            return (bot, chat, item)
+        }.sorted { $0.item.began > $1.item.began }
     }
 }

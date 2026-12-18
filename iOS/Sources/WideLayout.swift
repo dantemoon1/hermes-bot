@@ -89,7 +89,7 @@ struct ChatBar<Name: View, Trailing: View>: View {
     @Environment(\.hiddenSidebar) private var hiddenSidebar
 
     var body: some View {
-        // Liquid Glass, in one container so the glass is drawn as
+        // Liquid Glass, as the reference's are, in one container so the glass is drawn as
         // one set. What scrolls up under it goes into the system's scroll edge effect: the
         // chat holds this as its bar (`safeAreaBar`).
         GlassEffectContainer {

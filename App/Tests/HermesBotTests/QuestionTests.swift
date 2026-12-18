@@ -1,5 +1,8 @@
+import AppKit
 import Foundation
+@testable import HermesBotUI
 import HermesKit
+import SwiftUI
 import Testing
 @testable import HermesBot
 @testable import HermesBotCore
@@ -151,8 +154,8 @@ struct QuestionTests {
         #expect(ending.text == "Answered · The pretend NAS · Disk health, Sync age, and the UPS")
     }
 
-    @Test func requestsTheAppCannotShowAreAnsweredAtOnce() async throws {
-        let pretend = try await Pretend()
+    @Test func authorityRequestsTheAppCannotShowAreAnsweredAtOnce() async throws {
+        let pretend = try await Pretend(whenBusy: "authority")
         let (roster, bot, chat) = try await open(pretend)
         let started = Date.now
         send("ask me bridges quick", chat, bot, roster)
@@ -167,6 +170,138 @@ struct QuestionTests {
         // Answered at once: twelve requests did not wait out a five-second deadline each.
         #expect(Date.now.timeIntervalSince(started) < 15)
         #expect(chat.questions.all.isEmpty)
+    }
+
+    @Test func vaultSaveLoginAndCodePromptAndSettleWithoutRetainingSecrets() async throws {
+        let pretend = try await Pretend(whenBusy: "authority")
+        let (roster, bot, chat) = try await open(pretend)
+        send("ask me vaultlogin vaultcode", chat, bot, roster)
+        try await until("the login card") {
+            chat.questions.open.contains { if case .vaultSaveLogin = $0.question.kind { true } else { false } }
+        }
+        let login = try #require(chat.questions.open.first)
+        let creds = try #require(VaultLoginCredentials(identifier: "alex@example.test", password: "s3cret-password!"))
+        chat.questions.answer(login.instance, with: .vaultSaveLogin(creds), for: bot)
+
+        try await until("the code card") {
+            chat.questions.open.contains { if case .vaultCode = $0.question.kind { true } else { false } }
+        }
+        let code = try #require(chat.questions.open.first)
+        chat.questions.answer(code.instance, with: .vaultCode("482910"), for: bot)
+        try await until("the turn to end", within: 20) { !chat.isWorking }
+
+        let heard = try await answers(pretend)
+        let loginSent = try #require(heard.first { $0["method"] as? String == "vault.save_login" })
+        #expect(loginSent["given"] as? Bool == true)
+        let codeSent = try #require(heard.first { $0["method"] as? String == "vault.code" })
+        #expect(codeSent["given"] as? Bool == true)
+
+        // Settled cards keep only the site name — never the credentials or verification code.
+        let settled = chat.questions.all.compactMap { item -> (String, String?)? in
+            if case .settled(let ending) = item.state { return (ending.text, ending.detail) }
+            return nil
+        }
+        #expect(settled.contains { $0.0 == "Login saved" && $0.1 == "Amazon" })
+        #expect(settled.contains { $0.0 == "Verification code entered" && $0.1 == "Amazon" })
+        for (text, detail) in settled {
+            for field in [text, detail ?? ""] {
+                #expect(!field.contains("alex@example.test"))
+                #expect(!field.contains("s3cret-password!"))
+                #expect(!field.contains("482910"))
+            }
+        }
+    }
+
+    @Test func renderMacWalletAndVaultCardsInBothAppearances() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HERMIE_WALLET_MAC_RENDERS"] else { return }
+        _ = NSApplication.shared
+        let dir = URL(filePath: path)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let bot = try #require(try JSONDecoder().decode([Bot].self, from: Data(#"[{"name":"default","is_default":true}]"#.utf8)).first)
+        let chat = ChatModel()
+        let client = GatewayClient(endpoint: try #require(GatewayEndpoint("127.0.0.1:1")), token: "t")
+        let look = AvatarLook.main
+        let cvcQ = BotQuestion(id: "q1", sessionID: "s1", route: .request(.string("q1")),
+                               kind: .checkoutCVC(origin: "https://field.example", label: "Work", summary: "Mastercard 4444"))
+        let loginQ = BotQuestion(id: "q2", sessionID: "s1", route: .request(.string("q2")),
+                                 kind: .vaultSaveLogin(origin: "https://amazon.example", site: "Amazon"))
+        let codeQ = BotQuestion(id: "q3", sessionID: "s1", route: .request(.string("q3")),
+                                kind: .vaultCode(site: "Amazon", hint: "Enter the 6-digit code sent to your email or phone"))
+        chat.questions.ask(cvcQ, on: client)
+        chat.questions.ask(loginQ, on: client)
+        chat.questions.ask(codeQ, on: client)
+        let asked = chat.questions.open
+
+        let officeItem = WalletItem(id: "a2", kind: .address, label: "Office", summary: "Evanston", isDefault: false, version: "4444444444444444")
+        let demoSnapshot = WalletSnapshot(revision: "rev-1", items: [
+            WalletItem(id: "c1", kind: .card, label: "Personal", summary: "Visa 4242", isDefault: true, version: "1111111111111111"),
+            WalletItem(id: "c2", kind: .card, label: "Work", summary: "Mastercard 4444", isDefault: false, version: "2222222222222222"),
+            WalletItem(id: "a1", kind: .address, label: "Home", summary: "Chicago", isDefault: true, version: "3333333333333333"),
+            officeItem,
+        ])
+        let officeDetail = WalletAddressDetail(id: "a2", kind: .address, label: "Office", version: "4444444444444444", fields: [
+            "recipient": "Dana Sample", "line1": "197 Example Road", "line2": "Suite 36",
+            "city": "Evanston", "region": "IL", "postal": "60201", "country": "US",
+            "email": "dana@example.test", "phone": "+1 312-555-0199"
+        ])
+        let walletAccess = WalletAccess(
+            recipient: "Mac Mini · default",
+            choosing: false,
+            request: { _ in demoSnapshot },
+            choose: { _, _ in true },
+            addressDetail: { _ in officeDetail }
+        )
+
+        func snapshot<V: View>(_ view: V, name: String, width: CGFloat, height: CGFloat, scheme: ColorScheme) async throws {
+            let root = view
+                .frame(width: width, height: height)
+                .background(Theme(scheme).canvas)
+                .environment(\.colorScheme, scheme)
+            let host = NSHostingView(rootView: root)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: scheme == .light ? .aqua : .darkAqua)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            let file = name + (scheme == .light ? ".png" : "-dark.png")
+            try png.write(to: dir.appendingPathComponent(file))
+            window.contentView = nil
+        }
+
+        for scheme in [ColorScheme.light, .dark] {
+            let cards = VStack(alignment: .leading, spacing: 16) {
+                ForEach(asked) { item in
+                    QuestionCard(asked: item, bot: bot, look: look, gatewayName: "Mac Mini", chat: chat, takesShortcuts: false)
+                }
+            }.padding(24)
+            try await snapshot(cards, name: "mac-vault-cards", width: 608, height: 540, scheme: scheme)
+            try await snapshot(
+                CheckoutCVCSheet(merchantOrigin: "https://field.example", cardLabel: "Work", cardSummary: "Mastercard 4444", onSubmit: { _ in }, onCancel: {}),
+                name: "mac-cvc-sheet", width: 400, height: 320, scheme: scheme
+            )
+            try await snapshot(
+                VaultSaveLoginSheet(origin: "https://amazon.example", site: "Amazon", onSubmit: { _, _ in }, onCancel: {}),
+                name: "mac-login-sheet", width: 400, height: 380, scheme: scheme
+            )
+            try await snapshot(
+                VaultCodeSheet(site: "Amazon", hint: "Enter the 6-digit code sent to your email or phone", onSubmit: { _ in }, onCancel: {}),
+                name: "mac-code-sheet", width: 400, height: 320, scheme: scheme
+            )
+            try await snapshot(
+                WalletSheet(access: walletAccess, kind: nil),
+                name: "mac-wallet", width: 460, height: 620, scheme: scheme
+            )
+            try await snapshot(
+                NavigationStack { WalletAddressView(item: officeItem, load: { _ in officeDetail }) },
+                name: "mac-address-detail", width: 420, height: 340, scheme: scheme
+            )
+        }
     }
 
     @Test func theSessionAuthoritysLeaveAndQuestionsAreAnsweredToo() async throws {

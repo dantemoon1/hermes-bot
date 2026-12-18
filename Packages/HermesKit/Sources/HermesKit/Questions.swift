@@ -29,6 +29,16 @@ public struct BotQuestion: Sendable, Equatable, Identifiable {
         /// The person's password, for a command the bot runs with `sudo`. The command is as the
         /// gateway gives it, with anything that looks like a credential taken out.
         case sudo(command: String)
+        /// A card's security code for one checkout, asked by the device plugin at the merchant's
+        /// origin. The code is typed here and goes only into the answer: it is never kept,
+        /// logged or shown again.
+        case checkoutCVC(origin: String, label: String, summary: String)
+        /// A login for the browser vault to save, asked by the session authority: the origin it
+        /// is for and the site's own name. The login typed here goes only into the answer.
+        case vaultSaveLogin(origin: String, site: String)
+        /// A one-time code the site has just sent, asked by the session authority. The code
+        /// goes only into the answer: it is never kept, logged or shown again.
+        case vaultCode(site: String, hint: String)
         /// App accounts to connect and MCP servers to install (`ConnectionRequest`).
         case connection(ConnectionRequest)
     }
@@ -41,6 +51,14 @@ public struct BotQuestion: Sendable, Equatable, Identifiable {
     public let kind: Kind
     /// How long the gateway waits for an answer, when it says.
     public let waits: Duration?
+    var privateRoute: PrivateRoute?
+    var isPrivateRequest: Bool {
+        switch kind {
+        case .checkoutCVC, .vaultCode, .vaultSaveLogin: true
+        default: false
+        }
+    }
+    var declineCode: Int { isPrivateRequest ? IncomingRequest.notShownCode : -32603 }
 
     public init(id: String, sessionID: String, route: Route, kind: Kind, waits: Duration? = nil) {
         self.id = id
@@ -130,8 +148,32 @@ public enum QuestionAnswer: Sendable, Equatable {
     case clarify([String: ClarifyAnswer?])
     /// A secret or a password. Empty means it was not given.
     case value(String)
+    /// A login for the browser vault to save. Nil means it was skipped or cancelled, which
+    /// Hermes counts as declining so the bot does not ask again.
+    case vaultSaveLogin(VaultLoginCredentials?)
+    /// A one-time code for a site. Nil means it was skipped or cancelled, as above.
+    case vaultCode(String?)
     /// None of the questions answered: the bot is told the person passed.
     case skipped
+}
+
+/// A login for the browser vault to save on the Hermes profile. Its description never shows
+/// the identifier or the password, however it is read.
+public struct VaultLoginCredentials: Equatable, Sendable, CustomStringConvertible {
+    /// As it is sent: trimmed, and never empty.
+    public let identifier: String
+    public let password: String
+
+    /// Nil unless both are given: Hermes takes a trimmed identifier and a non-empty password.
+    /// The password is kept as typed, spaces and all.
+    public init?(identifier: String, password: String) {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !password.isEmpty else { return nil }
+        self.identifier = trimmed
+        self.password = password
+    }
+
+    public var description: String { "VaultLoginCredentials(hidden)" }
 }
 
 public enum ClarifyAnswer: Sendable, Equatable {
@@ -155,6 +197,8 @@ extension QuestionAnswer: CustomStringConvertible, CustomDebugStringConvertible,
         case .approval(let choice, let reason): "approval(\(choice.rawValue)\(reason == nil ? "" : ", with a reason"))"
         case .clarify(let answers): "clarify(\(answers.count) answers)"
         case .value(let value): value.isEmpty ? "value(none)" : "value(given)"
+        case .vaultSaveLogin(let credentials): credentials == nil ? "vaultSaveLogin(skipped)" : "vaultSaveLogin(given)"
+        case .vaultCode(let code): (code ?? "").isEmpty ? "vaultCode(skipped)" : "vaultCode(given)"
         case .skipped: "skipped"
         }
     }
@@ -176,10 +220,11 @@ enum IncomingRequest: Equatable {
     case ask(BotQuestion)
     /// Answered at once.
     case reply(ImmediateReply)
+    case leaveOpen
 
     /// Asked of the person are leave, clarifying questions, secrets and `sudo`. Everything
     /// else Hermes may ask of a window (its browser preview, terminal, the window below it,
-    /// a tour, the theme, onboarding cards, a vault, the password for installing the bot
+    /// a tour, the theme, onboarding cards, the password for installing the bot
     /// screen) is answered at once with a refusal or nothing, as the contract allows, so no
     /// bot waits out a deadline on an app that said it answers requests. A method this app
     /// does not know is "method not found", which Hermes takes as no answer, at once.
@@ -188,7 +233,7 @@ enum IncomingRequest: Equatable {
     /// answer to `client.capabilities` on the older route): it then waits for a window that
     /// does show the chat, such as Hermes's own app, and settles at once when none does. An
     /// empty answer there would beat that window's real one.
-    static func read(method: String, id: JSONValue, params: JSONValue, declinesNotShown: Bool = false) -> IncomingRequest {
+    static func read(method: String, id: JSONValue, params: JSONValue, declinesNotShown: Bool = false, authority: Bool = false) -> IncomingRequest {
         let sessionID = params["session_id"]?.stringValue ?? ""
         let requestID: String = switch id {
         case .string(let text): text
@@ -225,6 +270,17 @@ enum IncomingRequest: Equatable {
         case "sudo":
             return .ask(BotQuestion(id: requestID, sessionID: sessionID, route: .request(id),
                                     kind: .sudo(command: params["command"]?.stringValue ?? "")))
+        case "plugin.request" where params["plugin"] == .string("hermie-device") && params["name"] == .string("checkout_cvc"):
+            // One-time card security code for a checkout the device plugin is completing. Only
+            // the session authority may put it: anywhere else nothing answers, so the window
+            // that does show the chat, such as Hermes's own app, is left to answer instead.
+            guard authority else { return .leaveOpen }
+            guard !sessionID.isEmpty, let request = CheckoutCVCRequest(params["payload"]) else {
+                return .reply(.error(code: -32602, message: "Invalid checkout security code request."))
+            }
+            return .ask(BotQuestion(id: requestID, sessionID: sessionID, route: .request(id),
+                                    kind: .checkoutCVC(origin: request.origin, label: request.label,
+                                                       summary: request.summary)))
         case "preview.read", "terminal.read":
             // Nothing open: an empty answer, as Hermes's app gives with no preview or terminal.
             return .reply(.result(.object(["value": .string("")])))
@@ -244,7 +300,29 @@ enum IncomingRequest: Equatable {
         case "setup_beat":
             // A reply with none of its fields closes the card unanswered.
             return .reply(.result(.object([:])))
-        case "display.install.sudo", "vault.code", "vault.save_login", "vault.unlock_prompt":
+        case "vault.save_login":
+            // Only the session authority may put it: on the legacy sidecar an empty result
+            // would skip the prompt, and its vault callback turns a unanimous 4404 into a
+            // nonempty value it can mistake for input. Leave it to its owner there.
+            guard authority else { return .leaveOpen }
+            guard !sessionID.isEmpty, let request = VaultSaveLoginRequest(params) else {
+                return .reply(.error(code: -32602, message: "Invalid vault login request."))
+            }
+            return .ask(BotQuestion(id: requestID, sessionID: sessionID, route: .request(id),
+                                    kind: .vaultSaveLogin(origin: request.origin, site: request.site)))
+        case "vault.code":
+            // As above: nothing here answers a vault prompt on the older route.
+            guard authority else { return .leaveOpen }
+            guard !sessionID.isEmpty, let request = VaultCodeRequest(params) else {
+                return .reply(.error(code: -32602, message: "Invalid vault code request."))
+            }
+            return .ask(BotQuestion(id: requestID, sessionID: sessionID, route: .request(id),
+                                    kind: .vaultCode(site: request.site, hint: request.hint)))
+        case "vault.unlock_prompt":
+            // Unlocking an external manager keeps its master password on the host.
+            guard authority else { return .leaveOpen }
+            return .reply(.error(code: notShownCode, message: "Hermie cannot show this vault request."))
+        case "display.install.sudo":
             // Empty is skipped or declined.
             return .reply(.result(.object(["value": .string("")])))
         default:
@@ -261,6 +339,125 @@ enum IncomingRequest: Equatable {
     private static func encode(_ value: JSONValue) -> String {
         String(decoding: (try? JSONEncoder().encode(value)) ?? Data(), as: UTF8.self)
     }
+}
+
+/// The fields of a `checkout_cvc` request from the device plugin: the merchant origin it is
+/// for, and the saved card it goes with. The code itself never comes with the request.
+struct CheckoutCVCRequest: Equatable {
+    let origin: String
+    let label: String
+    let summary: String
+
+    init?(_ payload: JSONValue?) {
+        guard let payload,
+              let origin = payload["origin"]?.stringValue, Self.isOrigin(origin),
+              let label = payload["label"]?.stringValue, Self.isText(label),
+              let summary = payload["summary"]?.stringValue, Self.isText(summary)
+        else { return nil }
+        self.origin = origin
+        self.label = label
+        self.summary = summary
+    }
+
+    /// An origin `https://` only: no credentials, path, query or fragment, so the card cannot
+    /// name one place and fill another.
+    static func isOrigin(_ value: String) -> Bool {
+        guard value.hasPrefix("https://"), value.utf8.count > "https://".utf8.count, value.utf8.count <= 270,
+              !value.unicodeScalars.contains(where: {
+                  $0.properties.isWhitespace || CharacterSet.controlCharacters.contains($0)
+              }),
+              let url = URL(string: value), url.scheme == "https", let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.path.isEmpty || url.path == "/"
+        else { return false }
+        return true
+    }
+
+    /// One short printable line, as it goes on a card.
+    static func isText(_ value: String) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.count <= 64
+            && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+
+    /// A 3 or 4 digit card security code, in ASCII digits only.
+    static func isCode(_ value: String) -> Bool {
+        (3...4).contains(value.count)
+            && value.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.decimalDigits.contains($0) }
+    }
+}
+
+/// The fields of a `vault.save_login` request from the session authority: the origin the login
+/// is for, and the site's own name. The login itself never comes with the request.
+struct VaultSaveLoginRequest: Equatable {
+    let origin: String
+    let site: String
+
+    init?(_ params: JSONValue) {
+        guard let origin = params["origin"]?.stringValue, CheckoutCVCRequest.isOrigin(origin),
+              let site = params["site"]?.stringValue, isVaultSite(site)
+        else { return nil }
+        self.origin = origin
+        self.site = site
+    }
+
+    /// What Hermes reads: the login as a JSON object inside the value string, or an empty
+    /// string when the person skipped it (which Hermes counts as declining, so no retry).
+    /// Only the gateway that asked sees it, and only in this one frame.
+    static func value(_ credentials: VaultLoginCredentials?) -> String {
+        guard let credentials else { return "" }
+        return encoded(.object(["identifier": .string(credentials.identifier),
+                                "password": .string(credentials.password)]))
+    }
+
+    /// The same JSON however it is built, and readable as a string within a string.
+    private static func encoded(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: (try? encoder.encode(value)) ?? Data(), as: UTF8.self)
+    }
+}
+
+/// The fields of a `vault.code` request from the session authority: the site a code was sent
+/// for, and a hint about it when there is one. The code never comes with the request.
+struct VaultCodeRequest: Equatable {
+    let site: String
+    let hint: String
+
+    init?(_ params: JSONValue) {
+        guard let site = params["site"]?.stringValue, isVaultSite(site) else { return nil }
+        let hint: String
+        switch params["hint"] {
+        case nil, .null: hint = ""
+        case .string(let text) where Self.isHint(text): hint = text
+        default: return nil
+        }
+        self.site = site
+        self.hint = hint
+    }
+
+    /// A hint is optional: printable, at most 256 characters, and it may be empty.
+    static func isHint(_ value: String) -> Bool {
+        value.count <= 256 && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+
+    /// A code as Hermes takes it: trimmed, 1 to 64 characters, no control characters.
+    /// Anything else is not a code, and goes as none, so the bot does not wait on it.
+    static func code(_ value: String?) -> String {
+        let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return isCode(trimmed) ? trimmed : ""
+    }
+
+    static func isCode(_ value: String) -> Bool {
+        (1...64).contains(value.count)
+            && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+}
+
+/// A site's own name, as both vault requests give it: one printable line of at most 128
+/// characters that names something.
+private func isVaultSite(_ value: String) -> Bool {
+    value.count <= 128 && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
 }
 
 extension Approval {
@@ -360,8 +557,10 @@ extension BotQuestion {
     /// or a session authority's prompt. Nil for any other event.
     public init?(_ event: GatewayEvent) {
         if let requestID = event.requestID {
-            guard case .ask(let question) = IncomingRequest.read(method: event.type, id: requestID, params: event.payload) else { return nil }
+            // Live events with a `requestID` have already passed `GatewayClient`'s authority gate.
+            guard case .ask(let question) = IncomingRequest.read(method: event.type, id: requestID, params: event.payload, authority: true) else { return nil }
             self = question
+            privateRoute = event.privateRoute
             return
         }
         if event.type == "connection.request" {
@@ -417,6 +616,9 @@ extension GatewayClient {
     public func answer(_ question: BotQuestion, with answer: QuestionAnswer, profile: String) async throws -> Bool {
         switch question.route {
         case .request(let id):
+            if question.isPrivateRequest {
+                guard await permitsPrivateRequest(question.privateRoute) else { throw WalletError.unavailable }
+            }
             try await respond(to: id, with: Self.result(for: question, answer))
             return true
         case .connection:
@@ -495,6 +697,22 @@ extension GatewayClient {
         case (.secret, .value(let value)), (.sudo, .value(let value)):
             return .object(["value": .string(value)])
         case (.secret, _), (.sudo, _):
+            return .object(["value": .string("")])
+        case (.checkoutCVC, .value(let code)) where CheckoutCVCRequest.isCode(code):
+            // Only the gateway that asked sees the code, and only in this one frame.
+            return .object(["ok": .bool(true), "value": .object(["cvc": .string(code)])])
+        case (.checkoutCVC, _):
+            // Skipped, cancelled or not a code: the host fills nothing.
+            return .object(["ok": .bool(false)])
+        case (.vaultSaveLogin, .vaultSaveLogin(let credentials)):
+            // The login as a JSON string Hermes reads, or none at all. Only the gateway that
+            // asked sees it, and only in this one frame.
+            return .object(["value": .string(VaultSaveLoginRequest.value(credentials))])
+        case (.vaultSaveLogin, _):
+            return .object(["value": .string("")])
+        case (.vaultCode, .vaultCode(let code)):
+            return .object(["value": .string(VaultCodeRequest.code(code))])
+        case (.vaultCode, _):
             return .object(["value": .string("")])
         case (.connection, _):
             // Answered move by move (`respond(to:inSession:with:profile:)`), never so.

@@ -28,12 +28,11 @@ struct GatewayStoreTests {
 
     @Test func thisMacIsSavedWithNoTokenAndTakesThePlaceOfAServer() throws {
         try withStore { store, name in
-            try store.save(SavedGateway(address: "http://nas.local:9119", token: "s3cret-token"), plainHTTPChosen: true)
+            try store.save(SavedGateway(address: "http://nas.local:9119", token: "s3cret-token"))
             try store.saveThisMac()
             #expect(store.read() == .thisMac)
             #expect(store.hasGateway)
             #expect(store.address == nil)
-            #expect(!store.plainHTTPChosen)
             // The server's token went with it.
             #expect(tokensInKeychain(name) == 0)
             // And a server takes the place of this Mac.
@@ -118,20 +117,6 @@ struct GatewayStoreTests {
         withStore { store, _ in
             #expect(store.read() == .nothing)
             #expect(store.address == nil)
-        }
-    }
-
-    @Test func whetherPlainHttpWasChosenIsKeptWithTheAddressAndGoesWithIt() throws {
-        try withStore { store, name in
-            #expect(!store.plainHTTPChosen)
-            try store.save(SavedGateway(address: "http://hermes.example.com", token: "t"), plainHTTPChosen: true)
-            #expect(GatewayStore(suite: name, service: name).plainHTTPChosen)
-            // Another gateway saved without it does not inherit the choice.
-            try store.save(SavedGateway(address: "http://nas.local:9119", token: "t"))
-            #expect(!store.plainHTTPChosen)
-            try store.save(SavedGateway(address: "http://hermes.example.com", token: "t"), plainHTTPChosen: true)
-            try store.clear()
-            #expect(!store.plainHTTPChosen)
         }
     }
 

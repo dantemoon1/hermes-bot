@@ -16,6 +16,9 @@ struct WideSidebar: View {
     let toggleRail: () -> Void
     let settings: () -> Void
     let search: () -> Void
+    let savedShares: () -> Void
+    let catchUp: () -> Void
+    let spaces: () -> Void
     let newBot: () -> Void
     let newGroup: () -> Void
     let newChat: () -> Void
@@ -66,6 +69,9 @@ struct WideSidebar: View {
     private func top(_ new: (symbol: String, label: String, action: () -> Void)?) -> some View {
         GlassEffectContainer {
             HStack(spacing: 10) {
+                if roster.appMode == .bots {
+                    RoundButton(symbol: "square.stack", label: "Spaces", action: spaces)
+                }
                 Spacer()
                 RoundButton(symbol: "magnifyingglass", label: "Search", action: search)
                 if let new { RoundButton(symbol: new.symbol, label: new.label, action: new.action) }
@@ -95,6 +101,8 @@ struct WideSidebar: View {
         VStack(spacing: 0) {
             // Not offered at all on a gateway found unable to make bots.
             top(roster.cannotMakeBots || roster.phase != .loaded ? nil : ("plus", "New Bot", newBot))
+            SavedSharesButton(open: savedShares)
+            CatchUpButton(roster: roster, open: catchUp)
             if let main = roster.mainBot {
                 mainTile(main, isCompact: false)
                     .padding(.bottom, 14)
@@ -220,6 +228,8 @@ struct WideSidebar: View {
             }
             .overlay(alignment: .bottom) { fade(theme) }
             VStack(spacing: 2) {
+                CatchUpButton(roster: roster, compact: true, open: catchUp)
+                RailButton(symbol: "square.stack", label: "Spaces", metrics: metrics, action: spaces)
                 RailButton(symbol: "sidebar.left", label: "Expand Sidebar", metrics: metrics, action: toggleRail)
                 if showsChats {
                     RailButton(symbol: "bubble.left.and.bubble.right", label: "Chats", metrics: metrics) { roster.appMode = .chats }

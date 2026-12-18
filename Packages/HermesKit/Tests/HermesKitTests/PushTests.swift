@@ -8,7 +8,7 @@ struct PushTests {
     /// The file the plugin's own tests seal against, so both agree to the byte.
     struct Vectors: Decodable {
         struct Case: Decodable {
-            struct Words: Decodable { let title: String; let body: String; let to: String; let root: String? }
+            struct Words: Decodable { let title: String; let body: String; let to: String; let root: String?; let request: String? }
             let name: String
             let install_key: String
             let preview_key: String
@@ -40,6 +40,42 @@ struct PushTests {
         #expect(words.body == expected.body)
         #expect(words.target == PushTarget(expected.to, root: expected.root))
         #expect(words.target != nil)
+        #expect(words.request == expected.request)
+    }
+
+    @Test(arguments: ["", "srq-123", "approval:42/7"]) func requestComesOnlyFromTheSealedWords(_ id: String) throws {
+        let pairing = try #require(Vectors.all.opens[0].pairing)
+        let plain = #"{"v":1,"title":"A","body":"B","to":"group:room","request":"\#(id)"}"#
+        let box = try AES.GCM.seal(
+            Data(plain.utf8), using: SymmetricKey(data: pairing.previewKey),
+            authenticating: Data("hermes-bot-preview-v1:\(pairing.installHash)".utf8))
+        let store = Kept(registration: PushRegistration(pairing: pairing, gateway: "g", token: "aa"))
+        let notification = ["sealed": box.combined!.base64EncodedString(), "install_hash": pairing.installHash, "request": "unsealed"]
+        let words = try #require(PushWords(in: notification, from: store))
+        #expect(words.target == .group("room"))
+        #expect(words.request == (id.isEmpty ? nil : id))
+    }
+
+    private func opening(_ plain: String) throws -> PushWords? {
+        let pairing = try #require(Vectors.all.opens[0].pairing)
+        let box = try AES.GCM.seal(
+            Data(plain.utf8), using: SymmetricKey(data: pairing.previewKey),
+            authenticating: Data("hermes-bot-preview-v1:\(pairing.installHash)".utf8))
+        return PushWords(opening: box.combined!.base64EncodedString(), with: pairing)
+    }
+
+    @Test func aCardComesOnlyAsTheAppsOwnReference() throws {
+        let words = try #require(try opening(#"{"v":1,"title":"A","body":"Order ready to review","to":"bot:default","card":"a1b2c3d4e5f6"}"#))
+        #expect(words.card == "a1b2c3d4e5f6")
+        #expect(words.target == .bot("default"))
+        // Older plugins say nothing of a card.
+        #expect(try #require(try opening(#"{"v":1,"title":"A","body":"B","to":"bot:default"}"#)).card == nil)
+        for bad in [#""A1B2C3D4E5F6""#, #""a1b2c3d4e5f""#, #""a1b2c3d4e5f60""#, #""g1b2c3d4e5f6""#, #""""#,
+                    #"" a1b2c3d4e5f6""#, #""a1b2c3d4e5f\n""#, #""ａ1b2c3d4e5f6""#, "12", "null", "[]"] {
+            let words = try #require(try opening(#"{"v":1,"title":"A","body":"B","to":"bot:default","card":\#(bad)}"#), "\(bad)")
+            #expect(words.card == nil, "\(bad)")
+            #expect(words.body == "B")
+        }
     }
 
     @Test(arguments: Vectors.all.refuses.indices) func opensNothingElse(_ index: Int) throws {
@@ -177,6 +213,19 @@ struct PushRelayTests {
         #expect(Answering.asked.map(\.1) == ["https://relay.example.com/installs/\(key)/devices", "https://relay.example.com/installs/\(key)/devices/c0ffee"])
         let said = try JSONDecoder().decode([String: String].self, from: Data(Answering.asked[0].2.utf8))
         #expect(said == ["device_token": "c0ffee", "bundle_id": "app.example", "environment": "sandbox"])
+
+        let token = Data(repeating: 0x1d, count: 32)
+        try await relay.track(phone, token: token, target: .bot("trips"), began: Date(timeIntervalSince1970: 1234.125))
+        try await relay.untrack(phone, token: token)
+        let activity = try #require(JSONSerialization.jsonObject(with: Data(Answering.asked[2].2.utf8)) as? [String: Any])
+        #expect(activity["thread_id"] as? String == "1a709b50c7e8d0e70cbd2216ab1599e7")
+        #expect(activity["started_at"] as? Int == 1234125)
+        #expect(activity["device_token"] as? String == phone.token)
+        #expect(activity["activity_token"] as? String == String(repeating: "1d", count: 32))
+        #expect(!Answering.asked[2].2.contains("trips"))
+        #expect(Answering.asked[2].1.hasSuffix("/activities"))
+        #expect(Answering.asked[3].0 == "DELETE")
+        #expect(Answering.asked[3].1.hasSuffix("/activities/" + String(repeating: "1d", count: 32)))
 
         for (status, failure) in [(400, PushRelay.Failure.refused(400)), (409, .refused(409)), (429, .unreachable), (503, .unreachable), (302, .unreachable), (nil, .unreachable)] {
             Answering.status = status

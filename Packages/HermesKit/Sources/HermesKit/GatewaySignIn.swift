@@ -278,6 +278,8 @@ public actor SignedInSession {
     /// Nothing is awaited between finding no renewal under way and starting this one.
     private func beginRenewal() async throws -> SignedIn {
         let old = current
+        // An access-only session in the share extension cannot renew.
+        guard !old.refreshToken.isEmpty else { throw GatewaySignIn.Failure.turnedAway }
         // The one renewal takes the new pair into use and has it saved before anyone
         // waiting on it goes on, and is over the moment that is done.
         let task = Task { [endpoint, session] in
@@ -302,7 +304,7 @@ public actor SignedInSession {
 
     /// A single-use pass for opening the socket, so that the lasting token never rides
     /// in an address.
-    func socketTicket() async throws -> String {
+    func socketTicket() async throws -> (ticket: String, provider: String, userID: String) {
         var token = try await accessToken()
         for attempt in 0..<2 {
             // Asked again each time the token is about to go, also after a renewal.
@@ -325,7 +327,10 @@ public actor SignedInSession {
             }
             let status = (response as? HTTPURLResponse)?.statusCode
             if status == 200, let ticket = (try? JSONDecoder().decode(JSONValue.self, from: data))?["ticket"]?.stringValue, !ticket.isEmpty {
-                return ticket
+                // A restored session renews its placeholder login while getting the
+                // token. Bind this pass to the account that actually obtained it.
+                guard current.accessToken == token else { throw GatewaySignIn.Failure.turnedAway }
+                return (ticket, current.provider, current.userID)
             }
             // Not taken: this Mac's clock may be behind the gateway's, or the token ran
             // out on the way. Renewed once; a renewal refused is what ends a sign-in.

@@ -17,7 +17,63 @@ public final class RosterModel {
         case failed(String)
     }
 
+    public internal(set) var macLink = MacLink()
+    public internal(set) var deviceConnections: DeviceConnections?
+    public var inviteDeviceSources = false
+
     public private(set) var phase = Phase.loading
+    /// An interrupted live connection leaves the current roster and chats in place.
+    /// Only a fresh listing from the current connection clears the interruption.
+    public enum ConnectionIssue: Sendable, Equatable { case reconnecting, offline }
+    public private(set) var connectionIssue: ConnectionIssue?
+    public private(set) var recoveries = 0
+    @ObservationIgnored private var interruption: Task<Void, Never>?
+    @ObservationIgnored private var retrying = false
+    /// Settings → Plugins for this connection, kept past Settings closing so a restart owed is not forgotten.
+    @ObservationIgnored var plugins: PluginsModel?
+    private var retryableLaunch = false
+
+    private func interrupted(in load: Int) {
+        guard phase == .loaded, loadCount == load, !tokenRefused, interruption == nil else { return }
+        interruption = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(800))
+                guard !Task.isCancelled, self?.loadCount == load, self?.phase == .loaded else { return }
+                self?.connectionIssue = .reconnecting
+                try await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled, self?.loadCount == load, self?.phase == .loaded else { return }
+                self?.connectionIssue = .offline
+            } catch {}
+        }
+    }
+
+    private func resetInterruption() {
+        interruption?.cancel()
+        interruption = nil
+        connectionIssue = nil
+    }
+
+    /// No reload or resubmission. The connection and the first refresh are
+    /// shared even if network recovery and a tap arrive at the same time.
+    public func retryConnection() async {
+        guard !retrying, !tokenRefused else { return }
+        if case .failed = phase, retryableLaunch {
+            await load()
+            return
+        }
+        guard phase == .loaded, client != nil else { return }
+        let load = loadCount
+        retrying = true
+        if connectionIssue == .offline { connectionIssue = .reconnecting }
+        defer { if load == loadCount { retrying = false } }
+        if await refreshBots() {
+            guard load == loadCount else { return }
+            if regularState.phase != .loaded { _ = await refreshRegularChats() }
+        } else if load == loadCount, interruption != nil, !tokenRefused {
+            connectionIssue = .offline
+        }
+    }
+
     public private(set) var bots: [Bot] = []
     /// Each bot's face, worked out once per load rather than on every redraw.
     public private(set) var looks: [Bot.ID: AvatarLook] = [:]
@@ -81,14 +137,39 @@ public final class RosterModel {
             }
         }
     }
-    /// The app has come to the front: what was read, marked or named on another device
-    /// meanwhile is read in, since the gateway sends no word of it.
-    public func cameToFront() {
-        // Turned away by the gateway: another device may have been given what it takes now.
+    /// Checks a potentially stale socket after Mac wake or a network path change, even when
+    /// no window is in front (`!isLookedAt`).
+    public func checkConnection() {
+        if retryableLaunch, case .failed = phase {
+            let load = loadCount
+            Task { if loadCount == load { await retryConnection() } }
+            return
+        }
         if keepsSynced, tokenRefused {
             Task { if await letBackIn() { await load() } }
         }
-        if phase == .loaded, isWatchedClientAlive, !tokenRefused { refreshSoon() }
+        guard phase == .loaded, !tokenRefused, let client else { return }
+        if deviceConnections?.pluginPending == true {
+            Task { await self.retryPendingDeviceSources() }
+        }
+        refreshSoon()
+        if isWatchedClientAlive {
+            Task { await client.checkAfterIdle() }
+        }
+    }
+
+    /// The app has come to the front: what was read, marked or named on another device
+    /// meanwhile is read in, since the gateway sends no word of it.
+    public func cameToFront() {
+        checkConnection()
+        guard phase == .loaded, !tokenRefused, let client, isWatchedClientAlive else { return }
+        askAgain(on: client, in: loadCount, includingOpen: true)
+        resumePendingPhoneTurns(on: client, in: loadCount)
+        refreshGroups()
+        // Always re-read the currently visible chat on foreground so messages sent from another
+        // device are pulled even when the roster's `lastActive` timestamp looks unchanged.
+        catchUpShowing(force: true)
+        catchUpRegularShowing(force: true)
     }
 
     /// How far each chat has been read: the later of what the gateway holds for us and what
@@ -102,8 +183,32 @@ public final class RosterModel {
     private var watchedClient: GatewayClient?
     /// False once the watched connection's event stream has ended.
     private var isWatchedClientAlive = false
+    /// Incremented once each new live GatewayClient completes its first `listBots()`
+    /// (so `installID` and the session-authority greeting are settled) so MacLink re-prepares
+    /// and restarts listeners reliably after reconnects, server restarts or sleep/wake.
+    public private(set) var connectionGeneration = 0
+    /// The client for which `connectionGeneration` was last bumped.
+    private weak var readyClient: GatewayClient?
+    /// Marks a connected client as ready once its first `listBots()` has succeeded.
+    private func markConnectionReady(_ current: GatewayClient) {
+        guard client === current, readyClient !== current else { return }
+        readyClient = current
+        connectionGeneration += 1
+        resumePendingPhoneTurns(on: current, in: loadCount)
+    }
     /// Kept for as long as the roster lives: the connection also carries the bots' events.
-    private var client: GatewayClient?
+    private var client: GatewayClient? {
+        didSet {
+            if oldValue !== client {
+                readyClient = nil
+                macLink.reset()
+                oldValue?.setBeforeOpenChat(nil)
+                client?.setBeforeOpenChat { [weak self] current, session, profile in
+                    await self?.reattachPhoneTurns(on: current, session: session, profile: profile)
+                }
+            }
+        }
+    }
     /// Whether this gateway still has no model provider, so setup asks for one before the chats.
     public private(set) var needsProvider = false
     /// The provider question has been neither answered nor given up on, so the window covers
@@ -143,6 +248,11 @@ public final class RosterModel {
     @ObservationIgnored var refusedSecrets: [String: String] = [:]
     /// The letting back in with what iCloud holds, while it runs, and when it last did it.
     @ObservationIgnored var lettingBackIn: Task<Bool, Never>?
+    /// Dual-address failover (e.g. LAN ↔ Tailscale for the same installID), while it runs, and when it last switched.
+    @ObservationIgnored var failingOver: Task<Bool, Never>?
+    @ObservationIgnored var failoverAt: Date?
+    /// Consecutive unauthorized failures on an already-loaded token session before latching `tokenRefused`.
+    @ObservationIgnored private var consecutiveUnauthorized = 0
     /// The gateway is being asked what signing in again to it takes.
     public internal(set) var isCheckingSignIn = false
     /// Signing in again was asked for and the gateway could not be reached.
@@ -158,11 +268,143 @@ public final class RosterModel {
     private let given: SavedGateway?
     let store: GatewayStore
     /// Where the bots are, to show the person. Nil until a gateway is set up.
-    public private(set) var gatewayAddress: String?
+    public internal(set) var gatewayAddress: String?
     /// The person's own name for the gateway, if they gave it one.
     public private(set) var gatewayNickname: String?
     /// What the gateway is called wherever it is shown: its nickname, or else its address.
     public var gatewayName: String? { gatewayNickname ?? gatewayAddress }
+
+    /// Called synchronously on `@MainActor` as soon as an outbound send begins so iOS can
+    /// acquire a UIKit background task before the send yields on an immediate Send → Lock.
+    public var onOutboundSendStart: (@MainActor () -> Void)?
+
+    func noteOutboundSendStarted() {
+        onOutboundSendStart?()
+    }
+
+    /// Pending `hermie_phone` turn grants whose socket dropped mid-turn (e.g. phone locked
+    /// right after sending). Re-registered on the reconnected client before `session.resume`
+    /// so the bot's waiting phone-tool call succeeds once the user unlocks or taps the push.
+    private struct ResumablePhoneTurn {
+        let id: String
+        let session: String
+        let storedChat: BotChat
+        let profile: String
+        let target: ChatTarget
+        weak var chat: ChatModel?
+        let load: Int
+        let turnNumber: Int
+        let expires: ContinuousClock.Instant
+    }
+    private var resumablePhoneTurns: [String: [ResumablePhoneTurn]] = [:]
+
+    func preservePhoneTurns(
+        _ ids: [String], session: String, storedChat: BotChat, profile: String,
+        target: ChatTarget, chat: ChatModel, turnNumber: Int, append: Bool = false
+    ) {
+        guard !ids.isEmpty, phase == .loaded else { return }
+        let deadline = ContinuousClock.now + .seconds(90)
+        let fresh = ids.map { id in
+            ResumablePhoneTurn(
+                id: id, session: session, storedChat: storedChat, profile: profile,
+                target: target, chat: chat, load: loadCount, turnNumber: turnNumber, expires: deadline
+            )
+        }
+        if append, var existing = resumablePhoneTurns[target.key] {
+            let known = Set(existing.map(\.id))
+            existing.append(contentsOf: fresh.filter { !known.contains($0.id) })
+            resumablePhoneTurns[target.key] = existing
+        } else {
+            resumablePhoneTurns[target.key] = fresh
+        }
+        // If a fresh client is already connected (reconnect raced ahead of send's defer), attach now.
+        if let current = client, isWatchedClientAlive {
+            resumePendingPhoneTurns(on: current, in: loadCount)
+        }
+    }
+
+    func clearPhoneTurns(for chatKey: String) {
+        guard let dropped = resumablePhoneTurns.removeValue(forKey: chatKey) else { return }
+        if let current = client {
+            for entry in dropped {
+                Task { await current.expirePhoneTool(entry.id) }
+            }
+        }
+    }
+
+    private func pruneResumablePhoneTurns() {
+        let now = ContinuousClock.now
+        for key in Array(resumablePhoneTurns.keys) {
+            let kept = (resumablePhoneTurns[key] ?? []).filter { entry in
+                entry.load == loadCount && now < entry.expires &&
+                (entry.chat?.matchesPhoneResume(turnNumber: entry.turnNumber, target: entry.target, in: self) ?? false)
+            }
+            if kept.isEmpty { resumablePhoneTurns.removeValue(forKey: key) }
+            else { resumablePhoneTurns[key] = kept }
+        }
+    }
+
+    func reattachPhoneTurns(on client: GatewayClient, session: String? = nil, profile: String? = nil) async {
+        pruneResumablePhoneTurns()
+        guard let connections = deviceConnections else { return }
+        let entries = resumablePhoneTurns.values.flatMap { $0 }.filter { entry in
+            (session == nil || entry.session == session || entry.storedChat.liveID == session) &&
+            (profile == nil || entry.profile == profile)
+        }
+        for entry in entries {
+            let load = entry.load, turnNumber = entry.turnNumber, target = entry.target, expires = entry.expires
+            let current: @MainActor @Sendable () -> Bool = { [weak self, weak client, weak chat = entry.chat] in
+                guard let self, let client, let chat else { return false }
+                return self.loadCount == load && self.webClient === client && ContinuousClock.now < expires &&
+                    chat.matchesPhoneResume(turnNumber: turnNumber, target: target, in: self)
+            }
+            if let tool = connections.tool(id: entry.id, client: client, current: current) {
+                await client.registerPhoneTool(tool, session: entry.session, profile: entry.profile)
+            }
+        }
+    }
+
+    private func resumePendingPhoneTurns(on client: GatewayClient, in thisLoad: Int) {
+        pruneResumablePhoneTurns()
+        let pending = Array(resumablePhoneTurns.values.compactMap(\.first))
+        guard !pending.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.reattachPhoneTurns(on: client)
+            for entry in pending {
+                guard thisLoad == self.loadCount, client === self.client else { return }
+                guard let open = try? await client.openChat(entry.storedChat, profile: entry.profile),
+                      thisLoad == self.loadCount, client === self.client else { continue }
+                self.chatOpened(open, of: entry.target, on: client)
+            }
+        }
+    }
+
+    /// True while any bot chat, regular chat, or group has an outbound send awaiting gateway ack.
+    public var hasOutboundSend: Bool {
+        chats.values.contains { $0.isSubmitting } || groupState.rooms.values.contains { $0.isSubmitting }
+    }
+
+    /// Stable, URL-independent scope key for local caches tied to this gateway installation and account.
+    public func gatewayCacheScope() async -> String? {
+        guard phase == .loaded, let client = webClient else { return nil }
+        guard await client.sessionAuthorityOnceGreeted(), await client.installIsKnown,
+              phase == .loaded, webClient === client else { return nil }
+        return await client.macAccessKey()
+    }
+
+    /// URL-independent scope for navigation-only Live Activity routes across both token and signed-in
+    /// accounts (and older gateways without session authority that still report an install ID),
+    /// so LAN ↔ Tailscale failover keeps active Live Activities and taps working.
+    public func liveWorkScope() async -> String? {
+        guard phase == .loaded, let client = webClient else { return nil }
+        let install = try? await client.install()
+        guard phase == .loaded, webClient === client else { return nil }
+        return await client.liveActivityIdentity(knownInstall: install)
+    }
+
+    /// Invoked during `signOut()` with the departing gateway's cache scope before disconnecting.
+    @ObservationIgnored public var onSignOutCacheScope: (@MainActor (String) -> Void)?
 
     /// What Pair with iPhone can offer for the gateway in use.
     public enum Pairing: Equatable {
@@ -174,7 +416,7 @@ public final class RosterModel {
     }
 
     /// The code an iPhone scans to connect to this gateway. The token is read from the
-    /// Keychain afresh each time, and is in the code in plain sight.
+    /// Keychain afresh each time, and is in the code in plain sight (owner, 2026-12-06).
     public func pairing() -> Pairing {
         func offer(_ address: String, _ way: PairingCode.Way) -> Pairing {
             guard let endpoint = GatewayEndpoint(address) else { return .nothing }
@@ -186,7 +428,7 @@ public final class RosterModel {
         case .gateway(let saved): return offer(saved.address, .token(saved.token))
         case .signedIn(let saved): return offer(saved.address, .password(username: saved.username))
         case .thisMac: return .onlyThisMac
-        case .nothing, .unreadable: return .nothing
+        case .nothing, .unreadable, .locked: return .nothing
         }
     }
 
@@ -222,7 +464,9 @@ public final class RosterModel {
     /// How long after one that did not get through another is tried.
     @ObservationIgnored var mainNotesRetry: Duration = .seconds(60)
     /// The gateway turned out not to keep our notes on the main bot, so it is no longer asked.
-    @ObservationIgnored var mainNotesRefused = false
+    var mainNotesRefused = false
+    /// A refusal of a move need not disable saving unrelated preferences.
+    var spaceOrderRefused = false
     /// A disconnect's clearing of the Keychain, while it runs.
     var clearing: Task<Void, Never>?
     /// Something the setup screen should say when it opens, such as a token left behind.
@@ -281,11 +525,11 @@ public final class RosterModel {
 
     /// A session kept current for a gateway signed in to. Each renewal is handed to
     /// `keep`, which saves it while this session is still the one in use.
-    private func session(for signedIn: SignedIn, username: String, at endpoint: GatewayEndpoint, plainHTTPChosen: Bool) -> (SignedInSession, SignInMark) {
+    private func session(for signedIn: SignedIn, username: String, at endpoint: GatewayEndpoint) -> (SignedInSession, SignInMark) {
         let mark = SignInMark()
         let session = SignedInSession(signedIn, at: endpoint) {
             // Asked before every use: where a name leads changes with the network.
-            await GatewayProbe.mayCarryToken(to: endpoint, plainHTTPChosen: plainHTTPChosen)
+            await GatewayProbe.mayCarryToken(to: endpoint)
         } renewed: { [weak self] new in
             await self?.keep(new, for: mark)
         }
@@ -296,6 +540,9 @@ public final class RosterModel {
     /// again where the saving is done, one change at a time, so a renewal can never undo
     /// a disconnect or overwrite the gateway connected to after it.
     private func keep(_ new: SignedIn, for mark: SignInMark) async {
+        #if os(iOS)
+        if signIn?.mark === mark { shareRevision &+= 1 }
+        #endif
         for attempt in 0..<3 {
             guard let signIn, signIn.mark === mark else { return }
             // What it holds now: a later renewal may have overtaken this one.
@@ -317,10 +564,14 @@ public final class RosterModel {
     /// Connects to a gateway signed in to at an earlier launch, or again after the line
     /// dropped. The session is made once and shared: only the first use renews it.
     /// `generation` is the count of changes read together with `saved`.
-    private func makeSignedInClient(_ saved: SavedSignIn, plainHTTPChosen chosen: Bool, generation: Int, for thisLoad: Int) async throws -> GatewayClient {
+    private func makeSignedInClient(_ saved: SavedSignIn, generation: Int, for thisLoad: Int) async throws -> GatewayClient {
         guard let endpoint = GatewayEndpoint(saved.address) else { throw GatewayProblem.BadAddress() }
         gatewayAddress = endpoint.label
-        guard await GatewayProbe.mayCarryToken(to: endpoint, plainHTTPChosen: chosen) else { throw GatewayProblem.NoLongerPrivate() }
+        switch await GatewayProbe.trust(of: endpoint) {
+        case .trusted: break
+        case .unresolved: throw GatewayError.notConnected
+        case .notPrivate: throw GatewayProblem.NoLongerPrivate()
+        }
         guard thisLoad == loadCount else { throw CancellationError() }
         // Nothing is awaited between looking for the session and making it, so two loads
         // can never each make one from the same saved token.
@@ -330,7 +581,7 @@ public final class RosterModel {
         } else {
             // Nothing that opens the gateway is held yet: the first use renews it.
             let stale = SignedIn(accessToken: "", refreshToken: saved.refreshToken, expiresAt: .distantPast, provider: saved.provider, userID: saved.username)
-            let (made, mark) = self.session(for: stale, username: saved.username, at: endpoint, plainHTTPChosen: chosen)
+            let (made, mark) = self.session(for: stale, username: saved.username, at: endpoint)
             signIn = SignInInUse(session: made, mark: mark, username: saved.username, address: saved.address, generation: generation)
             session = made
         }
@@ -352,13 +603,17 @@ public final class RosterModel {
         guard !username.isEmpty, !password.isEmpty else { return SetUpFailure(text: "Enter your username and password.") }
         guard let provider = found.passwordProvider else { return SetUpFailure(text: "This server doesn't sign in with a password.") }
         let endpoint = found.endpoint
-        let notPrivate = SetUpFailure(text: "This server's address leads out onto the internet and isn't encrypted, so the password wasn't sent. Use https://, or type http:// in front to allow it.")
+        let notPrivate = SetUpFailure(text: GatewayClient.notPrivate)
         // Asked at the moment of sending, as for a token.
-        guard await GatewayProbe.mayCarryToken(to: endpoint, plainHTTPChosen: found.plainHTTPChosen) else { return notPrivate }
+        switch await GatewayProbe.trust(of: endpoint) {
+        case .trusted: break
+        case .unresolved: return SetUpFailure(text: "Hermes isn't answering.")
+        case .notPrivate: return notPrivate
+        }
         let signedIn: SignedIn
         do {
             signedIn = try await GatewaySignIn.signIn(at: endpoint, provider: provider, username: username, password: password) {
-                await GatewayProbe.mayCarryToken(to: endpoint, plainHTTPChosen: found.plainHTTPChosen)
+                await GatewayProbe.mayCarryToken(to: endpoint)
             }
         } catch GatewaySignIn.Failure.notPrivate {
             return notPrivate
@@ -371,7 +626,7 @@ public final class RosterModel {
         } catch {
             return SetUpFailure(text: "The gateway answered in a way this app doesn't understand.")
         }
-        let (session, mark) = session(for: signedIn, username: username, at: endpoint, plainHTTPChosen: found.plainHTTPChosen)
+        let (session, mark) = session(for: signedIn, username: username, at: endpoint)
         let trial = GatewayClient(endpoint: endpoint, credential: .signedIn(session))
         await trial.connect()
         let bots: [Bot]
@@ -393,7 +648,7 @@ public final class RosterModel {
             if isCalledOff(taking) { return await disconnected(trial) }
             generation = try await keeper.save(
                 SavedSignIn(address: address, provider: held.provider, username: username, refreshToken: held.refreshToken),
-                password: password, plainHTTPChosen: found.plainHTTPChosen, taking: taking?.generation)
+                password: password, taking: taking?.generation)
         } catch let why as SavedGatewayKeeper.CalledOff {
             return await disconnected(trial, saying: why)
         } catch {
@@ -411,6 +666,7 @@ public final class RosterModel {
         selectedID = bots.first?.id
         setupNotice = nil
         phase = .loaded
+        markConnectionReady(trial)
         watch(trial, in: loadCount)
         await onGatewayConnected(client: trial, load: loadCount)
         // Renewed while it was being saved and adopted: that renewal had nowhere to go.
@@ -464,7 +720,7 @@ public final class RosterModel {
         }
         public var id: String {
             switch kind {
-            case .synced(let synced): "synced-\(synced.id)"
+            case .synced(let synced): "synced-\(synced.installID ?? synced.id)"
             // No server Hermes's app saves can have this id: theirs are never empty.
             case .thisMac: ""
             case .saved(let saved): "saved-\(saved.id)"
@@ -488,7 +744,7 @@ public final class RosterModel {
         let synced = syncedOffers.map { SetupOffer(kind: .synced($0.gateway), detail: $0.detail) }
         let saved = savedConnections.filter { saved in
             // The same server, already offered by the name the person gave it here.
-            !syncedOffers.contains { GatewayEndpoint($0.id) == saved.endpoint }
+            !syncedOffers.contains { $0.addresses.contains { GatewayEndpoint($0) == saved.endpoint } }
         }.map {
             SetupOffer(kind: .saved($0), detail: "\($0.endpoint?.label ?? $0.address) · Saved in Hermes")
         }
@@ -903,7 +1159,7 @@ public final class RosterModel {
         return .chat(session ?? "", op: opID)
     }
 
-    private func take(_ bots: [Bot]) {
+    private func take(_ bots: [Bot], previous: [Bot.ID: Bot] = [:], recovering: Bool = false) {
         let previousNames = Set(self.bots.map(\.name))
         let newNames = Set(bots.map(\.name))
         self.bots = bots
@@ -915,10 +1171,17 @@ public final class RosterModel {
             invalidateApprovalsIfRosterChanged(to: newNames)
         }
         looks = Dictionary(bots.map { ($0.id, $0.look) }, uniquingKeysWith: { first, _ in first })
+        let existing = previews
         previews = Dictionary(bots.compactMap { bot in
+            guard let chat = bot.chat else { return nil }
+            if previous[bot.id]?.chat?.preview == chat.preview, let formatted = existing[bot.id] {
+                return (bot.id, formatted)
+            }
             // Hermes's notice of background work is the newest row while the bot answers it.
             // What another bot said to it reads as that bot's, without Hermes's signature.
-            bot.chat.map { (bot.id, BackgroundNotice.preview($0.preview) ?? ReplyFormat.preview(of: BotMessage.preview($0.preview) ?? $0.preview)) }
+            let text = BackgroundNotice.preview(chat.preview)
+                ?? ReplyFormat.preview(of: BotMessage.preview(chat.preview) ?? ChatRequest.preview(chat.preview))
+            return (bot.id, text)
         }, uniquingKeysWith: { first, _ in first })
         for bot in bots where chats[bot.id] == nil { chats[bot.id] = newChat(for: bot) }
         if let pending = pendingNotificationBotID, !bots.isEmpty, ChatTarget.regularSessionID(fromKey: pending) == nil {
@@ -932,18 +1195,34 @@ public final class RosterModel {
         }
         refreshUnread()
         waitingChanged()
-        catchUpShowing()
+        catchUpShowing(recovering: recovering)
     }
 
     /// How far each chat's history has been put on screen: the time of the chat as the
     /// roster had it when its messages were last read in. The distant past for one read in
     /// with nothing said.
+    private struct ShownChatMark: Equatable {
+        let liveID: String?
+        let lastActive: Date
+        let messageCount: Int
+        let preview: String
+
+        init(_ chat: BotChat?) {
+            liveID = chat?.liveID
+            lastActive = chat?.lastActive ?? .distantPast
+            messageCount = chat?.messageCount ?? 0
+            preview = chat?.preview ?? ""
+        }
+    }
+
     private var shownThrough: [Bot.ID: Date] = [:]
+    private var shownMarks: [Bot.ID: ShownChatMark] = [:]
 
     /// A chat's messages have been read in and are on screen, as far as this copy of the bot
     /// knew of. Told by the chat itself, only when they really were.
     func didShow(_ bot: Bot) {
         shownThrough[bot.id] = bot.chat?.lastActive ?? .distantPast
+        shownMarks[bot.id] = ShownChatMark(bot.chat)
         // A chat put on screen: anything its bot is waiting on the person for is shown with it.
         if bot.id == selectedID { lookForQuestions(of: [bot]) }
         // More may have been said while that was being read in; if so it is read in too.
@@ -956,12 +1235,16 @@ public final class RosterModel {
 
     /// Brings the chat that is showing up to date when something was said in it that is not
     /// on screen (by a routine, or from another device), and counts as read what is.
-    private func catchUpShowing() {
+    private func catchUpShowing(recovering: Bool = false, force: Bool = false) {
         // One whose history has been read in once: the first reading is the view's own.
         guard appMode == .bots else { return }
-        if let bot = selected, let chat = chats[bot.id], let shown = shownThrough[bot.id], !chat.isWorking,
-           (bot.chat?.lastActive ?? .distantPast) != shown {
-            Task { await chat.load(bot, from: self) }
+        if let bot = selected, let chat = chats[bot.id], !chat.isWorking {
+            let current = ShownChatMark(bot.chat)
+            let changed = shownMarks[bot.id].map { $0 != current } == true
+            let failed = if case .failed = chat.phase { true } else { false }
+            if changed || (force && shownMarks[bot.id] != nil) || (recovering && (failed || chat.sendProblem != nil)) {
+                Task { await chat.load(bot, from: self) }
+            }
         }
         readSelected()
     }
@@ -1001,9 +1284,9 @@ public final class RosterModel {
     /// its turn until it settles, so one in an opening's snapshot taken before that end may be
     /// over, and is checked with the gateway; a card asked after it comes as its own request.
     private var turnsEndedUnclaimed: [String: Date] = [:]
-    /// Questions held back from a chat's opening until it is looked at again, by live
+    /// Questions held back from a chat's opening until it is looked at again (#46), by live
     /// session id. The one record of them: every turn end reaches it (`turnEnded`), so a
-    /// request it makes obsolete is never put up by the look or its fallback.
+    /// request it makes obsolete is never put up by the look or its fallback (Codex on PR 59).
     private var heldForRecheck: [String: [(question: BotQuestion, client: GatewayClient)]] = [:]
 
     /// A question the gateway said was over, by its id and, where the gateway named it, its chat.
@@ -1033,7 +1316,7 @@ public final class RosterModel {
     /// `stored` gives the stored chat to look at again, as it is now.
     func claim(_ open: LiveChat, for key: String, profile: String, in chat: ChatModel, on client: GatewayClient,
                stored: @escaping @MainActor () -> BotChat?) {
-        guard client === self.client else { return }
+        guard client === self.client, client !== watchedClient || isWatchedClientAlive else { return }
         // One open chat per target on a connection: one it had before, under another live id,
         // has been let go of, and must not keep the look for waiting chats from this one.
         liveSessions = liveSessions.filter { $0.key == open.sessionID || $0.value.bot != key || $0.value.client !== client }
@@ -1042,12 +1325,12 @@ public final class RosterModel {
         connectionMemory.adopt(session: open.sessionID,
                                ops: Set(open.waiting.map(\.id) + (unclaimed[open.sessionID] ?? []).map(\.question.id)), bot: key)
         // Kept for its 30 s, not used up by the first opening: every opening of this chat
-        // in that time may carry a snapshot from before the end.
+        // in that time may carry a snapshot from before the end (#46).
         let turnEnded = turnsEndedUnclaimed[open.sessionID].map { Date.now.timeIntervalSince($0) < 30 } ?? false
         if !turnEnded { turnsEndedUnclaimed[open.sessionID] = nil }
         // A turn ended while this chat was opening, so the snapshot may be from before it and
         // hold a question another app has since answered. Such questions are put up only if a
-        // fresh look at the chat, taken after that end was heard, still holds them.
+        // fresh look at the chat, taken after that end was heard, still holds them (#46).
         let recheck = turnEnded ? stored() : nil
         var toRecheck: [BotQuestion] = []
         for question in open.waiting where !endedLately.contains(where: { $0.names(question) }) {
@@ -1140,13 +1423,32 @@ public final class RosterModel {
             heldForRecheck[session] = kept.isEmpty ? nil : kept
             endedLately = Array((endedLately + over.map { EndedQuestion(id: $0.question.id, session: session) }).suffix(200))
         }
-        guard liveSessions[session] == nil else { return }
+        let owner = liveSessions[session]
+        let isIdleHere = owner.map { chats[$0.bot]?.isWorking != true } ?? true
+        if isIdleHere {
+            // A turn completed on another device (including in a session already claimed here
+            // while this device is idle, or under a live session alias): refresh the roster and
+            // reload the active visible chat if it matches.
+            refreshSoon()
+            if appMode == .bots, let bot = selected, let chat = chats[bot.id], !chat.isWorking,
+               owner?.bot == bot.id || bot.chat?.liveID == session || bot.chat?.id == session || chat.browserWatchSessionID == session {
+                Task { await chat.load(bot, from: self) }
+            }
+            if appMode == .chats, let regular = selectedRegularChat {
+                let regularKey = ChatTarget.regularKey(regular.id)
+                if let model = chats[regularKey], !model.isWorking,
+                   owner?.bot == regularKey || regular.id == session || model.browserWatchSessionID == session {
+                    catchUpRegularShowing(force: true)
+                }
+            }
+        }
+        guard owner == nil else { return }
         turnsEndedUnclaimed[session] = .now
         if turnsEndedUnclaimed.count > 50, let oldest = turnsEndedUnclaimed.min(by: { $0.value < $1.value })?.key { turnsEndedUnclaimed[oldest] = nil }
         // The cards known for this chat were the ended turn's: over, by their own ids. So are
         // requests heard before the chat was claimed, as `ChatQuestions.turnEnded` takes them
         // for a chat that is shown: the older route drops one another app answered without a
-        // word, so one kept here could come back answered. A session authority's prompt
+        // word, so one kept here could come back answered (#46). A session authority's prompt
         // is settled by its own event and is kept.
         var over = Set(connectionUpdates.filter { $0.value.client === client && $0.value.session == session }.map(\.key))
         if let waiting = unclaimed[session] {
@@ -1488,25 +1790,29 @@ public final class RosterModel {
         }
     }
 
-    /// Opens again, on a new connection, the chats whose questions went with the last one.
-    private func askAgain(on client: GatewayClient, in thisLoad: Int) {
-        let waiting = bots.filter { bot in chats[bot.id]?.questions.lost.isEmpty == false && bot.chat != nil }
-        let regular = regularState.chats.filter { chats[ChatTarget.regularKey($0.id)]?.questions.lost.isEmpty == false }
-        guard !waiting.isEmpty || !regular.isEmpty else { return }
+    /// Reopens chats whose questions went with the last connection. On returning to the
+    /// foreground, check those still shown too, even if the socket appears to be alive.
+    private func askAgain(on client: GatewayClient, in thisLoad: Int, includingOpen: Bool = false) {
+        let targets = bots.map(ChatTarget.init) + regularState.chats.map(ChatTarget.init)
+        let waiting = targets.filter { target in
+            guard target.storedChat != nil, let questions = chats[target.key]?.questions else { return false }
+            return !questions.lost.isEmpty || (includingOpen && questions.isWaiting)
+        }
+        guard !waiting.isEmpty else { return }
         Task {
             await client.answerQuestions()
-            for bot in waiting {
-                guard thisLoad == loadCount, client === self.client, let chat = bot.chat else { return }
-                if let open = try? await client.openChat(chat, profile: bot.name), thisLoad == loadCount {
-                    chatOpened(open, of: bot, on: client)
-                }
-            }
-            for chat in regular {
+            for target in waiting {
                 guard thisLoad == loadCount, client === self.client else { return }
-                if let open = try? await client.openChat(chat.chatRef, profile: chat.profile), thisLoad == loadCount,
-                   client === self.client, isListedRegular(chat.id) {
-                    chatOpened(open, of: ChatTarget(chat), on: client)
-                }
+                guard let stored = target.storedChat, let questions = chats[target.key]?.questions else { continue }
+                let before = questions.lost + (includingOpen ? questions.open : [])
+                guard !before.isEmpty, let open = try? await client.openChat(stored, profile: target.profile),
+                      thisLoad == loadCount, client === self.client, isWatchedClientAlive,
+                      chats[target.key]?.questions === questions else { continue }
+                if let bot = target.bot {
+                    guard !deleting.contains(bot.id), bots.first(where: { $0.id == bot.id })?.chat?.liveID == stored.liveID else { continue }
+                } else if !isListedRegular(stored.id) { continue }
+                chatOpened(open, of: target, on: client)
+                questions.reconcile(before, with: open, on: client)
             }
         }
     }
@@ -1523,6 +1829,9 @@ public final class RosterModel {
         case .clarify: "Waiting for your answer"
         case .secret: "Waiting for a secret"
         case .sudo: "Waiting for a password"
+        case .checkoutCVC: "Waiting for a security code"
+        case .vaultSaveLogin: "Waiting for sign-in"
+        case .vaultCode: "Waiting for a verification code"
         case .connection: "Waiting to connect"
         }
     }
@@ -1637,12 +1946,12 @@ public final class RosterModel {
 
     /// Changes of every bot's mode asked for, so a mode carried to a new bot is not written over one asked since.
     private var approvalsChangesAsked = 0
-    /// Changes of a bot's mode in chat (`/approvals`), for the same reason.
+    /// Changes of a bot's mode in chat (`/approvals`), for the same reason (GLM on PR 60).
     private var approvalsChatChanges = 0
     /// The mode the gateway last confirmed for every bot, kept apart from what is shown, so a bot
-    /// made just after another (when what is shown is Not confirmed) is still given it. Let go
-    /// when a read finds otherwise, a change is asked for, a chat changes a bot's mode, or the
-    /// gateway is left.
+    /// made just after another (when what is shown is Not confirmed) is still given it (GLM,
+    /// SWE-2.1 on PR 60). Let go when a read finds otherwise, a change is asked for, a chat
+    /// changes a bot's mode, or the gateway is left.
     private var approvalsLastEvery: ApprovalMode?
     /// Writes of approval modes under way, which every chat holds its messages for.
     let approvalsHold = ApprovalsHold()
@@ -1694,7 +2003,7 @@ public final class RosterModel {
     var approvalsWillCommit: (@MainActor () async -> Void)?
 
     /// Which bots refused the latest change, by its count, kept apart from why it stopped so the
-    /// note left afterwards is only that.
+    /// note left afterwards is only that (Sol, round 6).
     private var approvalsRefused: (ask: Int, text: String)?
 
     /// A reason, with what else is known to have gone wrong after it when that is not already said.
@@ -1712,7 +2021,7 @@ public final class RosterModel {
     }
 
     /// A bot list heard on a connection: kept for a check about to confirm, and a shown claim
-    /// proved there before it, for other bots, no longer holds.
+    /// proved there before it, for other bots, no longer holds (Sol, rounds 4 and 5).
     private func approvalsHeard(_ number: Int, _ names: Set<String>, on heardOn: GatewayClient) {
         let id = ObjectIdentifier(heardOn)
         approvalsListings.append((id, number, names))
@@ -1764,7 +2073,7 @@ public final class RosterModel {
     private func askApprovals(_ ask: ApprovalsAsk, quiet: Bool) async {
         guard !isSettingApprovals else { return }
         // While a change is written, no message goes in any chat, those made meanwhile too: it
-        // would run under the mode being left.
+        // would run under the mode being left (Codex and SWE-2.1 on PR 60).
         let hold = approvalsHold
         let holds = if case .set = ask { true } else { false }
         if holds { hold.count += 1 }
@@ -1879,7 +2188,7 @@ public final class RosterModel {
         // any roster, connection, or chat `/approvals` change during the check aborts confirmation.
         var startingEpoch = approvalsEpoch
         // Every `profiles.list` answer this connection hears from here on, whoever asked for it
-        // and whatever became of it, must list the bots the check proves.
+        // and whatever became of it, must list the bots the check proves (Sol, SWE-2.1, round 3).
         var listingsFrom = await client.listingMark()
 
         /// Still the latest ask, of the same load and epoch on the same live connection: what the
@@ -1940,7 +2249,7 @@ public final class RosterModel {
             defer { done.finish() }
             await before?.value
             // Re-anchor the epoch and the bot lists heard once prior writes have unwound, before
-            // reading `beforeBots`: what came while waiting belongs to no check.
+            // reading `beforeBots`: what came while waiting belongs to no check (SWE-2.1, round 4).
             startingEpoch = approvalsEpoch
             listingsFrom = await client.listingMark()
             guard stillAsked() else { return stopped() }
@@ -1967,7 +2276,7 @@ public final class RosterModel {
             guard await listingsAgree(with: beforeNames) != nil else { return .unconfirmed(problem: botsChanged) }
             guard stillAsked() else { return stopped() }
 
-            // Refusals are noted as they come, so a stop at a later bot still says them.
+            // Refusals are noted as they come, so a stop at a later bot still says them (Codex on PR 60).
             var failed: [String] = []
             func refused(_ title: String) {
                 failed.append(title)
@@ -2139,6 +2448,43 @@ public final class RosterModel {
     /// The connection in use, for what is asked over HTTP, which goes whether or not its
     /// socket is up just now.
     var webClient: GatewayClient? { client }
+    #if os(macOS)
+    /// A separate Webapp is only useful to the phone if it serves this same installation.
+    public func isLocalWebapp(_ endpoint: GatewayEndpoint) async -> Bool {
+        guard let client, phase == .loaded, let known = await client.installID,
+              case .found(let found) = await GatewayProbe.look(atExactly: endpoint, timeout: 2),
+              self.client === client, phase == .loaded else { return false }
+        return found.installID == known
+    }
+    #endif
+
+    public func checkReachability() async -> GatewayReachability? {
+        guard phase == .loaded, let client else { return nil }
+        let load = loadCount
+        let result = await client.checkReachability()
+        guard !Task.isCancelled, self.client === client, phase == .loaded, loadCount == load else { return nil }
+        return result
+    }
+
+    public var connectionID: ObjectIdentifier? { client.map(ObjectIdentifier.init) }
+    @ObservationIgnored weak var goalsUnsupportedOn: GatewayClient?
+
+    /// An outgoing message accepted in a permanent bot chat. The phone can
+    /// suggest its destination without receiving the words or attachments.
+    @ObservationIgnored public var didMessageBot: ((Bot.ID) -> Void)?
+
+    #if os(iOS)
+    public private(set) var shareRevision = 0
+    @ObservationIgnored public var revokeSharing: (() -> Void)?
+    public var hasPendingPictureUpload: Bool { !landLate.isEmpty }
+
+    public func shareAccess() async -> GatewayClient.ShareAccess? {
+        guard phase == .loaded, !tokenRefused, let client else { return nil }
+        let result = await client.shareAccess()
+        guard self.client === client, phase == .loaded, !tokenRefused else { return nil }
+        return result
+    }
+    #endif
 
     /// Counts changes made to the roster here, ahead of the gateway being read again.
     private var changeCount = 0
@@ -2146,6 +2492,18 @@ public final class RosterModel {
     /// began earlier and came back later is not shown over it.
     private var readingsBegun = 0
     private var readingShown = 0
+
+    /// Errors where trying another synced address for the same Hermes install makes sense:
+    /// transport/reachability errors and private-network changes (never application-level rejections).
+    private static func isFailoverError(_ error: any Error) -> Bool {
+        switch error {
+        case GatewayError.connectionLost, GatewayError.notConnected, GatewayError.timedOut,
+             is URLError, is GatewayProblem.NoLongerPrivate:
+            return true
+        default:
+            return false
+        }
+    }
 
     /// Reads the roster again without showing it loading, after something changed a bot.
     /// On failure the roster stays as it was. A connection that dropped is made afresh.
@@ -2159,13 +2517,27 @@ public final class RosterModel {
             readingsBegun += 1
             let reading = readingsBegun
             let bots: [Bot]
+            var readingClient: GatewayClient?
             do {
-                bots = try await client(in: thisLoad).listBots()
+                let current = try await client(in: thisLoad)
+                readingClient = current
+                bots = try await current.listBots()
             } catch {
+                guard thisLoad == loadCount, readingClient == nil || readingClient === client else { return false }
+                let failedInstallID = await readingClient?.installID
                 // A token no longer taken is not tried again and again by the watch.
                 if case GatewayError.unauthorized = error, thisLoad == loadCount {
                     // Unless another of the person's devices has been given what it takes now.
                     if await letBackIn(), thisLoad == loadCount {
+                        consecutiveUnauthorized = 0
+                        await self.client?.disconnect()
+                        guard thisLoad == loadCount else { return false }
+                        continue
+                    }
+                    // Or the old LAN IP now belongs to a different Hermes while our real server is
+                    // reachable on another synced address (e.g. Tailscale).
+                    if await failoverAddress(knownInstallID: failedInstallID), thisLoad == loadCount {
+                        consecutiveUnauthorized = 0
                         await self.client?.disconnect()
                         guard thisLoad == loadCount else { return false }
                         continue
@@ -2178,38 +2550,69 @@ public final class RosterModel {
                         // goes on to try again with others.
                         // The connection is kept, closed: the watch tells by it that there
                         // is still a gateway to come back to, and the next try replaces it.
+                        resetInterruption()
                         local = nil
                         let refused = client
                         Task {
                             await refused?.disconnect()
                             await helper.stop()
                         }
-                    } else {
-                        tokenRefused = true
-                        // A sign-in that has ended is said, not left as a roster that
-                        // quietly stops keeping up.
-                        if signIn != nil { phase = .failed(signInEnded) }
+                        return false
                     }
-                    #else
-                    tokenRefused = true
-                    if signIn != nil { phase = .failed(signInEnded) }
                     #endif
+                    if signIn != nil {
+                        resetInterruption()
+                        tokenRefused = true
+                        phase = .failed(signInEnded)
+                        return false
+                    }
+                    // Don't permanently latch tokenRefused on a single transient 401/403 during
+                    // a proxy or container restart: require two consecutive confirmations.
+                    consecutiveUnauthorized += 1
+                    if consecutiveUnauthorized < 2 {
+                        await self.client?.disconnect()
+                        return false
+                    }
+                    resetInterruption()
+                    tokenRefused = true
+                    return false
+                }
+                // Any non-unauthorized error breaks a consecutive-refusal streak.
+                consecutiveUnauthorized = 0
+                // Try an alternate synced address for the same Hermes install on transport/trust failures.
+                if Self.isFailoverError(error),
+                   await failoverAddress(knownInstallID: failedInstallID), thisLoad == loadCount {
+                    await self.client?.disconnect()
+                    guard thisLoad == loadCount else { return false }
+                    continue
                 }
                 return false
             }
-            guard thisLoad == loadCount else { return false }
+            guard thisLoad == loadCount, let readingClient, client === readingClient else { return false }
             // The gateway has answered: a later drop is retried soon, not after a long wait.
-            watchWait = 3
+            watchWait = 1
             tokenRefused = false
+            consecutiveUnauthorized = 0
+            failoverAt = nil
+            markConnectionReady(readingClient)
+            if deviceConnections?.pluginPending == true {
+                Task { await self.retryPendingDeviceSources() }
+            }
             // A later reading is already on screen: the roster is at least this new.
             if reading < readingShown { return true }
             if changes == changeCount {
                 readingShown = reading
+                let recovered = interruption != nil
+                if recovered {
+                    resetInterruption()
+                    recoveries += 1
+                }
+                let previous = Dictionary(self.bots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let changed = Set(bots.filter { bot in
                     guard let chat = bot.chat else { return false }
-                    return self.bots.first(where: { $0.id == bot.id })?.chat != chat
+                    return previous[bot.id]?.chat != chat
                 }.map(\.id))
-                take(bots)
+                take(bots, previous: previous, recovering: recovered)
                 // A chat changed: a bot at work may have begun to wait on the person. The one
                 // showing and any whose chat moved, or every bot where one look costs no more.
                 lookForQuestions(of: bots, everyBot: false, including: changed)
@@ -2447,11 +2850,30 @@ public final class RosterModel {
 
     /// Connects if needed and reads the roster. Also the retry after a failure.
     public func load() async {
+        await performLoad(confirmingUnauthorized: false, preservingFailoverCooldown: false)
+    }
+
+    private func performLoad(confirmingUnauthorized: Bool, preservingFailoverCooldown: Bool) async {
         if isTakingSynced {
             await takeSynced()
             return
         }
+        resetInterruption()
+        retryableLaunch = false
+        retrying = false
+        if !confirmingUnauthorized && !preservingFailoverCooldown {
+            failingOver?.cancel()
+            failingOver = nil
+            failoverAt = nil
+        }
+        macLink.reset()
+        resumablePhoneTurns.removeAll()
+        deviceConnections?.deactivate()
+        deviceConnections = nil
         loadCount += 1
+        changingRoutines.removeAll()
+        routineRevisions.removeAll()
+        routineTitles.removeAll()
         let thisLoad = loadCount
         approvalsStateChanged(because: "The roster was reloaded since this was read.", interrupting: true)
         // Readings waiting to be noted belonged to the load before; left in place they
@@ -2473,11 +2895,14 @@ public final class RosterModel {
         }
         phase = .loading
         tokenRefused = false
+        consecutiveUnauthorized = 0
         couldNotSignIn = false
         var used: GatewayClient?
         do {
             let client = try await connectedClient(for: thisLoad)
             used = client
+            // Some gateways process socket requests serially. List the bots
+            // first so a slow provider check cannot block the roster.
             let bots = try await client.listBots()
             guard thisLoad == loadCount else { return }
             take(bots)
@@ -2486,9 +2911,12 @@ public final class RosterModel {
             groupState.keepsShowing = false
             phase = .loaded
             signInAsked = nil
-            watchWait = 3
+            watchWait = 1
             // The gateway took the token this time, whatever it said to a try before.
             tokenRefused = false
+            consecutiveUnauthorized = 0
+            failoverAt = nil
+            markConnectionReady(client)
             shareSaved()
             // Watched for this load, also when the connection was already there: the watch
             // of the load before it has stood down.
@@ -2507,6 +2935,7 @@ public final class RosterModel {
                 return
             }
             settleProviderQuestion()
+            let failedInstallID = await used?.installID
             if client === used {
                 client = nil
                 // Its helper goes with it; the next try makes another.
@@ -2523,11 +2952,31 @@ public final class RosterModel {
             if tokenRefused, await letBackIn() {
                 await used?.disconnect()
                 guard thisLoad == loadCount else { return }
-                return await load()
+                return await performLoad(confirmingUnauthorized: false, preservingFailoverCooldown: preservingFailoverCooldown)
+            }
+            if (tokenRefused || Self.isFailoverError(error)),
+               await failoverAddress(knownInstallID: failedInstallID) {
+                await used?.disconnect()
+                guard thisLoad == loadCount else { return }
+                return await performLoad(confirmingUnauthorized: false, preservingFailoverCooldown: true)
+            }
+            // Don't permanently latch tokenRefused on a single cold-launch 401/403 during a proxy
+            // or container restart: confirm once on a fresh connection before failing permanently.
+            if tokenRefused, !confirmingUnauthorized, !isSignedIn, !store.isThisMac {
+                await used?.disconnect()
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, thisLoad == loadCount else { return }
+                return await performLoad(confirmingUnauthorized: true, preservingFailoverCooldown: preservingFailoverCooldown)
             }
             guard thisLoad == loadCount else {
                 await used?.disconnect()
                 return
+            }
+            switch error {
+            case GatewayError.connectionLost, GatewayError.notConnected, GatewayError.timedOut,
+                 is URLError, is GatewayProblem.KeychainLocked:
+                retryableLaunch = !tokenRefused
+            default: break
             }
             if case GatewayError.unauthorized = error, given == nil, store.isThisMac {
                 // There is no token to have been wrong.
@@ -2549,6 +2998,8 @@ public final class RosterModel {
         // taken its place while this one was being asked whether it had dropped.
         while let current = client {
             if await current.isConnected {
+                guard thisLoad == loadCount else { throw CancellationError() }
+                guard client === current else { continue }
                 beginProviderQuestion(load: thisLoad)
                 return current
             }
@@ -2571,7 +3022,6 @@ public final class RosterModel {
 
     private func makeClient(for thisLoad: Int) async throws -> GatewayClient {
         let gateway: SavedGateway
-        var plainHTTPChosen = false
         // A disconnect still clearing what was saved finishes first: read before it, the
         // gateway just left would be connected to again.
         if given == nil { await clearing?.value }
@@ -2587,18 +3037,20 @@ public final class RosterModel {
             // Off the main thread (the Keychain may stop to ask the person's leave), and
             // read together with the count of changes, in the one place changes are made:
             // what is read and its count can then never belong to different gateways.
-            let (saved, chosen, generation) = await keeper.read()
-            plainHTTPChosen = chosen
+            let (saved, generation) = await keeper.read()
             // Overtaken while the Keychain was being asked: what it said is no longer wanted.
             guard thisLoad == loadCount else { throw CancellationError() }
             switch saved {
             case .gateway(let saved): gateway = saved
             case .nothing, .thisMac: throw GatewayProblem.NotSetUp()
-            case .signedIn(let saved): return try await makeSignedInClient(saved, plainHTTPChosen: chosen, generation: generation, for: thisLoad)
+            case .signedIn(let saved): return try await makeSignedInClient(saved, generation: generation, for: thisLoad)
             case .unreadable(let address):
                 // Still shown, so the person can see which gateway it is and disconnect from it.
                 gatewayAddress = GatewayEndpoint(address)?.label ?? address
                 throw GatewayProblem.TokenUnreadable()
+            case .locked(let address):
+                gatewayAddress = GatewayEndpoint(address)?.label ?? address
+                throw GatewayProblem.KeychainLocked()
             }
         }
         guard thisLoad == loadCount else { throw CancellationError() }
@@ -2609,7 +3061,11 @@ public final class RosterModel {
         // Where a name leads changes with the network this Mac is on. One given by hand,
         // for development, is taken as it stands.
         if given == nil {
-            guard await GatewayProbe.mayCarryToken(to: endpoint, plainHTTPChosen: plainHTTPChosen) else { throw GatewayProblem.NoLongerPrivate() }
+            switch await GatewayProbe.trust(of: endpoint) {
+            case .trusted: break
+            case .unresolved: throw GatewayError.notConnected
+            case .notPrivate: throw GatewayProblem.NoLongerPrivate()
+            }
             guard thisLoad == loadCount else { throw CancellationError() }
         }
         let client = GatewayClient(endpoint: endpoint, token: token)
@@ -2625,7 +3081,7 @@ public final class RosterModel {
 
     /// How long the watch waits before trying a dropped connection again. It grows with
     /// each try and goes back to the start once the gateway has answered.
-    private var watchWait = 3.0
+    private var watchWait = 1.0
     /// The gateway no longer takes the token, so the watch has stopped trying.
     var tokenRefused = false
     /// A reading of the roster asked for by the watch is under way (scoped to its load), and
@@ -2642,17 +3098,16 @@ public final class RosterModel {
             refreshWantedIn = thisLoad
             return
         }
-        var task: Task<Void, Never>?
-        task = Task {
+        let task = Task {
             repeat {
                 if refreshWantedIn == thisLoad { refreshWantedIn = nil }
                 async let botsDone: Bool = refreshBots()
                 async let chatsDone: Bool = refreshRegularChats()
                 _ = await (botsDone, chatsDone)
             } while refreshWantedIn == thisLoad && loadCount == thisLoad
-            if let task, refreshing?.task == task { refreshing = nil }
+            if refreshing?.load == thisLoad { refreshing = nil }
         }
-        if let task { refreshing = (thisLoad, task) }
+        refreshing = (thisLoad, task)
     }
 
     /// Hears the gateway say that some chat has changed, and reads the roster again: this is
@@ -2664,12 +3119,13 @@ public final class RosterModel {
         // A connection taken over by another: its questions can no longer be answered on it,
         // whether or not its own watch got to say so before it was replaced.
         // Bot lists heard are kept for the connection in use only: a connection let go of may
-        // have its identity taken by the next.
+        // have its identity taken by the next (Sol, round 6).
         if watchedClient !== client {
             approvalsListings = []
             approvalsListingsLost = [:]
         }
         if let previous = watchedClient, previous !== client {
+            interrupted(in: thisLoad)
             questionsLost(on: previous)
             approvalsConnectionChanged(replacedBy: client, lost: previous)
         } else {
@@ -2678,9 +3134,9 @@ public final class RosterModel {
         watchedClient = client
         isWatchedClientAlive = true
         watching?.cancel()
-        watching = Task { [weak self] in
+        watching = Task { [weak self, client] in
             // Any bot list this connection hears from here on withdraws a shown claim about
-            // every bot that it contradicts, even one confirmed in the moment it came.
+            // every bot that it contradicts, even one confirmed in the moment it came (Sol, round 4).
             await client.hearBotListings { [weak self, weak client] number, names in
                 Task { @MainActor in
                     guard let self, let client else { return }
@@ -2697,8 +3153,11 @@ public final class RosterModel {
                 // And the regular chats, once listed for this load: one asked in while the
                 // connection was away sent its question to nobody, and a chat that waits says
                 // nothing more, so no later change would bring the list to be read again.
-                if self.regularState.activeLoadCount == thisLoad, self.regularState.phase == .loaded {
-                    Task { _ = await self.refreshRegularChats() }
+                if self.regularState.activeLoadCount == thisLoad {
+                    switch self.regularState.phase {
+                    case .loaded, .failed: Task { _ = await self.refreshRegularChats() }
+                    default: break
+                    }
                 }
                 // And the group chats: what was said while the connection was away.
                 // One whose first asking about groups never settled is asked again.
@@ -2728,14 +3187,17 @@ public final class RosterModel {
             }
             // Only when the connection really went: a watch replaced by another ends here too.
             if let self, !Task.isCancelled, thisLoad == self.loadCount {
-                if self.watchedClient === client { self.isWatchedClientAlive = false }
+                if self.watchedClient === client {
+                    self.isWatchedClientAlive = false
+                    self.interrupted(in: thisLoad)
+                }
                 self.questionsLost(on: client)
                 self.approvalsConnectionChanged(lost: client)
             }
             while !Task.isCancelled {
                 guard let self, thisLoad == self.loadCount, self.client != nil, !self.tokenRefused else { return }
                 let wait = self.watchWait
-                self.watchWait = min(wait * 2, 60)
+                self.watchWait = min(wait * 2, 30)
                 try? await Task.sleep(for: .seconds(wait))
                 guard !Task.isCancelled, thisLoad == self.loadCount, self.client != nil, !self.tokenRefused else { return }
                 // In a task of its own: making the connection ends this watch for the new one.
@@ -2873,6 +3335,7 @@ public final class RosterModel {
         selectedID = bots.first?.id
         setupNotice = nil
         phase = .loaded
+        markConnectionReady(trial)
         watch(trial, in: loadCount)
         await onGatewayConnected(client: trial, load: loadCount)
         await old?.disconnect()
@@ -2882,13 +3345,15 @@ public final class RosterModel {
 
     /// The same as `setUp`, saying also whether it was the token that was refused.
     /// `taking` is as for `signIn`.
-    public func connect(address: String, token: String, plainHTTPChosen: Bool = false, taking: TakingUp? = nil) async -> SetUpFailure? {
+    public func connect(address: String, token: String, taking: TakingUp? = nil) async -> SetUpFailure? {
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return SetUpFailure(text: "Enter the gateway's token.") }
         guard let endpoint = GatewayEndpoint(address) else { return SetUpFailure(text: GatewayProblem.text(for: GatewayProblem.BadAddress())) }
         // Asked again at the moment of sending: the look that found this server was a while ago.
-        guard await GatewayProbe.mayCarryToken(to: endpoint, plainHTTPChosen: plainHTTPChosen) else {
-            return SetUpFailure(text: GatewayProblem.text(for: GatewayProblem.NoLongerPrivate()))
+        switch await GatewayProbe.trust(of: endpoint) {
+        case .trusted: break
+        case .unresolved: return SetUpFailure(text: GatewayProblem.text(for: GatewayError.notConnected))
+        case .notPrivate: return SetUpFailure(text: GatewayProblem.text(for: GatewayProblem.NoLongerPrivate()))
         }
         let trial = GatewayClient(endpoint: endpoint, token: token)
         await trial.connect()
@@ -2908,7 +3373,7 @@ public final class RosterModel {
             // A disconnect still clearing the Keychain would take this gateway's token with it.
             await clearing?.value
             if isCalledOff(taking) { return await disconnected(trial) }
-            _ = try await keeper.save(gateway, plainHTTPChosen: plainHTTPChosen, taking: taking?.generation)
+            _ = try await keeper.save(gateway, taking: taking?.generation)
         } catch let why as SavedGatewayKeeper.CalledOff {
             return await disconnected(trial, saying: why)
         } catch {
@@ -2926,6 +3391,7 @@ public final class RosterModel {
         selectedID = bots.first?.id
         setupNotice = nil
         phase = .loaded
+        markConnectionReady(trial)
         watch(trial, in: loadCount)
         await onGatewayConnected(client: trial, load: loadCount)
         await old?.disconnect()
@@ -2935,6 +3401,7 @@ public final class RosterModel {
     /// How making a bot went.
     public enum NewBot: Equatable {
         case made
+        case madeWithoutStarter(id: Bot.ID)
         /// Nothing was made.
         case failed(String)
         /// A bot of this id exists but its name and face are not saved. Trying again saves
@@ -2955,7 +3422,8 @@ public final class RosterModel {
     /// Makes a new bot and selects it. `unnamed` is a bot an earlier try made without
     /// managing to save its name and face: only the saving is done again.
     public func createBot(
-        named title: String, look: AvatarLook, finishing unnamed: String? = nil, isConfirmed: Bool = true
+        named title: String, look: AvatarLook, finishing unnamed: String? = nil, isConfirmed: Bool = true,
+        profile: BotStarter.Profile? = nil
     ) async -> NewBot {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return .failed("Give the bot a name.") }
@@ -2964,7 +3432,7 @@ public final class RosterModel {
         defer { isMakingBot = false }
         let thisLoad = loadCount
         // Hermes starts a new bot at its default mode, not the one every bot was last confirmed
-        // to have here: that one is written to it too, once it is made.
+        // to have here: that one is written to it too, once it is made (owner's ask, PR 60).
         let carry = approvalsLastEvery.map { (mode: $0, changes: approvalsChangesAsked, chats: approvalsChatChanges) }
         let client: GatewayClient
         do {
@@ -3004,6 +3472,7 @@ public final class RosterModel {
                 triesLeft -= 1
                 do {
                     try await client.createBot(id: id)
+                    guard thisLoad == loadCount else { return .failed("") }
                     approvalsStateChanged(because: "The bots on the gateway changed since this was read.")
                     if let carry { carryApprovals(carry.mode, to: id, titled: title, on: client, changes: carry.changes, chats: carry.chats) }
                     break making
@@ -3047,9 +3516,30 @@ public final class RosterModel {
 
         // A bot made earlier whose making went unconfirmed, finished now: given the mode too.
         if isFinishing, let carry { carryApprovals(carry.mode, to: id, titled: title, on: client, changes: carry.changes, chats: carry.chats) }
+        guard thisLoad == loadCount else { return .failed("") }
+        // Never replace a personality on a retry. A lost creation receipt can
+        // leave someone else's bot with the requested id. Confirmation in the
+        // existing recovery UI authorizes only the name and face.
+        var starter: BotStarter?
+        if let profile {
+            do {
+                if !isFinishing {
+                    try await client.savePersonality(description: profile.about, soul: profile.personality, forBot: id)
+                    starter = profile.starter
+                } else if let existing = bots.first(where: { $0.id == id }),
+                          existing.starter == nil || existing.starter == profile.starter,
+                          try await client.personality(of: id) == BotPersonality(description: profile.about, soul: profile.personality) {
+                    starter = profile.starter
+                }
+            } catch {
+                // The profile already exists. Finish its name and face even on
+                // an older gateway that cannot save or verify the personality.
+            }
+            guard thisLoad == loadCount else { return .failed("") }
+        }
         var unsaved = false
         do {
-            if case .gone = try await writeNotes(NotesChange(title: title, look: look), forBot: id, in: thisLoad) { unsaved = true }
+            if case .gone = try await writeNotes(NotesChange(title: title, look: look, starter: starter), forBot: id, in: thisLoad) { unsaved = true }
         } catch { unsaved = true }
         await refreshBots()
         // The gateway was left meanwhile: nothing here is this roster's to show.
@@ -3060,13 +3550,14 @@ public final class RosterModel {
             return .madeButUnnamed(id: id, "The bot was made, but setting it up couldn't be finished.")
         }
         selectedID = id
+        if !unsaved, profile != nil, starter == nil { return .madeWithoutStarter(id: id) }
         return unsaved ? .madeButUnnamed(id: id, "The bot was made, but its name and face couldn't be saved.") : .made
     }
 
     /// Writes `mode` to a bot just made, after any change of every bot's mode already under way,
     /// holding every chat's messages meanwhile. Left alone if a change of every bot's mode, or a
     /// chat `/approvals`, was asked for since, which says for itself what the bots have. A read
-    /// that has since confirmed another mode for every bot is followed instead. Ends by making a shown mode Not
+    /// that has since confirmed another mode for every bot is followed instead (SWE-2.1 on PR 60). Ends by making a shown mode Not
     /// confirmed, so it is read again rather than claimed: what was shown before is no longer known.
     private func carryApprovals(_ mode: ApprovalMode, to id: String, titled title: String, on client: GatewayClient, changes changesBefore: Int, chats chatsBefore: Int) {
         let thisLoad = loadCount
@@ -3092,7 +3583,7 @@ public final class RosterModel {
                 self.approvalsStateChanged(because: "The bots on the gateway changed since this was read.")
             } else {
                 // Kept as the change's note, so it is said whatever is being shown or read just
-                // now, until the person asks again or every bot has the mode.
+                // now, until the person asks again or every bot has the mode (GLM on PR 60).
                 let failed = "Couldn't give \(title) the same approval mode as the other bots."
                 self.approvalsLastEvery = nil
                 self.approvalsChangeNote = (mode, failed)
@@ -3272,8 +3763,8 @@ public final class RosterModel {
         }
     }
 
-    /// Puts a dot on a bot until its chat is next looked at (Mark as Unread).
-    /// How far it was read is left alone, never moved back: another device
+    /// Puts a dot on a bot until its chat is next looked at, as the reference's Mark as
+    /// Unread does. How far it was read is left alone, never moved back: another device
     /// goes by it. The mark is kept beside it, in our notes on the gateway, as the time it
     /// was made, so every device shows the dot and the first to have looked since takes it off.
     public func markAsUnread(_ bot: Bot) async -> String? {
@@ -3463,7 +3954,7 @@ public final class RosterModel {
     /// What our notes on a bot are, once a change to them is made.
     private enum Written {
         case held(JSONValue)
-        /// There is no such bot: deleted from elsewhere, or not made.
+        /// The bot or bookmark is no longer there.
         case gone
     }
 
@@ -3482,12 +3973,14 @@ public final class RosterModel {
             // A moment apart, and not the same moment on two devices.
             if attempt > 0 { try await Task.sleep(for: .milliseconds(Int.random(in: 50...150) * attempt)) }
             let client = try await client(in: thisLoad)
-            guard let held = try await client.listBots().first(where: { $0.id == id }) else { return .gone }
+            let listed = try await client.listBots()
+            guard let held = listed.first(where: { $0.id == id }),
+                  change.spaceMove == nil || held.isDefault else { return .gone }
             guard thisLoad == loadCount else { throw CancellationError() }
             var ours: [String: JSONValue] = [:]
             if case .object(let current)? = held.uiMeta["hermes-bot"] { ours = current }
             let before = ours
-            change.apply(to: &ours)
+            guard change.apply(to: &ours, bots: listed) else { return .gone }
             if ours == before { return .held(.object(ours)) }
             do {
                 try await client.saveMeta(.object(ours), forBot: id, at: held.notesRevision)
@@ -3618,11 +4111,45 @@ public final class RosterModel {
         await chats[bot.id]?.usage(for: bot)
     }
 
-    /// A bot's routines, for showing. Nil when they can't be read, which is not worth a word
-    /// on screen: the section is simply left out.
-    public func routines(of bot: Bot) async -> [Routine]? {
-        guard let client = try? await liveClient() else { return nil }
-        return try? await client.routines(of: bot.name, isMain: bot.isDefault)
+    /// A missing list is different from a successful read with no jobs.
+    public func routines(of bot: Bot, requireComplete: Bool = false) async -> [Routine]? {
+        let load = loadCount
+        guard let connection = try? await client(in: load),
+              let rows = try? await connection.routines(of: bot.name, isMain: bot.isDefault, requireComplete: requireComplete),
+              load == loadCount, !deleting.contains(bot.id) else { return nil }
+        // Names can contain commands or context references. Use them only
+        // for the local label, never in the request sent to the bot.
+        routineTitles[bot.id] = Dictionary(uniqueKeysWithValues: rows.compactMap {
+            $0.profile == bot.id ? ($0.id, $0.shownName) : nil
+        })
+        return rows
+    }
+
+    public private(set) var routineTitles: [Bot.ID: [Routine.ID: String]] = [:]
+    public private(set) var changingRoutines: Set<Bot.ID> = []
+    /// Also refresh a chat beside an open pane, even if a quick change began
+    /// and finished between two frames.
+    private var routineRevisions: [Bot.ID: Int] = [:]
+
+    public func routineRevision(for id: Bot.ID) -> Int { routineRevisions[id, default: 0] }
+
+    /// Keep a second pane from submitting another change before this one settles.
+    public func toggleRoutine(_ routine: Routine, of bot: Bot, in load: Int) async -> Bool {
+        guard load == loadCount, routine.profile == bot.id, routine.canChange,
+              bots.contains(where: { $0.id == bot.id }), !deleting.contains(bot.id),
+              changingRoutines.insert(bot.id).inserted else { return false }
+        defer {
+            if load == loadCount {
+                changingRoutines.remove(bot.id)
+                routineRevisions[bot.id, default: 0] += 1
+            }
+        }
+        do {
+            let connection = try await client(in: load)
+            guard load == loadCount, !deleting.contains(bot.id), bots.contains(where: { $0.id == bot.id }) else { return false }
+            try await connection.setRoutine(routine, enabled: !routine.isEnabled, of: bot.name)
+            return load == loadCount
+        } catch { return false }
     }
 
     /// The gateway turned out not to keep what this app notes about a bot, so its name and
@@ -3729,19 +4256,14 @@ public final class RosterModel {
     func noteProviderStatus(client: GatewayClient, load: Int) async {
         guard load == loadCount, !providerAskedThisRun, !providerSkippedThisRun, self.client === client else { return }
         providerAskedThisRun = true
-        do {
-            let configured = try await client.providerIsConfigured()
-            guard self.client === client else { return }
+        let configured = try? await client.providerIsConfigured()
+        guard self.client === client, load == loadCount else { return }
+        if let configured {
             providerWasConfigured = configured
             canAddProvider = true
-            needsProvider = !configured
-            settleProviderQuestion()
-        } catch {
-            if self.client === client {
-                needsProvider = false
-                settleProviderQuestion()
-            }
         }
+        needsProvider = configured == false && !providerSkippedThisRun
+        settleProviderQuestion()
     }
 
     /// The "Skip for now" link: nothing is connected, and this gateway is not asked again in this run.
@@ -4222,6 +4744,7 @@ public final class RosterModel {
         readSaves[bot.id] = nil
         readThrough[bot.id] = nil
         shownThrough[bot.id] = nil
+        shownMarks[bot.id] = nil
         pinning[bot.id] = nil
         marking[bot.id] = nil
         readAsked[bot.id] = nil
@@ -4242,6 +4765,11 @@ public final class RosterModel {
     /// Forgets the saved gateway and goes back to setting one up. The app stops using the
     /// gateway even if the Keychain will not give the token up, and then says so.
     public func signOut() async {
+        if let scope = await gatewayCacheScope() {
+            onSignOutCacheScope?(scope)
+        }
+        macLink.reset(forget: true)
+        if let file = deviceConnections?.file { try? FileManager.default.removeItem(at: file) }
         store.setLeftSynced(true)
         let old = forgetConnection()
         resetRegularChatsForSignOut()
@@ -4266,7 +4794,20 @@ public final class RosterModel {
     /// awaited: nothing begun for it may go on to reach the next one. Returns the old
     /// connection for the caller to close.
     private func forgetConnection() -> GatewayClient? {
+        #if os(iOS)
+        revokeSharing?()
+        #endif
+        resetInterruption()
+        retryableLaunch = false
+        retrying = false
+        macLink.reset()
+        resumablePhoneTurns.removeAll()
+        deviceConnections?.deactivate()
+        deviceConnections = nil
         loadCount += 1
+        changingRoutines.removeAll()
+        routineRevisions.removeAll()
+        routineTitles.removeAll()
         for chat in chats.values { chat.abandon() }
         let old = client
         client = nil
@@ -4280,6 +4821,10 @@ public final class RosterModel {
         isTakingSynced = false
         refusedSecrets = [:]
         letBackInAt = nil
+        failingOver?.cancel()
+        failingOver = nil
+        failoverAt = nil
+        consecutiveUnauthorized = 0
         // A provider sign-in still waiting ends on the gateway it began on, since nothing here
         // will take it up now. One whose approval is under way was already given in the
         // browser, so there is nothing to end (its model is not saved here, the load moving on).
@@ -4380,6 +4925,7 @@ public final class RosterModel {
         mainNotesSaving?.cancel()
         mainNotesSaving = nil
         mainNotesRefused = false
+        spaceOrderRefused = false
         readThrough = [:]
         pinning = [:]
         marking = [:]
@@ -4388,9 +4934,10 @@ public final class RosterModel {
         unclearable = [:]
         unread = []
         cannotKeepRead = false
-        watchWait = 3
+        watchWait = 1
         tokenRefused = false
         shownThrough = [:]
+        shownMarks = [:]
         connecting = nil
         saving = [:]
         // Bots are known by name only within a gateway: another gateway's are other bots.
@@ -4415,14 +4962,16 @@ enum GatewayProblem {
     /// The address is reached over plain http and now leads out onto the internet.
     struct NoLongerPrivate: Error {}
     struct TokenUnreadable: Error {}
+    struct KeychainLocked: Error {}
 
     static func text(for error: any Error) -> String {
         switch error {
         case is NotSetUp: "No gateway is set up."
-        case is NoLongerPrivate: "This server's address leads out onto the internet from this network, and it isn't encrypted, so the token wasn't sent. Connect from your own network, or set it up again with https:// (or http:// to allow it)."
+        case is NoLongerPrivate: GatewayClient.notPrivate
         case is ThisMacNotRunning: "Hermes isn't running on this Mac. Start it and try again."
         case is BadAddress: "That doesn't look like a gateway address. It should be like nas.local:9119."
         case is TokenUnreadable: "The token for this gateway couldn't be read from the Keychain. Disconnect in Settings and connect again."
+        case is KeychainLocked: "Unlock your device to connect to Hermes."
         case GatewayError.unauthorized(gatewayUsesSignIn: true):
             "The gateway refused the token. It may want you to sign in with a username and password: disconnect in Settings and connect again."
         case GatewayError.unauthorized: "The gateway refused the token."
@@ -4455,10 +5004,9 @@ actor SavedGatewayKeeper {
         self.synced = synced
     }
 
-    /// What is saved, whether plain http was chosen for it, and the count of changes, all
-    /// as they stand at one moment.
-    func read() -> (GatewayStore.Saved, plainHTTPChosen: Bool, generation: Int) {
-        (store.read(), store.plainHTTPChosen, generation)
+    /// What is saved and the count of changes, as they stand at one moment.
+    func read() -> (GatewayStore.Saved, generation: Int) {
+        (store.read(), generation)
     }
 
     /// Why a gateway from iCloud is not saved after all.
@@ -4466,19 +5014,19 @@ actor SavedGatewayKeeper {
 
     /// `taking` says that what opens it came from iCloud, and is the count of changes that
     /// stood as it began to be taken up: one left or removed meanwhile is not saved.
-    func save(_ gateway: SavedGateway, plainHTTPChosen: Bool, taking: Int? = nil) throws -> Int {
+    func save(_ gateway: SavedGateway, taking: Int? = nil) throws -> Int {
         if let taking { try check(gateway.address, for: taking) }
-        try store.save(gateway, plainHTTPChosen: plainHTTPChosen)
+        try store.save(gateway)
         generation += 1
-        share(gateway.address, way: .token, secret: gateway.token, plainHTTPChosen: plainHTTPChosen, isTaken: taking != nil)
+        share(gateway.address, way: .token, secret: gateway.token, isTaken: taking != nil)
         return generation
     }
 
-    func save(_ signIn: SavedSignIn, password: String, plainHTTPChosen: Bool, taking: Int? = nil) throws -> Int {
+    func save(_ signIn: SavedSignIn, password: String, taking: Int? = nil) throws -> Int {
         if let taking { try check(signIn.address, for: taking) }
-        try store.save(signIn, plainHTTPChosen: plainHTTPChosen)
+        try store.save(signIn)
         generation += 1
-        share(signIn.address, way: .password(username: signIn.username), secret: password, plainHTTPChosen: plainHTTPChosen, isTaken: taking != nil)
+        share(signIn.address, way: .password(username: signIn.username), secret: password, isTaken: taking != nil)
         return generation
     }
 
@@ -4501,7 +5049,7 @@ actor SavedGatewayKeeper {
 
     /// Connected to: kept for the person's other devices, with what opens it. Where that
     /// cannot be done the device goes on as it would without.
-    private func share(_ address: String, way: SyncedGateway.Way, secret: String, plainHTTPChosen: Bool, isTaken: Bool) {
+    private func share(_ address: String, way: SyncedGateway.Way, secret: String, isTaken: Bool) {
         // One only this device can reach is of no use to another.
         guard let synced, synced.takes(address) else { return }
         let there = synced.all().first { $0.address == address }
@@ -4517,7 +5065,7 @@ actor SavedGatewayKeeper {
             try? synced.keep(there)
             return
         }
-        put(SyncedGateway(address: address, name: store.nickname, plainHTTPChosen: plainHTTPChosen, way: way, secret: secret), there: there)
+        put(SyncedGateway(address: address, name: store.nickname, way: way, secret: secret), there: there)
     }
 
     /// Puts the saved gateway in iCloud, once, if it was saved before the app could: what
@@ -4525,14 +5073,14 @@ actor SavedGatewayKeeper {
     func shareSaved() {
         guard let synced, let address = store.address, store.sharedAddress != address, synced.takes(address) else { return }
         let there = synced.all().first { $0.address == address }
-        var gateway = there ?? SyncedGateway(address: address, name: store.nickname, plainHTTPChosen: store.plainHTTPChosen, way: .token)
+        var gateway = there ?? SyncedGateway(address: address, name: store.nickname, way: .token)
         switch store.read() {
         case .gateway(let saved):
             if there?.secret == nil, gateway.way == .token { gateway.secret = saved.token }
         case .signedIn(let saved):
             // The password was not kept, so it is not there to give.
             if there == nil { gateway.way = .password(username: saved.username) }
-        case .nothing, .unreadable, .thisMac: return
+        case .nothing, .unreadable, .locked, .thisMac: return
         }
         put(gateway, there: there)
     }
@@ -4578,10 +5126,48 @@ actor SavedGatewayKeeper {
     func replace(with new: GatewayStore.Saved, for generation: Int) throws -> Bool {
         guard generation == self.generation else { return false }
         switch new {
-        case .gateway(let gateway): try store.save(gateway, plainHTTPChosen: store.plainHTTPChosen)
-        case .signedIn(let signIn): try store.save(signIn, plainHTTPChosen: store.plainHTTPChosen)
-        case .nothing, .unreadable, .thisMac: return false
+        case .gateway(let gateway): try store.save(gateway)
+        case .signedIn(let signIn): try store.save(signIn)
+        case .nothing, .unreadable, .locked, .thisMac: return false
         }
+        self.generation += 1
+        return true
+    }
+
+    /// Switches the saved gateway to another address of the same Hermes install (e.g. LAN ↔ Tailscale),
+    /// preserving the person's nickname, pending nickname removal, synced status, and any concurrently
+    /// renewed refresh token.
+    func switchAddress(to new: GatewayStore.Saved, for generation: Int) throws -> Bool {
+        guard generation == self.generation else { return false }
+        let nickname = store.nickname
+        let standing = store.nicknameStanding
+        let wasSynced = store.sharedAddress == store.address
+        let newAddress: String
+        switch new {
+        case .gateway(let gateway):
+            try store.save(gateway)
+            newAddress = gateway.address
+        case .signedIn(let signIn):
+            let latest: SavedSignIn
+            if case .signedIn(let current) = store.read() {
+                latest = SavedSignIn(
+                    address: signIn.address,
+                    provider: current.provider,
+                    username: current.username,
+                    refreshToken: current.refreshToken
+                )
+            } else {
+                latest = signIn
+            }
+            try store.save(latest)
+            newAddress = latest.address
+        case .nothing, .unreadable, .locked, .thisMac:
+            return false
+        }
+        if nickname != nil || standing == .asked {
+            store.setNickname(nickname, standing: standing)
+        }
+        if wasSynced { store.setSharedAddress(newAddress) }
         self.generation += 1
         return true
     }
@@ -4591,13 +5177,12 @@ actor SavedGatewayKeeper {
     @discardableResult
     func keep(_ signIn: SavedSignIn, for generation: Int) throws -> Bool {
         guard generation == self.generation else { return false }
-        try store.save(signIn, plainHTTPChosen: store.plainHTTPChosen)
+        try store.save(signIn)
         return true
     }
 
     struct ThisMacSave {
         let previous: GatewayStore.Saved
-        let plainHTTPChosen: Bool
         let nickname: String?
         let nicknameStanding: GatewayStore.NicknameStanding
         let generation: Int
@@ -4606,12 +5191,11 @@ actor SavedGatewayKeeper {
     @discardableResult
     func saveThisMac() throws -> ThisMacSave {
         let previous = store.read()
-        let plainHTTPChosen = store.plainHTTPChosen
         let nickname = store.nickname
         let standing = store.nicknameStanding
         try store.saveThisMac()
         generation += 1
-        return ThisMacSave(previous: previous, plainHTTPChosen: plainHTTPChosen, nickname: nickname, nicknameStanding: standing, generation: generation)
+        return ThisMacSave(previous: previous, nickname: nickname, nicknameStanding: standing, generation: generation)
     }
 
     @discardableResult
@@ -4622,7 +5206,7 @@ actor SavedGatewayKeeper {
             return true
         case .gateway(let gateway):
             do {
-                try store.save(gateway, plainHTTPChosen: save.plainHTTPChosen)
+                try store.save(gateway)
                 store.setNickname(save.nickname, standing: save.nicknameStanding)
                 generation += 1
                 return true
@@ -4633,7 +5217,7 @@ actor SavedGatewayKeeper {
             }
         case .signedIn(let signIn):
             do {
-                try store.save(signIn, plainHTTPChosen: save.plainHTTPChosen)
+                try store.save(signIn)
                 store.setNickname(save.nickname, standing: save.nicknameStanding)
                 generation += 1
                 return true
@@ -4646,6 +5230,8 @@ actor SavedGatewayKeeper {
             store.forgetThisMac()
             generation += 1
             return true
+        case .locked:
+            return false
         }
     }
 
