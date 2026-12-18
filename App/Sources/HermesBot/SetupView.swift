@@ -37,6 +37,7 @@ struct SetupView: View {
     /// Servers this screen connected to by itself and did not get into, so it does not go on
     /// trying.
     @State private var triedUnasked: Set<String> = []
+    @State private var diagnosticsSnapshot: DiagnosticsSnapshot?
     @FocusState private var focus: Field?
     @Environment(\.colorScheme) private var scheme
 
@@ -184,10 +185,32 @@ struct SetupView: View {
             .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
             .padding(.top, 14)
             .accessibilityElement(children: .combine)
+
+            if notice != nil || roster.setupNotice != nil || isInstallFailed {
+                HStack {
+                    Button(TelemetryCopy.shareDiagnosticsTitle) {
+                        diagnosticsSnapshot = TelemetryModel.shared.makeDiagnosticsSnapshot()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.unread)
+                    Spacer()
+                }
+                .padding(.top, 4)
+            }
         }
         .frame(width: 340)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.canvas)
+        .sheet(item: $diagnosticsSnapshot) { snapshot in
+            DiagnosticsSheet(snapshot: snapshot) { diagnosticsSnapshot = nil }
+        }
+        .onChange(of: isInstallFailed) { _, failed in
+            if failed {
+                Telemetry.shared.record(.setupCompleted(method: .install, outcome: .installFailed))
+                DiagnosticLog.shared.record(.setup, "mac install failed")
+            }
+        }
         .onAppear {
             settle()
             if let asked = roster.signInAsked {
@@ -313,6 +336,11 @@ struct SetupView: View {
 
     private var isInstalling: Bool {
         if case .running = roster.installState { return true }
+        return false
+    }
+
+    private var isInstallFailed: Bool {
+        if case .failed = roster.installState { return true }
         return false
     }
 
@@ -800,17 +828,40 @@ struct SetupView: View {
                 }
                 if case .synced(let server) = offer.kind {
                     switch await roster.connect(toSynced: server) {
-                    case .connected: break
-                    case .asks(let found, let username, let said): askSignIn(found, username: username, notice: said)
-                    case .failed(let why): notice = Notice(text: why)
+                    case .connected:
+                        let ver = await roster.currentGatewayVersionBucket()
+                        Telemetry.shared.record(.setupCompleted(method: .icloud, outcome: .success, gatewayVersion: ver))
+                        DiagnosticLog.shared.record(.setup, "icloud connect ok")
+                    case .asks(let found, let username, let said):
+                        DiagnosticLog.shared.record(.setup, "icloud asks sign-in")
+                        askSignIn(found, username: username, notice: said)
+                    case .failed(let why):
+                        Telemetry.shared.record(.setupCompleted(method: .icloud, outcome: .unreachable))
+                        DiagnosticLog.shared.record(.setup, "icloud connect failed")
+                        notice = Notice(text: why)
                     }
                     return
                 }
                 guard case .saved(let saved) = offer.kind else {
-                    if let failure = await roster.connectToThisMac() { notice = Notice(text: failure.text) }
+                    if let failure = await roster.connectToThisMac() {
+                        Telemetry.shared.record(.setupCompleted(method: .local, outcome: failure.tokenRefused ? .authFailed : .unreachable))
+                        DiagnosticLog.shared.record(.setup, "local mac connect failed")
+                        notice = Notice(text: failure.text)
+                    } else {
+                        let ver = await roster.currentGatewayVersionBucket()
+                        Telemetry.shared.record(.setupCompleted(method: .local, outcome: .success, gatewayVersion: ver))
+                        DiagnosticLog.shared.record(.setup, "local mac connect ok")
+                    }
                     return
                 }
-                guard let failure = await roster.connect(address: saved.address, token: saved.token) else { return }
+                guard let failure = await roster.connect(address: saved.address, token: saved.token) else {
+                    let ver = await roster.currentGatewayVersionBucket()
+                    Telemetry.shared.record(.setupCompleted(method: .local, outcome: .success, gatewayVersion: ver))
+                    DiagnosticLog.shared.record(.setup, "saved connect ok")
+                    return
+                }
+                Telemetry.shared.record(.setupCompleted(method: .local, outcome: failure.tokenRefused ? .authFailed : .unreachable))
+                DiagnosticLog.shared.record(.setup, "saved connect failed")
                 // The token Hermes's app holds is out of date. The address still stands,
                 // so a new token is asked for at exactly that address.
                 // No other port or scheme is tried: a server answering somewhere else is not
@@ -835,6 +886,8 @@ struct SetupView: View {
                 await look(at: address)
             case .password(let found):
                 if let failure = await roster.signIn(to: found, username: username, password: password) {
+                    Telemetry.shared.record(.setupCompleted(method: .manualPassword, outcome: failure.tokenRefused ? .authFailed : .unreachable))
+                    DiagnosticLog.shared.record(.setup, "password sign-in failed")
                     notice = Notice(text: failure.text)
                     // Typed again, not corrected: what was there is not shown to be fixed.
                     if failure.tokenRefused {
@@ -846,11 +899,20 @@ struct SetupView: View {
                         }
                     }
                 } else {
+                    let ver = await roster.currentGatewayVersionBucket()
+                    Telemetry.shared.record(.setupCompleted(method: .manualPassword, outcome: .success, gatewayVersion: ver))
+                    DiagnosticLog.shared.record(.setup, "password sign-in ok")
                     password = ""
                 }
             case .token(let found):
                 if let failure = await roster.connect(address: found.endpoint.baseURL.absoluteString, token: token) {
+                    Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: failure.tokenRefused ? .authFailed : .unreachable))
+                    DiagnosticLog.shared.record(.setup, "token connect failed")
                     notice = Notice(text: failure.tokenRefused ? "That token wasn't accepted. Check it and try again." : failure.text)
+                } else {
+                    let ver = await roster.currentGatewayVersionBucket()
+                    Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .success, gatewayVersion: ver))
+                    DiagnosticLog.shared.record(.setup, "token connect ok")
                 }
             case .install, .unsupported:
                 break
@@ -864,10 +926,14 @@ struct SetupView: View {
         if case .found = probe {} else { returnToAddress() }
         switch probe {
         case .badAddress:
+            Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unreachable))
+            DiagnosticLog.shared.record(.setup, "probe bad address")
             notice = Notice(text: "That doesn't look like a server address. Try something like nas.local or 192.168.1.20.")
         case .unreachable(let tried):
+            Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unreachable))
+            DiagnosticLog.shared.record(.setup, "probe unreachable")
             let namedPort = GatewayEndpoint(typed)?.baseURL.port != nil
-            var checks = [
+            let checks = [
                 "Is Hermes running on that computer?",
                 "Is this Mac on the same network or Tailscale?",
                 namedPort ? "Is the port right? Hermes's usual one is \(GatewayProbe.usualPort)."
@@ -875,6 +941,8 @@ struct SetupView: View {
             ]
             notice = Notice(text: "Nothing answered at \(tried.map(\.label).formatted(.list(type: .or))).", checks: checks)
         case .notHermes(let endpoint, let tried):
+            Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unsupported))
+            DiagnosticLog.shared.record(.setup, "probe not hermes")
             let host = endpoint.baseURL.host() ?? endpoint.label
             let triedUsual = tried.contains { $0.baseURL.port == GatewayProbe.usualPort }
             notice = Notice(text: triedUsual
@@ -888,8 +956,12 @@ struct SetupView: View {
             // in is not asked for one.
             if found.passwordProvider != nil {
                 go(to: .password(found))
+            } else if found.takesToken == false {
+                Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unsupported))
+                DiagnosticLog.shared.record(.setup, "probe unsupported auth")
+                go(to: .unsupported(found))
             } else {
-                go(to: found.takesToken == false ? .unsupported(found) : .token(found))
+                go(to: .token(found))
             }
         }
     }

@@ -221,7 +221,11 @@ public final class PushModel {
             let install = try await client.install()
             let gateway = install ?? address
             try await goesOn(begun, since: load, install: install)
-            guard !isDenied else { return finish() }
+            guard !isDenied else {
+                Telemetry.shared.record(.pushPaired(outcome: .denied))
+                DiagnosticLog.shared.record(.push, "permission denied")
+                return finish()
+            }
             let (found, isOutdated) = try await lookAtPlugin(on: client, plugin)
             var pairing = found?.pairing
             try await goesOn(begun, since: load, install: install)
@@ -237,7 +241,11 @@ public final class PushModel {
             let isAllowed = await phone.askPermission()
             await refreshPermission()
             try await goesOn(begun, since: load, install: install)
-            guard isAllowed else { return finish() }
+            guard isAllowed else {
+                Telemetry.shared.record(.pushPaired(outcome: .denied))
+                DiagnosticLog.shared.record(.push, "permission refused")
+                return finish()
+            }
             if isOutdated || isUnfinished || pairing == nil {
                 var installed: PluginInstalled?
                 var isStillOutdated = false
@@ -289,6 +297,8 @@ public final class PushModel {
             checkedLoad = roster.loadCount
             owedOn = nil
             saidOwedOn = nil
+            Telemetry.shared.record(.pushPaired(outcome: .ok))
+            DiagnosticLog.shared.record(.push, "paired ok")
             finish()
         } catch {
             // Turned off, or the gateway left, meanwhile: whoever did that has seen to it.
@@ -296,14 +306,33 @@ public final class PushModel {
             finish()
             switch error {
             case is Stopped, is CancellationError: break
-            case GatewayError.unsupported, GatewayError.unauthorized: problem = .notPossible
+            case GatewayError.unsupported, GatewayError.unauthorized:
+                problem = .notPossible
+                Telemetry.shared.record(.pushPaired(outcome: .error))
+                DiagnosticLog.shared.record(.push, "pair error: unsupported/unauthorized")
             // It may not.
-            case GatewayError.rejected(code: 403, _): problem = .notPossible
-            case is NoRelay: problem = .noRelay
-            case is NewerOutOfSight: problem = .notPossible
-            case is CannotSee: problem = .notInstalled
-            case PushRelay.Failure.refused: problem = .refused
-            default: problem = failure
+            case GatewayError.rejected(code: 403, _):
+                problem = .notPossible
+                Telemetry.shared.record(.pushPaired(outcome: .error))
+                DiagnosticLog.shared.record(.push, "pair error: 403")
+            case is NoRelay:
+                problem = .noRelay
+                Telemetry.shared.record(.pushPaired(outcome: .error))
+                DiagnosticLog.shared.record(.push, "pair error: no relay")
+            case is NewerOutOfSight:
+                problem = .notPossible
+                Telemetry.shared.record(.pushPaired(outcome: .error))
+            case is CannotSee:
+                problem = .notInstalled
+                Telemetry.shared.record(.pushPaired(outcome: .error))
+            case PushRelay.Failure.refused:
+                problem = .refused
+                Telemetry.shared.record(.pushPaired(outcome: .error))
+                DiagnosticLog.shared.record(.push, "pair error: relay refused")
+            default:
+                problem = failure
+                Telemetry.shared.record(.pushPaired(outcome: .error))
+                DiagnosticLog.shared.record(.push, "pair error: \(failure)")
             }
         }
         noteWhatWaits()

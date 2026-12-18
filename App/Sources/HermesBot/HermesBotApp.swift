@@ -95,6 +95,10 @@ struct HermesBotApp: App {
                             if wanted == "provider" { roster.addProvider() }
                         }
                         .task {
+                            TelemetryModel.shared.configure(
+                                platform: .macos,
+                                syncedPreference: SyncedKeychain.forPreferences()
+                            )
                             // A bot's name in a message leads to its chat.
                             FlowingText.opens = { link in
                                 guard let id = Mentions.bot(of: link) else { return false }
@@ -358,8 +362,13 @@ struct MainWindow: View {
                 }
                 .environment(\.openSpaces, OpenSpaces(panel: $panel))
                 .animation(.easeOut(duration: 0.15), value: panel)
-                .onChange(of: panel) { _, now in
+                .onChange(of: panel) { was, now in
                     if now != nil { reactionPicker = nil }
+                    if case .spaces(let initial, _) = now, was?.isSpaces != true {
+                        Telemetry.shared.record(.spacesOpened(source: initial == nil ? .sidebar : .card))
+                    } else if was?.isSpaces == true, now?.isSpaces != true {
+                        Telemetry.shared.record(.spacesClosed)
+                    }
                     switch now {
                     case .search:
                         searchOpens += 1
@@ -390,9 +399,21 @@ struct MainWindow: View {
                 }
                 // A chat is read when it is showing and the app is in front, not behind another.
                 // A window closed or in the Dock is not being looked at either.
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in look() }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in look() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    look()
+                    TelemetryModel.shared.appBecameActive()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                    look()
+                    TelemetryModel.shared.flush()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    TelemetryModel.shared.flush()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in look() }
+                .onChange(of: roster.phase == .loaded && !roster.setupCoversWindow && !roster.isSettlingIn && panel == nil, initial: true) { _, ready in
+                    TelemetryModel.shared.considerPrompt(isReady: ready)
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in look() }
                 .onChange(of: panel == nil && !roster.setupCoversWindow, initial: true) {
                     modeSwitchGate.canMove = panel == nil && !roster.setupCoversWindow

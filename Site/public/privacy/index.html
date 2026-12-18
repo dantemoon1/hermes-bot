@@ -18,8 +18,8 @@
   </header>
   <main class="wrap policy">
     <h1>Privacy in Hermie</h1>
-    <p>Updated <time datetime="2026-12-17">December 17, 2026</time></p>
-    <p>Hermie has no user accounts, no chat server, no analytics, and no tracking. We do not collect or sell your personal data.</p>
+    <p>Updated <time datetime="2026-12-18">December 18, 2026</time></p>
+    <p>Hermie has no user accounts, no chat server, no tracking, and no analytics by default. We do not collect or sell your personal data.</p>
 
     <h2>Your chats and gateway</h2>
     <p>Messages, attachments, Spaces, and bot settings go directly between your device and the Hermes gateway you run. Your Hermes setup determines which model providers and tools receive them. The offline <strong>Try Hermie</strong> sample runs strictly on your device and sends nothing.</p>
@@ -31,6 +31,11 @@
     <h2>Optional push notifications</h2>
     <p>If you turn on notifications, the plugin on your Hermes host encrypts each notification before sending it through Hermie’s relay to Apple. Neither the relay nor Apple can read message previews, and action updates (such as orders or bookings) use generic lock-screen labels.</p>
     <p>The relay stores only your Apple push token, app ID, and push environment under a SHA-256 hash of your host’s installation key, plus short-lived deduplication IDs (10 minutes) and temporary Live Activity status/timing (up to 8 hours). IP addresses are used only for rate limiting. Turning off notifications or disconnecting unregisters your device.</p>
+
+    <h2>Optional anonymous usage data and diagnostics</h2>
+    <p>Anonymous telemetry is off by default—nothing is recorded, queued, or sent until you explicitly opt in. Hermie asks once, and your opt-in/opt-out preference syncs across your Apple devices via iCloud Keychain when enabled (otherwise it stays on that device). You can change it anytime in <strong>Settings → About → Privacy</strong>.</p>
+    <p>When turned on, Hermie sends only strict category counts and error codes—which features are used, setup method and outcome, coarse gateway version (<code>major.minor</code>), app version, platform, major OS version, and WebSocket or turn error codes—grouped into UTC hour buckets under a random, resettable local ID stored in a backup-excluded app file (never in Keychain, iCloud, or gateway metadata, and unlinked to your gateway or account). We never collect chats, prompts, logs, bot names, URLs, server addresses, credentials, Apple Health data, or your gateway installation ID. Turning telemetry off deletes the local ID immediately, cancels pending sends, and stops future sends. Events are sent to Hermie’s own Cloudflare Worker (IP addresses are used only for rate limiting and never logged or stored), stored with hour-bucketed timestamps, and pruned after 90 days (with automated Cloudflare D1 backups expiring on Cloudflare’s retention schedule).</p>
+    <p>You can also use <strong>Share Diagnostics…</strong> in Settings or setup errors to inspect the last 200 app and gateway state transitions—automatically scrubbed of URLs, IP addresses, hostnames, tokens, emails, and paths—before deciding whether to copy (local device clipboard only on iPhone/iPad) or share them. Diagnostics are never uploaded automatically. Crash reports on TestFlight and App Store builds use Apple’s built-in crash reporting.</p>
 
     <h2>Updates and contact</h2>
     <p>The Mac app checks GitHub for updates (you can turn this off in Settings). Questions can be posted in the <a href="https://github.com/dantemoon1/hermes-bot/issues">public issue tracker</a>. Please leave out private data, server addresses, and tokens.</p>

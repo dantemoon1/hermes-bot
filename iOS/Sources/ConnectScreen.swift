@@ -40,6 +40,7 @@ struct ConnectScreen: View {
     @State private var guide: ConnectionGuide.Page?
     @State private var scanAfterGuide = false
     @State private var tryingHermie = false
+    @State private var diagnosticsSnapshot: DiagnosticsSnapshot?
     /// The name the Mac had for the gateway, given to it here once connected.
     @State private var nameOnceConnected: String?
     @FocusState private var focus: Field?
@@ -131,6 +132,11 @@ struct ConnectScreen: View {
                             } else if let left = roster.setupNotice {
                                 Text(left)
                             }
+                            Button(TelemetryCopy.shareDiagnosticsTitle) {
+                                diagnosticsSnapshot = TelemetryModel.shared.makeDiagnosticsSnapshot()
+                            }
+                            .foregroundStyle(theme.unread)
+                            .disabled(isBusy)
                         }
                         .font(.subheadline)
                         .foregroundStyle(theme.secondaryText)
@@ -255,6 +261,7 @@ struct ConnectScreen: View {
             } : nil)
         }
         .sheet(isPresented: $isScanning) { PairingScanner { paired($0) } }
+        .sheet(item: $diagnosticsSnapshot) { snapshot in DiagnosticsSheet(snapshot: snapshot) }
         .task(id: copied) {
             guard copied > 0 else { return }
             showsCopied = true
@@ -770,6 +777,8 @@ struct ConnectScreen: View {
                         return
                     }
                     guard case .found(let found) = response else {
+                        Telemetry.shared.record(.setupCompleted(method: .nearby, outcome: .unreachable))
+                        DiagnosticLog.shared.record(.setup, "nearby probe unreachable")
                         notice = Notice(text: "Hermes didn’t answer at \(endpoint.label).", offersHelp: true)
                         return
                     }
@@ -783,9 +792,17 @@ struct ConnectScreen: View {
                 guard let offer = roster.syncedOffers.first(where: { $0.id == chosen }) else { return }
                 roster.inviteDeviceSources = false
                 switch await roster.connect(toSynced: offer.gateway) {
-                case .connected: break
-                case .asks(let found, let username, let said): askSignIn(found, username: username, notice: said)
-                case .failed(let why): notice = Notice(text: why, offersHelp: true)
+                case .connected:
+                    let ver = await roster.currentGatewayVersionBucket()
+                    Telemetry.shared.record(.setupCompleted(method: .icloud, outcome: .success, gatewayVersion: ver))
+                    DiagnosticLog.shared.record(.setup, "icloud connect ok")
+                case .asks(let found, let username, let said):
+                    DiagnosticLog.shared.record(.setup, "icloud asks sign-in")
+                    askSignIn(found, username: username, notice: said)
+                case .failed(let why):
+                    Telemetry.shared.record(.setupCompleted(method: .icloud, outcome: .unreachable))
+                    DiagnosticLog.shared.record(.setup, "icloud connect failed")
+                    notice = Notice(text: why, offersHelp: true)
                 }
             case .address:
                 await look(at: address)
@@ -793,10 +810,15 @@ struct ConnectScreen: View {
                 roster.inviteDeviceSources = !isSigningInAgain
                 if let failure = await roster.signIn(to: found, username: username, password: password) {
                     roster.inviteDeviceSources = false
+                    Telemetry.shared.record(.setupCompleted(method: .manualPassword, outcome: failure.tokenRefused ? .authFailed : .unreachable))
+                    DiagnosticLog.shared.record(.setup, "password sign-in failed")
                     notice = Notice(text: failure.text)
                     // Typed again, not corrected.
                     if failure.tokenRefused { password = "" }
                 } else {
+                    let ver = await roster.currentGatewayVersionBucket()
+                    Telemetry.shared.record(.setupCompleted(method: .manualPassword, outcome: .success, gatewayVersion: ver))
+                    DiagnosticLog.shared.record(.setup, "password sign-in ok")
                     password = ""
                     if let name = nameOnceConnected { roster.nameGateway(ifUnnamed: name) }
                 }
@@ -804,7 +826,13 @@ struct ConnectScreen: View {
                 roster.inviteDeviceSources = !isSigningInAgain
                 if let failure = await roster.connect(address: found.endpoint.baseURL.absoluteString, token: token) {
                     roster.inviteDeviceSources = false
+                    Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: failure.tokenRefused ? .authFailed : .unreachable))
+                    DiagnosticLog.shared.record(.setup, "token connect failed")
                     notice = Notice(text: failure.tokenRefused ? "That token wasn't accepted. Check it and try again." : failure.text)
+                } else {
+                    let ver = await roster.currentGatewayVersionBucket()
+                    Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .success, gatewayVersion: ver))
+                    DiagnosticLog.shared.record(.setup, "token connect ok")
                 }
             case .unsupported:
                 break
@@ -832,9 +860,16 @@ struct ConnectScreen: View {
                 roster.inviteDeviceSources = !isSigningInAgain
                 if let failure = await roster.connect(address: code.address, token: token) {
                     roster.inviteDeviceSources = false
+                    Telemetry.shared.record(.setupCompleted(method: .qr, outcome: failure.tokenRefused ? .authFailed : .unreachable))
+                    DiagnosticLog.shared.record(.setup, "qr connect failed")
                     notice = Notice(text: "Couldn't connect to \(endpoint.label). \(failure.text)", offersHelp: !failure.tokenRefused)
-                } else if let name = code.name {
-                    roster.nameGateway(ifUnnamed: name)
+                } else {
+                    let ver = await roster.currentGatewayVersionBucket()
+                    Telemetry.shared.record(.setupCompleted(method: .qr, outcome: .success, gatewayVersion: ver))
+                    DiagnosticLog.shared.record(.setup, "qr connect ok")
+                    if let name = code.name {
+                        roster.nameGateway(ifUnnamed: name)
+                    }
                 }
             case .password(let name):
                 guard case .found(let found) = await GatewayProbe.look(atExactly: endpoint) else {
@@ -874,11 +909,17 @@ struct ConnectScreen: View {
         }
         switch await GatewayProbe.look(at: typed) {
         case .badAddress:
+            Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unreachable))
+            DiagnosticLog.shared.record(.setup, "probe bad address")
             notice = Notice(text: "That doesn't look like a server address. Try something like nas.local or 192.168.1.20.")
         case .unreachable:
+            Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unreachable))
+            DiagnosticLog.shared.record(.setup, "probe unreachable")
             focus = nil
             notice = Notice(text: "Hermes didn’t answer. Check the address and make sure the computer is awake.", offersHelp: true)
         case .notHermes(let endpoint, _):
+            Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unsupported))
+            DiagnosticLog.shared.record(.setup, "probe not hermes")
             focus = nil
             notice = Notice(text: "The server at \(endpoint.label) answered, but Hermie couldn’t find Hermes there. Check the port in your Webapp address.", offersHelp: true)
         case .found(let found):
@@ -886,8 +927,12 @@ struct ConnectScreen: View {
             password = ""
             if found.passwordProvider != nil {
                 go(to: .password(found))
+            } else if found.takesToken == false {
+                Telemetry.shared.record(.setupCompleted(method: .manualToken, outcome: .unsupported))
+                DiagnosticLog.shared.record(.setup, "probe unsupported auth")
+                go(to: .unsupported(found))
             } else {
-                go(to: found.takesToken == false ? .unsupported(found) : .token(found))
+                go(to: .token(found))
             }
         }
     }

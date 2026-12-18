@@ -243,3 +243,54 @@ public struct SyncedKeychain: SyncedItems {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw GatewayStore.Failure.keychain(status) }
     }
 }
+
+extension SyncedKeychain: SyncedPreferenceStore {
+    private static let preferenceService = "Hermes Bot preferences"
+
+    /// Returns the synced Keychain store for preferences only outside tests, fixtures, and `HERMES_BOT_STORE`.
+    public static func forPreferences() -> SyncedKeychain? {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return nil }
+        #endif
+        #if DEBUG || os(macOS)
+        guard (ProcessInfo.processInfo.environment["HERMES_BOT_STORE"] ?? "").isEmpty else { return nil }
+        #endif
+        if Telemetry.isFixtureEnvironment() { return nil }
+        return SyncedKeychain.forApp()
+    }
+
+    private func preferenceItem(_ key: String) -> [CFString: Any] {
+        [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: Self.preferenceService,
+            kSecAttrAccount: key,
+            kSecAttrAccessGroup: group,
+            kSecAttrSynchronizable: true,
+            kSecUseDataProtectionKeychain: true,
+        ]
+    }
+
+    public func readPreference(key: String) throws -> Data? {
+        var query = preferenceItem(key)
+        query[kSecReturnData] = true
+        query[kSecMatchLimit] = kSecMatchLimitOne
+        var found: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &found)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw GatewayStore.Failure.keychain(status) }
+        return found as? Data
+    }
+
+    public func writePreference(_ data: Data, key: String) throws {
+        let new: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrLabel: Self.preferenceService,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        var status = SecItemUpdate(preferenceItem(key) as CFDictionary, new as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(preferenceItem(key).merging(new) { $1 } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw GatewayStore.Failure.keychain(status) }
+    }
+}

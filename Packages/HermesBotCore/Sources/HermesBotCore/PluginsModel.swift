@@ -116,6 +116,17 @@ public final class PluginsModel {
         do {
             all = try await client.plugins()
             phase = .loaded
+            for plugin in ours {
+                let state: TelemetryEvent.PluginState = plugin.canUpdate ? .updateAvailable : {
+                    switch plugin.status {
+                    case .on: .on
+                    case .off: .off
+                    case .inactive: .inactive
+                    }
+                }()
+                Telemetry.shared.record(.pluginStatus(plugin: .classify(plugin.name), status: state))
+            }
+            DiagnosticLog.shared.record(.plugins, "loaded \(all.count) plugins")
         } catch GatewayError.unsupported {
             phase = .failed("Update Hermes on your server to manage plugins here.")
         } catch {

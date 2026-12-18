@@ -2870,6 +2870,7 @@ public final class RosterModel {
         resumablePhoneTurns.removeAll()
         deviceConnections?.deactivate()
         deviceConnections = nil
+        TelemetryModel.shared.resetGatewayVersion()
         loadCount += 1
         changingRoutines.removeAll()
         routineRevisions.removeAll()
@@ -4148,6 +4149,7 @@ public final class RosterModel {
             let connection = try await client(in: load)
             guard load == loadCount, !deleting.contains(bot.id), bots.contains(where: { $0.id == bot.id }) else { return false }
             try await connection.setRoutine(routine, enabled: !routine.isEnabled, of: bot.name)
+            Telemetry.shared.record(.routineManaged(action: .toggled))
             return load == loadCount
         } catch { return false }
     }
@@ -4161,6 +4163,18 @@ public final class RosterModel {
     private(set) var offeredCommands: Set<String> = []
     /// The list has been read, or the gateway has none: what is offered is known.
     private(set) var commandsKnown = false
+    /// Coarse `major.minor` version of the currently connected gateway (updates `TelemetryModel.shared`).
+    public func currentGatewayVersionBucket() async -> TelemetryEvent.GatewayVersionBucket {
+        guard let client else { return .unknown }
+        let thisLoad = loadCount
+        let raw = await client.hermesVersion()
+        let bucket = TelemetryEvent.GatewayVersionBucket(parsing: raw)
+        if thisLoad == loadCount {
+            TelemetryModel.shared.updateGatewayVersion(raw)
+        }
+        return bucket
+    }
+
     /// The gateway's Hermes is new enough to keep `/yolo` to the chat named; see
     /// `GatewayClient.keepsYoloToOneChat`. Read with the list.
     private(set) var yoloKeptToOneChat = false
@@ -4196,6 +4210,7 @@ public final class RosterModel {
                 guard thisLoad == self.loadCount else { return }
                 self.offeredCommands = offered
                 self.yoloKeptToOneChat = GatewayClient.keepsYoloToOneChat(version: version)
+                TelemetryModel.shared.updateGatewayVersion(version)
                 self.commandsKnown = true
             } catch GatewayError.unsupported {
                 if thisLoad == self.loadCount { self.commandsKnown = true }
@@ -4804,6 +4819,7 @@ public final class RosterModel {
         resumablePhoneTurns.removeAll()
         deviceConnections?.deactivate()
         deviceConnections = nil
+        TelemetryModel.shared.resetGatewayVersion()
         loadCount += 1
         changingRoutines.removeAll()
         routineRevisions.removeAll()

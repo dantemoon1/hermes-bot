@@ -84,20 +84,27 @@ public final class RoutineChanges {
                 if was.state != row.state, row.state == "completed" || row.state == "error" { continue }
                 if was.isEnabled != row.isEnabled {
                     what = row.isEnabled ? "resumed" + when : "paused"
+                    Telemetry.shared.record(.routineManaged(action: .toggled))
                 } else if was.schedule != row.schedule || was.timeZone != row.timeZone {
                     what = "updated" + when
+                    Telemetry.shared.record(.routineManaged(action: .updated))
                 } else if was.name != row.name || was.skills != row.skills {
                     what = "updated"
+                    Telemetry.shared.record(.routineManaged(action: .updated))
                 } else {
                     // A tick, a delivery and a moving next-run date are not edits.
                     continue
                 }
             } else {
                 what = row.isEnabled ? "scheduled" + when : "created paused"
+                Telemetry.shared.record(.routineManaged(action: .created))
             }
             changes.append(row.shownName + " " + what)
         }
-        for row in before where !ids.contains(row.id) { changes.append(row.shownName + " removed") }
+        for row in before where !ids.contains(row.id) {
+            Telemetry.shared.record(.routineManaged(action: .deleted))
+            changes.append(row.shownName + " removed")
+        }
         return changes.count > 1 ? "\(changes.count) routines changed" : changes.first
     }
 }

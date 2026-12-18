@@ -410,6 +410,7 @@ public actor GatewayClient {
         settingsPerBot = nil
         sockets += 1
         socketIdentity = UUID()
+        DiagnosticLog.shared.record(.gateway, "ws open (#\(sockets))")
         task.resume()
         Task { [weak self] in
             do {
@@ -902,6 +903,13 @@ public actor GatewayClient {
     /// The socket is gone: nothing sent on it will be answered.
     private func ended(_ task: URLSessionWebSocketTask, _ reason: GatewayError) {
         guard socket === task else { return }
+        if reason != .notConnected {
+            let wsReason = Self.classifyDisconnect(reason, closeCode: task.closeCode)
+            Telemetry.shared.record(.wsDisconnect(wsReason))
+            DiagnosticLog.shared.record(.gateway, "ws disconnect: \(wsReason.rawValue)")
+        } else {
+            DiagnosticLog.shared.record(.gateway, "ws disconnect: clean")
+        }
         answered(task)
         socket = nil
         for id in Array(macTurns.keys) { expireMacTool(id) }
@@ -914,6 +922,27 @@ public actor GatewayClient {
         greetingSettled()
         for listener in listeners.values { listener.finish() }
         listeners.removeAll()
+    }
+
+    private static func classifyDisconnect(
+        _ reason: GatewayError,
+        closeCode: URLSessionWebSocketTask.CloseCode
+    ) -> TelemetryEvent.WSDisconnectReason {
+        switch reason {
+        case .unauthorized:
+            return .auth
+        case .timedOut:
+            return .timeout
+        case .connectionLost(let detail):
+            if detail.contains("-1001") { return .timeout }
+            if closeCode != .invalid && closeCode != .normalClosure { return .serverClosed }
+            if detail.contains("NSURLErrorDomain") || detail.contains("NSPOSIXErrorDomain") || detail.contains("HTTP ") {
+                return .network
+            }
+            return .other
+        default:
+            return .other
+        }
     }
 
     /// Why a socket failed. For a refused handshake this asks the gateway, without

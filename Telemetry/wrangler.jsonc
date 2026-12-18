@@ -1,0 +1,37 @@
+// Privacy-first opt-in telemetry ingest Worker for Hermie (D1 + daily 90-day retention).
+// Before first deploy:
+//   npx wrangler d1 create hermie-telemetry
+//   (put the returned database_id below)
+//   npx wrangler d1 execute hermie-telemetry --remote --file=schema.sql
+//   npx wrangler deploy
+{
+  "name": "hermie-telemetry",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "telemetry.hermiebot.com", "custom_domain": true }
+  ],
+  "d1_databases": [
+    {
+      "binding": "TELEMETRY",
+      "database_name": "hermie-telemetry",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ],
+  // IP is read only by Cloudflare's rate limiter and never logged or written to D1.
+  "ratelimits": [
+    {
+      "name": "TELEMETRY_LIMIT",
+      "namespace_id": "9186",
+      "simple": { "limit": 30, "period": 60 }
+    }
+  ],
+  // Daily 90-day retention cleanup.
+  "triggers": {
+    "crons": ["17 3 * * *"]
+  },
+  // No request logs are retained.
+  "observability": { "enabled": false }
+}

@@ -200,10 +200,15 @@ struct RosterScreen: View {
             switch which {
             case .settings: SettingsScreen(roster: roster)
             case .savedShares: SavedShares(roster: roster)
-            case .catchUp: CatchUpScreen(roster: roster, open: openFromSheet)
+            case .catchUp: CatchUpScreen(roster: roster) { route in
+                Telemetry.shared.record(.catchUpActed)
+                openFromSheet(route)
+            }
             case .spaces: SpacesSheet(roster: roster, open: openFromSheet)
                 .presentationSizing(SpacesSize(width: width))
                 .id(roster.loadCount)
+                .onAppear { Telemetry.shared.record(.spacesOpened(source: .sidebar)) }
+                .onDisappear { Telemetry.shared.record(.spacesClosed) }
             case .spaceDetail:
                 if let selectedSpace {
                     SpaceDetail(roster: roster, panel: selectedSpace, open: openFromSheet).id(roster.loadCount)
@@ -326,6 +331,7 @@ struct RosterScreen: View {
             guard ContinuousClock.now < start + .seconds(45), notifications.tapped == nil,
                   ShareBridge.shared.request == nil, VoiceShortcut.shared.id == nil else { return }
             modeTurn.select(.bots, on: roster)
+            Telemetry.shared.record(.catchUpOpened(source: .deepLink))
             sheet = .catchUp
         }
         // A refused delete turns to the group again.
@@ -457,7 +463,10 @@ struct RosterScreen: View {
             roster: roster, isRail: sidebar == .rail, showsChats: showsChats,
             open: open, toggleRail: expand, settings: { sheet = .settings }, search: search,
             savedShares: { sheet = .savedShares },
-            catchUp: { sheet = .catchUp },
+            catchUp: {
+                Telemetry.shared.record(.catchUpOpened(source: .banner))
+                sheet = .catchUp
+            },
             spaces: { sheet = .spaces },
             newBot: { sheet = .newBot }, newGroup: { sheet = .newGroup }, newChat: newChat,
             botMenu: menu(for:), groupMenu: menu(for:), chatMenu: menu(for:))
@@ -1053,7 +1062,10 @@ struct RosterScreen: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     SavedSharesButton { sheet = .savedShares }
-                    CatchUpButton(roster: roster) { sheet = .catchUp }
+                    CatchUpButton(roster: roster) {
+                        Telemetry.shared.record(.catchUpOpened(source: .banner))
+                        sheet = .catchUp
+                    }
                     if let main = roster.mainBot { row(main, theme) }
                     if roster.otherBots.isEmpty, roster.mainBot != nil, !roster.cannotMakeBots {
                         Button { sheet = .newBot } label: {

@@ -44,6 +44,11 @@ struct HermesBotApp: App {
         _sendHold = State(initialValue: sendHold)
         _push = State(initialValue: PushModel(
             roster: roster, store: PhoneNotifications.store, phone: PhoneNotifications.shared.phone, plugin: PhoneNotifications.plugin))
+        let platform: TelemetryPlatform = UIDevice.current.userInterfaceIdiom == .pad ? .ipados : .ios
+        TelemetryModel.shared.configure(
+            platform: platform,
+            syncedPreference: SyncedKeychain.forPreferences()
+        )
     }
 
     var body: some Scene {
@@ -76,6 +81,9 @@ struct Root: View {
     @State private var activities = LiveWorkModel()
     /// Live Activities' scope for the connection in use, resolved for each one.
     @State private var workScope: WorkScope?
+    /// Tracks whether the async `startDeviceSources` check has settled for the current `loadCount`
+    /// so the telemetry prompt never races `DeviceInvitation`.
+    @State private var deviceSetupCheckedLoad: Int?
     @AppStorage(Appearance.key) private var appearance = Appearance.system
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
@@ -85,6 +93,15 @@ struct Root: View {
     var body: some View {
         let theme = Theme(scheme)
         let loaded = roster.phase == .loaded
+        let showingTelemetryPrompt = TelemetryModel.shared.isShowingPrompt
+        let deviceSetupSettled = deviceSetupCheckedLoad == roster.loadCount && roster.deviceConnections?.finishedSetup != false
+        let telemetryPromptReady = loaded
+            && !roster.showsSetup
+            && !roster.needsProvider
+            && !roster.isSettlingIn
+            && deviceSetupSettled
+            && PhoneNotifications.shared.catchUpRequested == nil
+            && PhoneNotifications.shared.tapped == nil
         let connection = loaded ? "\(roster.loadCount):\(roster.connectionGeneration)" : nil
         let scope = loaded ? workScope?.current(load: roster.loadCount, connection: roster.connectionGeneration) : nil
         let snapshot = LiveWorkModel.Snapshot(phase: roster.phase, gateway: scope,
@@ -105,8 +122,22 @@ struct Root: View {
                     }, set: { if !$0 { roster.deviceConnections?.finishedSetup = true } })) {
                         if let sources = roster.deviceConnections { DeviceInvitation(connections: sources) }
                     }
+                    .sheet(isPresented: Binding(get: {
+                        showingTelemetryPrompt
+                    }, set: { if !$0 { TelemetryModel.shared.dismissPromptIfUnanswered() } })) {
+                        TelemetryPromptSheet(model: TelemetryModel.shared)
+                    }
+                    .onChange(of: telemetryPromptReady, initial: true) { _, ready in
+                        TelemetryModel.shared.considerPrompt(isReady: ready)
+                    }
                     .task(id: roster.phase == .loaded ? roster.loadCount : nil) {
                         guard roster.phase == .loaded else { return }
+                        let currentLoad = roster.loadCount
+                        defer {
+                            if !Task.isCancelled, roster.loadCount == currentLoad {
+                                deviceSetupCheckedLoad = currentLoad
+                            }
+                        }
                         let invite = roster.inviteDeviceSources
                         var sample = false
                         var store: DeviceSourceStore = AppleDeviceSources()
@@ -267,8 +298,24 @@ struct Root: View {
                     sources.companion?.refresh()
                 }
             }
-            if scenePhase == .background { PhoneNotifications.shared.catchUpRequested = nil }
+            if scenePhase == .background {
+                PhoneNotifications.shared.catchUpRequested = nil
+                var bgID: UIBackgroundTaskIdentifier = .invalid
+                let endTask: @MainActor () -> Void = {
+                    guard bgID != .invalid else { return }
+                    let id = bgID
+                    bgID = .invalid
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+                bgID = UIApplication.shared.beginBackgroundTask(withName: "Hermie.TelemetryFlush") {
+                    MainActor.assumeIsolated { endTask() }
+                }
+                TelemetryModel.shared.flush {
+                    Task { @MainActor in endTask() }
+                }
+            }
             guard scenePhase == .active else { return }
+            TelemetryModel.shared.appBecameActive()
             Task { await push.opened() }
         }
     }
