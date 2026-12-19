@@ -17,6 +17,7 @@ private struct ChatBrowserWatchBinding: ViewModifier {
         let session: String?
         let working: Bool
         let usingBrowser: Bool
+        let usingWebBrowser: Bool
     }
 
     func body(content: Content) -> some View {
@@ -26,11 +27,22 @@ private struct ChatBrowserWatchBinding: ViewModifier {
             generation: roster.connectionGeneration,
             session: chat.browserWatchSessionID,
             working: chat.isWorking,
-            usingBrowser: chat.isUsingBrowser
+            usingBrowser: chat.isUsingBrowser,
+            usingWebBrowser: chat.isUsingWebBrowser
         )
         content
             .task(id: key) {
+                if chat.isUsingWebBrowser || chat.browserWatch.isVisibleInChat || chat.usedBrowserInSession {
+                    chat.noteBrowserUse()
+                    roster.checkBrowserSetupIfNeeded()
+                }
                 await chat.browserWatch.observe(chat: chat, target: target, roster: roster)
+            }
+            .onChange(of: chat.browserWatch.isVisibleInChat) { _, visible in
+                if visible {
+                    chat.noteBrowserUse()
+                    roster.checkBrowserSetupIfNeeded()
+                }
             }
             .onAppear {
                 chat.browserWatch.setSceneActive(scenePhase == .active)
@@ -62,6 +74,8 @@ struct ChatScreen: View {
     @State private var new = ChatNewLine()
     /// Another bot's chat, gone to from its name, where nothing above holds the way there.
     @State private var phoneDestination: PhoneDestination?
+    @State private var showsBrowserSetup = false
+    @State private var browserSetupModel: BrowserSettingsModel?
     @State private var goingTo: Bot.ID?
     @Environment(\.openBot) private var openBot
     @Environment(\.isWide) private var isWide
@@ -227,6 +241,14 @@ struct ChatScreen: View {
                             DeviceQuestion(turn: turn, bot: bot.title, theme: theme).id(turn.id)
                         }
                         #endif
+                        if let phoneBrowserSummary = PhoneBrowserEngine.shared.summary(
+                            forScope: roster.deviceConnections?.scopeKey,
+                            profile: target.profile,
+                            sessionID: chat.browserWatchSessionID
+                        ) {
+                            PhoneBrowserPill(summary: phoneBrowserSummary, theme: theme)
+                                .bubbleWidth()
+                        }
                         if chat.browserWatch.isVisibleInChat || chat.browserWatch.mode == .fullScreen {
                             BrowserWatchView(
                                 snapshot: chat.browserWatch.snapshot,
@@ -234,6 +256,10 @@ struct ChatScreen: View {
                                 activity: chat.browserWatchActivity
                             )
                             .bubbleWidth()
+                        }
+                        if chat.usedBrowserInSession, let browserPrompt = roster.browserPromptModel {
+                            browserSetupCard(browserPrompt, theme: theme)
+                                .bubbleWidth()
                         }
                         if let progress = chat.progress, !chat.absorbsLiveBrowserNarration {
                             WorkingMark(progress)
@@ -522,7 +548,22 @@ struct ChatScreen: View {
                 }
             }
         }
-        .onChange(of: roster.loadCount) { phoneDestination = nil }
+        .sheet(isPresented: $showsBrowserSetup) {
+            NavigationStack {
+                PhoneBrowserSettings(roster: roster, model: $browserSetupModel)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showsBrowserSetup = false }
+                        }
+                    }
+            }
+            .tint(theme.text)
+        }
+        .onChange(of: roster.loadCount) {
+            phoneDestination = nil
+            showsBrowserSetup = false
+            browserSetupModel = nil
+        }
         // Older messages read in may hold the first one said since it was read.
         .onChange(of: chat.items.first?.id) {
             new.olderShown(in: chat)
@@ -566,6 +607,58 @@ struct ChatScreen: View {
                 chat.leave()
             }
         }
+    }
+
+    /// Quiet first-browser-use prompt shown once per gateway `installID` when a bot browses
+    /// on stock throwaway headless defaults.
+    private func browserSetupCard(_ browserModel: BrowserSettingsModel, theme: Theme) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "globe")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.secondaryText)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+                Text(browserModel.browserUsePromptMessage)
+                    .font(.footnote)
+                    .foregroundStyle(theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 12) {
+                Button {
+                    browserSetupModel = browserModel
+                    showsBrowserSetup = true
+                } label: {
+                    Text("Set up")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(theme.text)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(theme.raised, in: Capsule())
+                        .overlay(Capsule().strokeBorder(theme.hairline))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    browserModel.markSetupDecided()
+                } label: {
+                    Text("Keep headless")
+                        .font(.footnote)
+                        .foregroundStyle(theme.secondaryText)
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, 26)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.bubble, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.bubbleEdge))
     }
 
     /// Opens the bar for finding, over a chat that is showing: one still loading has

@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import HermesBotCore
 import HermesBotUI
 import Network
@@ -7,6 +8,16 @@ import SwiftUI
 struct MacHelper: ViewModifier {
     let roster: RosterModel
     @State private var awake = true
+    @State private var screenUnlocked = MacHelper.isScreenCurrentlyUnlocked()
+    @State private var browserRelay = MacBrowserRelay()
+
+    static func isScreenCurrentlyUnlocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let locked = dict["CGSSessionScreenIsLocked"] as? Bool else {
+            return true
+        }
+        return !locked
+    }
 
     static func handle(
         _ query: MacLookup,
@@ -65,15 +76,24 @@ struct MacHelper: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            // Keep remote access alive while the Mac is awake (including locked screen).
-            // Only pause on actual system sleep and resume cleanly on wake.
+            // Keep mac_host alive while the Mac is awake (including locked screen),
+            // while immediately pausing paired-Mac browser routing on sleep OR screen lock.
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
                 awake = false
                 roster.macLink.pause()
+                browserRelay.interrupt(stopBrowser: true, deleteRealProfileSnapshot: false)
             }
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
                 awake = true
+                screenUnlocked = Self.isScreenCurrentlyUnlocked()
                 roster.checkConnection()
+            }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))) { _ in
+                screenUnlocked = false
+                browserRelay.interrupt(stopBrowser: true, deleteRealProfileSnapshot: false)
+            }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsUnlocked"))) { _ in
+                screenUnlocked = true
             }
             .task {
                 // Probe the gateway socket whenever the Mac's network route changes (Wi-Fi switch,
@@ -118,6 +138,65 @@ struct MacHelper: ViewModifier {
                 let macName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
                 await link.listen(name: macName, unlocked: { awake }, read: handler)
             }
+            .task(id: roster.phase == .loaded && !roster.isThisMac ? "\(roster.loadCount):\(roster.connectionGeneration)" : nil) {
+                guard roster.phase == .loaded, !roster.isThisMac else { return }
+                let link = roster.macLink
+                link.onBrowserPolicyChange = { [weak link] scope, remoteAccess, profile, trigger in
+                    switch trigger {
+                    case .transportReset:
+                        browserRelay.interrupt(stopBrowser: false, deleteRealProfileSnapshot: false)
+                    case .reconciled:
+                        if !remoteAccess || profile == .off {
+                            browserRelay.interrupt(
+                                stopBrowser: true,
+                                deleteRealProfileSnapshot: profile != .realProfile
+                            )
+                        }
+                        if let scope {
+                            Task { @MainActor in
+                                let err = await MacBrowserHostRegistry.shared.reconcilePolicy(
+                                    scopeKey: scope,
+                                    remoteAccess: remoteAccess,
+                                    profile: profile
+                                )
+                                link?.snapshotCleanupError = err
+                            }
+                        }
+                    case .policyChanged:
+                        browserRelay.interrupt(
+                            stopBrowser: !remoteAccess || profile == .off,
+                            deleteRealProfileSnapshot: profile != .realProfile
+                        )
+                        if let scope {
+                            Task { @MainActor in
+                                let err = await MacBrowserHostRegistry.shared.reconcilePolicy(
+                                    scopeKey: scope,
+                                    remoteAccess: remoteAccess,
+                                    profile: profile
+                                )
+                                link?.snapshotCleanupError = err
+                            }
+                        }
+                    }
+                }
+                await link.prepare(roster)
+                guard link.supportsBrowserRouting,
+                      let transport = await MacBrowserTransport.gateway(roster) else { return }
+                let host = MacBrowserHostRegistry.shared.host(for: transport.scope)
+                let macName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+                await browserRelay.run(
+                    transport: transport,
+                    hostID: link.hostID,
+                    hostName: macName,
+                    awake: { awake },
+                    unlocked: { screenUnlocked },
+                    remoteAccess: { link.remoteAccess },
+                    profile: { link.browserProfile },
+                    browserRevision: { link.browserRevision },
+                    onCleanupError: { [weak link] err in link?.snapshotCleanupError = err },
+                    backend: host
+                )
+            }
     }
 }
 
@@ -125,6 +204,27 @@ struct MacAccess: View {
     let link: MacLink
     let theme: Theme
     var permissions: MacPermissions = .shared
+    var isRemoteGateway: Bool = true
+    @State private var confirmingRealProfile = false
+    @State private var detectedRealBrowser: MacBrowserHost.BrowserProduct? = MacBrowserHost.detectRealProfileBrowser()
+
+    private var remoteBrowserSubtitle: String {
+        guard link.supportsBrowserRouting else {
+            return "Update the device plugin on your server to host remote browsing."
+        }
+        guard link.remoteAccess else {
+            return "Turn on Allow from other devices to host remote browsing."
+        }
+        switch link.browserProfile {
+        case .dedicated:
+            return "Separate bot browser per bot on this Mac."
+        case .realProfile:
+            let name = detectedRealBrowser?.displayName ?? "browser"
+            return "Shared snapshot of your \(name) logins. Turning off deletes the copy."
+        case .off:
+            return "Don’t host browser sessions for remote bots."
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -153,6 +253,42 @@ struct MacAccess: View {
                 .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(theme.unread)
                 .disabled(!link.hasScope)
             }
+            if isRemoteGateway && link.hasScope {
+                theme.hairline.frame(height: 1).padding(.horizontal, 14)
+                row("Remote browser", remoteBrowserSubtitle) {
+                    if link.supportsBrowserRouting {
+                        Picker("Remote browser", selection: Binding(
+                            get: { link.browserProfile },
+                            set: { chosen in
+                                if chosen == .realProfile && link.browserProfile != .realProfile {
+                                    confirmingRealProfile = true
+                                } else {
+                                    link.setBrowserProfile(chosen)
+                                }
+                            }
+                        )) {
+                            Text("Isolated").tag(MacBrowserProfile.dedicated)
+                            if let browser = detectedRealBrowser {
+                                Text("\(browser.displayName) snapshot").tag(MacBrowserProfile.realProfile)
+                            } else if link.browserProfile == .realProfile {
+                                Text("Browser snapshot").tag(MacBrowserProfile.realProfile)
+                            }
+                            Text("Off").tag(MacBrowserProfile.off)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .disabled(!link.remoteAccess)
+                    }
+                }
+                if let cleanupErr = link.snapshotCleanupError {
+                    Text(cleanupErr)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                }
+            }
             if link.hasScope {
                 permissionsSection
             }
@@ -163,9 +299,25 @@ struct MacAccess: View {
             }
         }
         .privacySensitive()
-        .onAppear { permissions.refresh() }
+        .onAppear {
+            permissions.refresh()
+            detectedRealBrowser = MacBrowserHost.detectRealProfileBrowser()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
+            detectedRealBrowser = MacBrowserHost.detectRealProfileBrowser()
+        }
+        .confirmationDialog(
+            "Use \(detectedRealBrowser?.displayName ?? "browser") snapshot?",
+            isPresented: $confirmingRealProfile
+        ) {
+            Button("Use Snapshot") {
+                link.setBrowserProfile(.realProfile)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let name = detectedRealBrowser?.displayName ?? "browser"
+            Text("Copies your \(name) cookies into a private folder on this Mac so all bots on this server can browse signed in. Turning this off deletes the copy.")
         }
     }
 

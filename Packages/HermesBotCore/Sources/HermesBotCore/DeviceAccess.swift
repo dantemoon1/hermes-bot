@@ -16,15 +16,96 @@ extension DeviceConnections {
         var choices: [String: Bool]
         var finished: Bool
         var writes: [String: DeviceWrite]
+        var phoneBrowserEnabled: Bool?
+        var phoneBrowserProfiles: [String]?
+        var pendingBrowserWipe: Bool?
+        var pendingBrowserWipes: [PendingBrowserWipe]?
+        var installID: String?
+        var account: String?
+    }
+
+    struct PersistedBrowserRecord: Sendable {
+        let scopeKey: String
+        let profiles: [String]
+        let pendingWipes: [PendingBrowserWipe]
+        let installID: String?
+        let account: String?
+    }
+
+    static func readPersistedBrowserRecord(from file: URL) -> PersistedBrowserRecord? {
+        guard let data = try? Data(contentsOf: file),
+              let saved = try? JSONDecoder().decode(Saved.self, from: data),
+              let scope = saved.scope, UUID(uuidString: scope) != nil else { return nil }
+        return PersistedBrowserRecord(
+            scopeKey: scope,
+            profiles: saved.phoneBrowserProfiles ?? [],
+            pendingWipes: saved.pendingBrowserWipes ?? [],
+            installID: saved.installID,
+            account: saved.account
+        )
+    }
+
+    /// Rewrites a departing gateway's `DeviceAccess` file so ONLY the un-cleared
+    /// `(scopeKey, failedProfiles)` marker remains — stripping all device grants (`choices`),
+    /// `writes`, `route`, and `finished` AND flagging `pendingBrowserWipe = true` so if the app
+    /// exits before WebKit finishes deletion, reconnecting will ALWAYS mint a brand-new `scopeKey`
+    /// and never reopen the old store's cookies. If the rewrite fails, removes the file outright.
+    static func stripToPendingBrowserWipe(
+        file: URL,
+        scopeKey: String,
+        failedProfiles: Set<String>,
+        pendingWipes: [PendingBrowserWipe] = [],
+        installID: String?,
+        account: String?
+    ) {
+        let stripped = Saved(
+            scope: scopeKey,
+            route: nil,
+            choices: [:],
+            finished: false,
+            writes: [:],
+            phoneBrowserEnabled: false,
+            phoneBrowserProfiles: failedProfiles.isEmpty ? nil : Array(failedProfiles).sorted(),
+            pendingBrowserWipe: true,
+            pendingBrowserWipes: pendingWipes.isEmpty ? nil : pendingWipes,
+            installID: installID,
+            account: account
+        )
+        do {
+            try JSONEncoder().encode(stripped).write(to: file, options: [.atomic, .completeFileProtection])
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     func restore(preservePending: Bool = false) {
         guard let file, let data = try? Data(contentsOf: file),
               let saved = try? JSONDecoder().decode(Saved.self, from: data) else { return }
+        // If a previous sign-out wipe was interrupted before WebKit deleted the old store,
+        // NEVER reuse the retired `saved.scope` — mint a fresh empty `scopeKey`, keep all grants
+        // cleared, and queue the retired store for background disk cleanup.
+        if saved.pendingBrowserWipe == true {
+            scopeKey = UUID().uuidString
+            writes = [:]
+            finishedSetup = false
+            choices = [:]
+            phoneBrowserEnabled = pendingPhoneBrowserEnabled ?? false
+            phoneBrowserProfiles = []
+            var wipes = saved.pendingBrowserWipes ?? []
+            if let retired = saved.scope, UUID(uuidString: retired) != nil,
+               !wipes.contains(where: { $0.scopeKey == retired }) {
+                wipes.append(PendingBrowserWipe(scopeKey: retired, profiles: saved.phoneBrowserProfiles ?? []))
+            }
+            pendingBrowserWipes = wipes
+            return
+        }
         // These belong to this account, even if the optional read hook is offline.
         if let scope = saved.scope, UUID(uuidString: scope) != nil { scopeKey = scope }
         writes = saved.writes
         finishedSetup = saved.finished
+        phoneBrowserEnabled = pendingPhoneBrowserEnabled ?? (saved.phoneBrowserEnabled ?? false)
+        phoneBrowserProfiles = Set(saved.phoneBrowserProfiles ?? [])
+        pendingBrowserWipes = saved.pendingBrowserWipes ?? []
         if preservePending { return }
         restoreRouteChoices(from: saved)
     }
@@ -34,10 +115,22 @@ extension DeviceConnections {
     func restoreRouteChoices() {
         let explicit = pendingChoices
         pendingChoices.removeAll()
+        let explicitBrowser = pendingPhoneBrowserEnabled
+        pendingPhoneBrowserEnabled = nil
+        if let explicitBrowser {
+            phoneBrowserEnabled = explicitBrowser
+        }
         if let file, let data = try? Data(contentsOf: file),
            let saved = try? JSONDecoder().decode(Saved.self, from: data) {
+            if explicitBrowser == nil {
+                phoneBrowserEnabled = saved.phoneBrowserEnabled ?? false
+            }
+            if phoneBrowserProfiles.isEmpty, let savedProfiles = saved.phoneBrowserProfiles {
+                phoneBrowserProfiles = Set(savedProfiles)
+            }
             restoreRouteChoices(from: saved, explicit: explicit)
-        } else if !explicit.isEmpty {
+            if explicitBrowser != nil { _ = persist() }
+        } else if !explicit.isEmpty || explicitBrowser != nil {
             for (source, enabled) in explicit { choices[source] = enabled }
             _ = persist()
         }
@@ -88,7 +181,14 @@ extension DeviceConnections {
             }
             let saved = Saved(scope: scopeKey, route: route,
                               choices: encodedChoices,
-                              finished: finishedSetup, writes: Dictionary(uniqueKeysWithValues: latest.map { ($0.key, $0.value) }))
+                              finished: finishedSetup,
+                              writes: Dictionary(uniqueKeysWithValues: latest.map { ($0.key, $0.value) }),
+                              phoneBrowserEnabled: phoneBrowserEnabled,
+                              phoneBrowserProfiles: phoneBrowserProfiles.isEmpty ? nil : Array(phoneBrowserProfiles).sorted(),
+                              pendingBrowserWipe: nil,
+                              pendingBrowserWipes: pendingBrowserWipes.isEmpty ? nil : pendingBrowserWipes,
+                              installID: gatewayInstallID,
+                              account: gatewayAccount)
             try JSONEncoder().encode(saved).write(to: file, options: [.atomic, .completeFileProtection])
             return true
         } catch { return false }
@@ -133,6 +233,7 @@ extension DeviceConnections {
 extension RosterModel {
     private struct DevicePluginProbe {
         var supportsPhoneTool = false
+        var supportsPhoneBrowser = false
         var policy: JSONValue?
         var destination: String?
         var transientFailure = false
@@ -167,6 +268,9 @@ extension RosterModel {
                case .array(let tools)? = caps["tools"],
                tools.contains(.string("hermie_phone")) {
                 result.supportsPhoneTool = true
+            }
+            if caps["ok"] == .bool(true), caps["phone_browser"] == .bool(true) {
+                result.supportsPhoneBrowser = true
             }
         } catch {
             if Self.isTransientPluginError(error) { result.transientFailure = true }
@@ -204,6 +308,7 @@ extension RosterModel {
     }
 
     public func startDeviceSources(_ store: DeviceSourceStore, folder: URL?, invite: Bool) async {
+        if let folder { deviceAccessFolder = folder }
         guard phase == .loaded, let client = webClient else { return }
         let load = loadCount
         guard let identity = await client.deviceIdentity() else { return }
@@ -221,6 +326,7 @@ extension RosterModel {
                       deviceConnections === existing else { return }
                 if !probe.transientFailure {
                     existing.gatewaySupportsPhoneTool = probe.supportsPhoneTool
+                    existing.gatewaySupportsPhoneBrowser = probe.supportsPhoneBrowser
                     existing.policy = probe.policy
                     existing.destination = probe.destination
                     existing.pluginPending = false
@@ -244,17 +350,38 @@ extension RosterModel {
             // Keep policy/destination unset while pending so route grants are never misbound.
             if !probe.transientFailure {
                 sources.gatewaySupportsPhoneTool = probe.supportsPhoneTool
+                sources.gatewaySupportsPhoneBrowser = probe.supportsPhoneBrowser
                 sources.policy = probe.policy
                 sources.destination = probe.destination
             }
             sources.pluginPending = probe.transientFailure
         }
         guard !Task.isCancelled, loadCount == load, webClient === client, phase == .loaded, deviceConnections == nil else { return }
+        let installID = try? await client.install()
+        guard !Task.isCancelled, loadCount == load, webClient === client, phase == .loaded, deviceConnections == nil else { return }
         sources.file = folder?.appendingPathComponent(identity.key)
+        sources.gatewayInstallID = installID
+        sources.gatewayAccount = identity.account
         sources.restore(preservePending: probe.transientFailure)
         sources.refreshPermissions()
         if !invite { sources.finishedSetup = true }
         else if !probe.transientFailure { _ = sources.persist() }
+        // Persist installID/account metadata into the DeviceAccess record and GatewayStore so
+        // sign-out (online or offline, LAN or Tailscale) wipes ONLY this gateway account's data.
+        if folder != nil {
+            self.store.setDeviceAccessIdentity(key: identity.key, installID: installID, account: identity.account)
+            if !probe.transientFailure { _ = sources.persist() }
+        }
         deviceConnections = sources
+        // Reclaim any retired browser stores left behind by a previously interrupted wipe.
+        if !sources.pendingBrowserWipes.isEmpty, let clearHook = onClearPhoneBrowserData {
+            let orphaned = sources.pendingBrowserWipes
+            Task { @MainActor [weak sources] in
+                for item in orphaned {
+                    let remaining = await clearHook(item.scopeKey, item.profiles)
+                    sources?.finishPendingBrowserWipe(scopeKey: item.scopeKey, remainingProfiles: remaining)
+                }
+            }
+        }
     }
 }

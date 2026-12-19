@@ -4,13 +4,14 @@ import SwiftUI
 /// says which page it is, the same on Mac, iPhone and iPad.
 public struct SettingsTile: View {
     public enum Kind: Sendable {
-        case server, devices, notifications, plugins, wallet, appearance, about
+        case server, devices, notifications, browser, plugins, wallet, appearance, about
 
         public var symbol: String {
             switch self {
             case .server: "server.rack"
             case .devices: "laptopcomputer.and.iphone"
             case .notifications: "bell.badge.fill"
+            case .browser: "globe"
             case .plugins: "puzzlepiece.extension.fill"
             case .wallet: "wallet.bifold.fill"
             case .appearance: "circle.lefthalf.filled"
@@ -23,6 +24,7 @@ public struct SettingsTile: View {
             case .server: Color(hex: 0x5B6B7F)
             case .devices: Color(hex: 0x2F7BF6)
             case .notifications: Color(hex: 0xFF3B30)
+            case .browser: Color(hex: 0x0EA5E9)
             case .plugins: Color(hex: 0x8A5CF6)
             case .wallet: Color(hex: 0x2E9E5B)
             case .appearance: Color(hex: 0xE0A100)

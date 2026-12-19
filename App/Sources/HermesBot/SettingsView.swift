@@ -38,6 +38,7 @@ struct SettingsView: View {
     @State private var page: SettingsPage
     /// Kept while Settings is open, so a restart owed is still shown after visiting another page.
     @State private var plugins: PluginsModel?
+    @State private var browser: BrowserSettingsModel?
     @State private var isConfirmingSignOut = false
     @State private var showsPairing = false
     /// Read when Settings opens: the token comes from the Keychain.
@@ -90,6 +91,7 @@ struct SettingsView: View {
                         switch page {
                         case .server: serverPage(theme)
                         case .devices: devicesPage(theme)
+                        case .browser: BrowserSettings(roster: roster, theme: theme, model: $browser)
                         case .plugins: PluginsSettings(roster: roster, theme: theme, model: $plugins)
                         case .wallet: walletPage(theme)
                         case .appearance: appearancePage(theme)
@@ -119,9 +121,12 @@ struct SettingsView: View {
         .padding(.vertical, 28)
         // Reads when Settings opens, again once the roster finishes loading, and quietly rechecks
         // while Settings stays visible so remote bot or mode changes cannot leave a stale claim.
-        .task(id: roster.phase) {
-            guard roster.phase == .loaded else { return }
+        .task(id: "\(roster.phase)-\(roster.loadCount)-\(roster.recoveries)") {
+            guard roster.phase == .loaded else { browser = nil; return }
+            if browser?.isCurrentConnection != true { browser = roster.browserSettingsModel() }
+            async let loadBrowser: Void = browser?.load() ?? ()
             await roster.readApprovals()
+            await loadBrowser
             while !Task.isCancelled {
                 try? await Task.sleep(for: roster.approvalsRecheckInterval)
                 guard !Task.isCancelled else { return }
@@ -175,6 +180,12 @@ struct SettingsView: View {
                                 .font(.system(size: 13, weight: isChosen ? .medium : .regular))
                                 .foregroundStyle(theme.text)
                             Spacer(minLength: 0)
+                            if item == .browser, browser?.needsRecommendedSetup == true {
+                                Circle()
+                                    .fill(theme.unread)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityLabel("Setup recommended")
+                            }
                         }
                         .padding(.horizontal, 8)
                         .frame(height: 30)
@@ -362,7 +373,7 @@ struct SettingsView: View {
 
     @ViewBuilder private func devicesPage(_ theme: Theme) -> some View {
         section("This Mac", theme, first: true)
-        card(theme) { MacAccess(link: roster.macLink, theme: theme) }
+        card(theme) { MacAccess(link: roster.macLink, theme: theme, isRemoteGateway: !roster.isThisMac) }
     }
 
     @ViewBuilder private func walletPage(_ theme: Theme) -> some View {
@@ -698,7 +709,7 @@ struct SettingsView: View {
 
 /// The pages of Settings, in the order the sidebar lists them.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case server, devices, plugins, wallet, appearance, about
+    case server, devices, browser, plugins, wallet, appearance, about
 
     var id: String { rawValue }
 
@@ -706,6 +717,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .server: "Server"
         case .devices: "Devices"
+        case .browser: "Browser"
         case .plugins: "Plugins"
         case .wallet: "Wallet"
         case .appearance: "Appearance"
@@ -717,6 +729,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .server: .server
         case .devices: .devices
+        case .browser: .browser
         case .plugins: .plugins
         case .wallet: .wallet
         case .appearance: .appearance

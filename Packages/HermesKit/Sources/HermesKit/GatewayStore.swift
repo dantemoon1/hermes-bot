@@ -71,6 +71,9 @@ public struct GatewayStore: Sendable {
     private static let leftKey = "gateway.leftSynced"
     private static let sharedKey = "gateway.sharedAddress"
     private static let lateKey = "pictures.mayLandLate"
+    private static let deviceAccessKeyKey = "gateway.deviceAccessKey"
+    private static let deviceInstallIDKey = "gateway.deviceInstallID"
+    private static let deviceAccountKey = "gateway.deviceAccount"
 
     /// `suite` and `service` are for tests, so they don't touch the real saved gateway.
     public init(suite: String? = nil, service: String = "HermesBot gateway token") {
@@ -118,6 +121,34 @@ public struct GatewayStore: Sendable {
         defaults.removeObject(forKey: Self.nicknameStandingKey)
     }
 
+    /// Non-secret local `DeviceAccess` identity metadata for the currently saved gateway so an
+    /// offline sign-out can wipe ONLY this departing gateway's browser stores and access file
+    /// without ever touching other gateways' saved files.
+    public var deviceAccessKey: String? {
+        defaults.string(forKey: Self.deviceAccessKeyKey).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    public var deviceInstallID: String? {
+        defaults.string(forKey: Self.deviceInstallIDKey).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    public var deviceAccount: String? {
+        defaults.string(forKey: Self.deviceAccountKey).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    public func setDeviceAccessIdentity(key: String?, installID: String?, account: String?) {
+        if let key, !key.isEmpty { defaults.set(key, forKey: Self.deviceAccessKeyKey) }
+        else { defaults.removeObject(forKey: Self.deviceAccessKeyKey) }
+        if let installID, !installID.isEmpty { defaults.set(installID, forKey: Self.deviceInstallIDKey) }
+        else { defaults.removeObject(forKey: Self.deviceInstallIDKey) }
+        if let account, !account.isEmpty { defaults.set(account, forKey: Self.deviceAccountKey) }
+        else { defaults.removeObject(forKey: Self.deviceAccountKey) }
+    }
+
+    private func forgetDeviceAccessIdentity() {
+        defaults.removeObject(forKey: Self.deviceAccessKeyKey)
+        defaults.removeObject(forKey: Self.deviceInstallIDKey)
+        defaults.removeObject(forKey: Self.deviceAccountKey)
+    }
+
     /// The person disconnected on this device, so it connects to none of their synced gateways
     /// by itself until one is picked here. It is this device's alone, and never synced.
     public var leftSynced: Bool { defaults.bool(forKey: Self.leftKey) }
@@ -160,7 +191,10 @@ public struct GatewayStore: Sendable {
             let status = SecItemDelete(item(for: previous) as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure.keychain(status) }
         }
-        if !isThisMac { forgetNickname() }
+        if !isThisMac {
+            forgetNickname()
+            forgetDeviceAccessIdentity()
+        }
         defaults.set(true, forKey: Self.thisMacKey)
         defaults.removeObject(forKey: Self.addressKey)
         defaults.removeObject(forKey: Self.providerKey)
@@ -229,7 +263,10 @@ public struct GatewayStore: Sendable {
         let gateway = SavedGateway(address: address, token: secret)
         let previous = self.address
         // A name was given to the gateway it named, not to whatever comes after it.
-        if previous != address || isThisMac { forgetNickname() }
+        if previous != address || isThisMac {
+            forgetNickname()
+            forgetDeviceAccessIdentity()
+        }
         let token = Data(gateway.token.utf8)
         // An item may already be there for this address: the same gateway saved again, or one
         // left behind when preferences were cleared.
@@ -260,6 +297,7 @@ public struct GatewayStore: Sendable {
         defaults.removeObject(forKey: Self.providerKey)
         defaults.removeObject(forKey: Self.usernameKey)
         forgetNickname()
+        forgetDeviceAccessIdentity()
         // Every token this store ever saved, not only the current address's.
         let all: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service]
         // On the Mac's file keychain one call removes one item, so go on until none is left.

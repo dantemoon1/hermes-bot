@@ -154,6 +154,52 @@ public actor GatewayClient {
 
     var phoneTurns: [String: (session: String, profile: String, tool: PhoneTool, calls: Set<UUID>)] = [:]
     private var phoneJobs: [UUID: Task<Void, Never>] = [:]
+    var phoneBrowserTurns: [String: (session: String, profile: String, tool: PhoneBrowserTool, calls: Set<UUID>)] = [:]
+    private var phoneBrowserJobs: [UUID: Task<Void, Never>] = [:]
+    private var phoneBrowserJobsByRequestID: [String: UUID] = [:]
+    /// Active sudo-password prompt registered solely during a user-initiated `display.install`.
+    private var displayInstallSudo: (id: UUID, socket: UUID, profileKey: String?, handler: @Sendable () async -> String?)?
+    private var displayInstallSudoJob: Task<Void, Never>?
+
+    func setDisplayInstallSudoHandler(_ handler: @escaping @Sendable () async -> String?) -> UUID {
+        let id = UUID()
+        displayInstallSudoJob?.cancel()
+        displayInstallSudoJob = nil
+        displayInstallSudo = (id, socketIdentity, nil, handler)
+        return id
+    }
+
+    func bindDisplayInstallSudoProfileKey(_ id: UUID, profileKey: String) {
+        guard var current = displayInstallSudo, current.id == id else { return }
+        current.profileKey = profileKey
+        displayInstallSudo = current
+    }
+
+    func clearDisplayInstallSudoHandler(_ id: UUID) {
+        guard displayInstallSudo?.id == id else { return }
+        displayInstallSudo = nil
+        displayInstallSudoJob?.cancel()
+        displayInstallSudoJob = nil
+    }
+
+    private func replyDisplayInstallSudo(
+        _ answer: String?,
+        registrationID: UUID,
+        to id: JSONValue,
+        on task: URLSessionWebSocketTask
+    ) async {
+        if displayInstallSudo?.id == registrationID {
+            displayInstallSudoJob = nil
+        }
+        guard socket === task else { return }
+        guard displayInstallSudo?.id == registrationID,
+              await connectionIsTrusted(),
+              socket === task,
+              let answer, !answer.isEmpty else {
+            return send(.result(.object(["value": .string("")])), to: id, on: task)
+        }
+        send(.result(.object(["value": .string(answer)])), to: id, on: task)
+    }
     private let beforeOpenChatLock = OSAllocatedUnfairLock<(@Sendable (GatewayClient, String, String) async -> Void)?>(initialState: nil)
     /// Runs synchronously before any `openChat` sends `session.resume`, so preserved phone-tool
     /// grants are always restored before the gateway sees this viewer reattach.
@@ -171,6 +217,17 @@ public actor GatewayClient {
     public func expirePhoneTool(_ id: String) {
         guard let old = phoneTurns.removeValue(forKey: id) else { return }
         for call in old.calls { phoneJobs.removeValue(forKey: call)?.cancel() }
+    }
+    public func registerPhoneBrowserTool(_ tool: PhoneBrowserTool, session: String, profile: String) {
+        let calls = phoneBrowserTurns[tool.id]?.calls ?? []
+        phoneBrowserTurns[tool.id] = (session, profile, tool, calls)
+    }
+    public func expirePhoneBrowserTool(_ id: String) {
+        guard let old = phoneBrowserTurns.removeValue(forKey: id) else { return }
+        for call in old.calls {
+            phoneBrowserJobs.removeValue(forKey: call)?.cancel()
+            phoneBrowserJobsByRequestID = phoneBrowserJobsByRequestID.filter { $0.value != call }
+        }
     }
 
     public func expireDeviceRead(_ id: String) { deviceReads[id] = nil }
@@ -303,6 +360,12 @@ public actor GatewayClient {
         self.endpoint = endpoint
         self.credential = credential
         self.session = session
+    }
+
+    /// Creates a separate authenticated client targeting the same gateway endpoint and credential,
+    /// used by long-polling relays so blocking RPCs never stall the primary interactive WebSocket.
+    public func makeSiblingClient() -> GatewayClient {
+        GatewayClient(endpoint: endpoint, credential: credential, session: session)
     }
 
     deinit {
@@ -567,6 +630,10 @@ public actor GatewayClient {
                 isGreeted = true
                 if answersQuestions { advertise() }
                 greetingSettled()
+            } else if type == "request.cancel",
+                      let cancelledID = frame["params"]?["payload"]?["id"]?.stringValue,
+                      let call = phoneBrowserJobsByRequestID.removeValue(forKey: cancelledID) {
+                phoneBrowserJobs.removeValue(forKey: call)?.cancel()
             }
             let event = GatewayEvent(
                 type: type, payload: frame["params"]?["payload"] ?? .null,
@@ -652,6 +719,57 @@ public actor GatewayClient {
                 }
                 return
             }
+            if method == "plugin.request", params["plugin"] == .string("hermie-device"), params["name"] == .string("phone_browser") {
+                guard let body = params["payload"], let key = body["id"]?.stringValue,
+                      let turn = phoneBrowserTurns[key], let sessionID = params["session_id"]?.stringValue,
+                      turn.session == sessionID,
+                      let profile = body["profile"]?.stringValue,
+                      turn.profile == profile else {
+                    return send(.error(code: 4404, message: "No matching turn."), to: id, on: task)
+                }
+                guard let raw = body["call"]?.stringValue, let call = UUID(uuidString: raw),
+                      let action = body["action"]?.stringValue,
+                      !turn.calls.contains(call), phoneBrowserJobs[call] == nil, turn.calls.count < 512 else {
+                    return send(.result(.object(["ok": .bool(false)])), to: id, on: task)
+                }
+                let request = PhoneBrowserRequest(
+                    action: action,
+                    url: body["url"]?.stringValue,
+                    ref: body["ref"]?.stringValue,
+                    text: body["text"]?.stringValue,
+                    key: body["key"]?.stringValue,
+                    direction: body["direction"]?.stringValue,
+                    clear: body["clear"]?.boolValue ?? true,
+                    submit: body["submit"]?.boolValue ?? false,
+                    waitMs: body["wait_ms"]?.intValue,
+                    sessionID: sessionID,
+                    profile: profile,
+                    call: call
+                )
+                phoneBrowserTurns[key]?.calls.insert(call)
+                let requestIDKey = id.stringValue ?? id.intValue.map(String.init)
+                if let requestIDKey {
+                    phoneBrowserJobsByRequestID[requestIDKey] = call
+                }
+                phoneBrowserJobs[call] = Task {
+                    defer {
+                        phoneBrowserJobs[call] = nil
+                        if let requestIDKey, phoneBrowserJobsByRequestID[requestIDKey] == call {
+                            phoneBrowserJobsByRequestID[requestIDKey] = nil
+                        }
+                    }
+                    let answer = await turn.tool.execute(request)
+                    guard socket === task else { return }
+                    guard phoneBrowserTurns[key] != nil, !Task.isCancelled, let answer,
+                          answer.utf8.count <= PhoneBrowserTool.maxAnswerBytes else {
+                        return send(.result(.object(["ok": .bool(false)])), to: id, on: task)
+                    }
+                    send(.result(.object(["ok": .bool(true), "value": .object([
+                        "call": .string(raw), "answer": .string(answer)
+                    ])])), to: id, on: task)
+                }
+                return
+            }
             if method == "plugin.request", params["plugin"] == .string("hermie-device"), params["name"] == .string("read") {
                 guard let key = params["payload"]?["id"]?.stringValue,
                       let pending = deviceReads[key], pending.session == params["session_id"]?.stringValue,
@@ -669,6 +787,23 @@ public actor GatewayClient {
                     send(.result(.object(["ok": .bool(true), "value": .object([
                         "id": .string(key), "answer": .string(answer)
                     ])])), to: id, on: task)
+                }
+                return
+            }
+            if method == "display.install.sudo", let active = displayInstallSudo, active.socket == socketIdentity {
+                let incomingKey = params["profile_key"]?.stringValue
+                if let expectedKey = active.profileKey, incomingKey != expectedKey {
+                    return send(.result(.object(["value": .string("")])), to: id, on: task)
+                }
+                let registrationID = active.id
+                guard await connectionIsTrusted(), socket === task, displayInstallSudo?.id == registrationID else {
+                    return send(.result(.object(["value": .string("")])), to: id, on: task)
+                }
+                displayInstallSudoJob?.cancel()
+                displayInstallSudoJob = Task { [weak self] in
+                    let answer = await active.handler()
+                    guard let self else { return }
+                    await self.replyDisplayInstallSudo(answer, registrationID: registrationID, to: id, on: task)
                 }
                 return
             }
@@ -741,7 +876,7 @@ public actor GatewayClient {
     /// A self-declared label: it selects guidance and grants nothing.
     #if os(iOS)
     private static let deviceTag = "dev-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
-    private static let formats = "cards-1+actions-1+orders-1+wallet-1+phone-1+\(deviceTag)"
+    private static let formats = "cards-1+actions-1+orders-1+wallet-1+phone-1+pbrowser-1+\(deviceTag)"
     #else
     private static let formats = "cards-1+actions-1+orders-1+wallet-1"
     #endif
@@ -914,7 +1049,11 @@ public actor GatewayClient {
         socket = nil
         for id in Array(macTurns.keys) { expireMacTool(id) }
         for id in Array(phoneTurns.keys) { expirePhoneTool(id) }
+        for id in Array(phoneBrowserTurns.keys) { expirePhoneBrowserTool(id) }
         deviceReads.removeAll()
+        displayInstallSudo = nil
+        displayInstallSudoJob?.cancel()
+        displayInstallSudoJob = nil
         lastFailure = reason == .notConnected ? nil : reason
         task.cancel(with: .goingAway, reason: nil)
         for waiting in pending.values { waiting.continuation.resume(throwing: reason) }

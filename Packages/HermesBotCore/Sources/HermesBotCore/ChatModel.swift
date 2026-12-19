@@ -600,13 +600,32 @@ public final class ChatModel {
     /// Live browser watch & takeover state for this chat (frames stay in memory only).
     public let browserWatch = BrowserWatchModel()
     public var browserWatchSessionID: String? { live?.chat.sessionID ?? liveStoredID }
+    private static func isWebBrowserTool(_ name: String) -> Bool {
+        name.hasPrefix("browser_") || name == "browser"
+    }
+
     private static func isBrowserTool(_ name: String) -> Bool {
-        name.hasPrefix("browser_") || name == "browser" || name == "hermie_wallet"
+        isWebBrowserTool(name) || name == "hermie_wallet"
     }
 
     /// True while the current turn (or an earlier carried-on turn) has invoked a browser or checkout tool.
     public var isUsingBrowser: Bool {
         turn?.tools.contains(where: Self.isBrowserTool) == true
+    }
+
+    /// True while the current turn has invoked an actual web browser tool (excluding wallet-only turns).
+    public var isUsingWebBrowser: Bool {
+        turn?.tools.contains(where: Self.isWebBrowserTool) == true
+    }
+
+    /// Latched true for this live session once a browser tool runs in this chat, so a quiet first-use
+    /// browser setup prompt remains actionable even after the turn settles.
+    public private(set) var usedBrowserInSession = false
+
+    public func noteBrowserUse() {
+        if !usedBrowserInSession {
+            usedBrowserInSession = true
+        }
     }
 
     /// True only when the shown active turn slice itself is still running and has invoked a
@@ -1942,6 +1961,7 @@ public final class ChatModel {
     /// `deliver` loop expires only its own follow-up grants when it finishes.
     private var addedMacTools: [Int: [(client: GatewayClient, id: String)]] = [:]
     private var addedPhoneTools: [Int: [(client: GatewayClient, id: String)]] = [:]
+    private var addedPhoneBrowserTools: [Int: [(client: GatewayClient, id: String)]] = [:]
 
     private enum TurnOrigin {
         case composer, retry, space, goal, deviceRead, commandOrChip, hidden
@@ -2026,13 +2046,17 @@ public final class ChatModel {
                         }
                         let addedMac: MacTool? = origin.allowsDeviceTools ? roster.macLink.tool(bot: target.profile, client: live.client, current: isCurrentTurn) : nil
                         let addedPhone: PhoneTool? = origin.allowsDeviceTools ? roster.deviceConnections?.tool(client: live.client, current: isCurrentTurn) : nil
+                        let addedPhoneBrowser: PhoneBrowserTool? = origin.allowsDeviceTools ? roster.deviceConnections?.phoneBrowserTool(client: live.client, current: isCurrentTurn) : nil
                         // Record before awaiting send so if the socket drops and `deliver`'s defer runs first,
                         // this follow-up's grant ID is already tracked (removed below on `.joined` or definite refusal).
                         if let addedPhone {
                             addedPhoneTools[thisSend, default: []].append((live.client, addedPhone.id))
                         }
+                        if let addedPhoneBrowser {
+                            addedPhoneBrowserTools[thisSend, default: []].append((live.client, addedPhoneBrowser.id))
+                        }
                         do {
-                            let receipt = try await live.client.send(text, in: live.chat, profile: target.profile, hidden: hidden, macTool: addedMac, phoneTool: addedPhone)
+                            let receipt = try await live.client.send(text, in: live.chat, profile: target.profile, hidden: hidden, macTool: addedMac, phoneTool: addedPhone, phoneBrowserTool: addedPhoneBrowser)
                             if let addedMac, receipt != .joined {
                                 if thisSend == sendCount, isFollowing {
                                     addedMacTools[thisSend, default: []].append((live.client, addedMac.id))
@@ -2046,6 +2070,14 @@ public final class ChatModel {
                                 } else if thisSend != sendCount || !isFollowing {
                                     addedPhoneTools[thisSend]?.removeAll { $0.id == addedPhone.id }
                                     Task { await live.client.expirePhoneTool(addedPhone.id) }
+                                }
+                            }
+                            if let addedPhoneBrowser {
+                                if receipt == .joined {
+                                    addedPhoneBrowserTools[thisSend]?.removeAll { $0.id == addedPhoneBrowser.id }
+                                } else if thisSend != sendCount || !isFollowing {
+                                    addedPhoneBrowserTools[thisSend]?.removeAll { $0.id == addedPhoneBrowser.id }
+                                    Task { await live.client.expirePhoneBrowserTool(addedPhoneBrowser.id) }
                                 }
                             }
                             arrived = true
@@ -2071,6 +2103,18 @@ public final class ChatModel {
                                     let stored = target.storedChat ?? BotChat(id: live.chat.sessionID)
                                     roster.preservePhoneTurns(
                                         [addedPhone.id], session: live.chat.sessionID, storedChat: stored,
+                                        profile: target.profile, target: target, chat: self,
+                                        turnNumber: thisSend, append: true
+                                    )
+                                }
+                            }
+                            if let addedPhoneBrowser {
+                                if definiteRefusal || stopRequested || thisSend != sendCount {
+                                    addedPhoneBrowserTools[thisSend]?.removeAll { $0.id == addedPhoneBrowser.id }
+                                } else if !isFollowing && !isAbandoned {
+                                    let stored = target.storedChat ?? BotChat(id: live.chat.sessionID)
+                                    roster.preservePhoneTurns(
+                                        [], browserIDs: [addedPhoneBrowser.id], session: live.chat.sessionID, storedChat: stored,
                                         profile: target.profile, target: target, chat: self,
                                         turnNumber: thisSend, append: true
                                     )
@@ -2347,12 +2391,14 @@ public final class ChatModel {
             }
             let mac = deviceTools ? roster.macLink.tool(bot: target.profile, client: client, current: isCurrentTurn) : nil
             let phone = deviceTools ? roster.deviceConnections?.tool(client: client, current: isCurrentTurn) : nil
+            let phoneBrowser = deviceTools ? roster.deviceConnections?.phoneBrowserTool(client: client, current: isCurrentTurn) : nil
             var acceptedReceipt: SendReceipt?
             var admissionUncertain = false
             var turnFinishedCleanly = false
             defer {
                 if let mac { Task { await client.expireMacTool(mac.id) } }
                 if let phone { Task { await client.expirePhoneTool(phone.id) } }
+                if let phoneBrowser { Task { await client.expirePhoneBrowserTool(phoneBrowser.id) } }
                 if let extraMacs = addedMacTools.removeValue(forKey: turnNumber) {
                     for extra in extraMacs {
                         Task { await extra.client.expireMacTool(extra.id) }
@@ -2362,14 +2408,21 @@ public final class ChatModel {
                 for extra in extraPhones {
                     Task { await extra.client.expirePhoneTool(extra.id) }
                 }
+                let extraPhoneBrowsers = addedPhoneBrowserTools.removeValue(forKey: turnNumber) ?? []
+                for extra in extraPhoneBrowsers {
+                    Task { await extra.client.expirePhoneBrowserTool(extra.id) }
+                }
                 if (accepted || admissionUncertain) && !turnFinishedCleanly && !stopRequested && !isAbandoned {
                     var preservedIDs: [String] = []
                     if let phone, acceptedReceipt != .joined { preservedIDs.append(phone.id) }
                     preservedIDs.append(contentsOf: extraPhones.map(\.id))
-                    if !preservedIDs.isEmpty {
-                        let stored = activeTarget.storedChat ?? BotChat(id: open.sessionID)
+                    var preservedBrowserIDs: [String] = []
+                    if let phoneBrowser, acceptedReceipt != .joined { preservedBrowserIDs.append(phoneBrowser.id) }
+                    preservedBrowserIDs.append(contentsOf: extraPhoneBrowsers.map(\.id))
+                    let stored = activeTarget.storedChat ?? BotChat(id: open.sessionID)
+                    if !preservedIDs.isEmpty || !preservedBrowserIDs.isEmpty {
                         roster.preservePhoneTurns(
-                            preservedIDs, session: open.sessionID, storedChat: stored,
+                            preservedIDs, browserIDs: preservedBrowserIDs, session: open.sessionID, storedChat: stored,
                             profile: activeTarget.profile, target: activeTarget, chat: self,
                             turnNumber: turnNumber
                         )
@@ -2381,7 +2434,7 @@ public final class ChatModel {
             let receipt: SendReceipt
             do {
                 receipt = try await client.send(message, in: open, profile: activeTarget.profile, pictures: pictures,
-                                                hidden: hidden, rewinding: rewinding?.rewind, fence: fence, deviceOffer: offer, deviceRead: deviceRead, deviceGuide: guide, macTool: mac, phoneTool: phone)
+                                                hidden: hidden, rewinding: rewinding?.rewind, fence: fence, deviceOffer: offer, deviceRead: deviceRead, deviceGuide: guide, macTool: mac, phoneTool: phone, phoneBrowserTool: phoneBrowser)
             } catch {
                 let definiteRefusal: Bool = switch error {
                 case GatewayError.unsupported, GatewayError.notConnected: true
@@ -3102,6 +3155,7 @@ public final class ChatModel {
     /// from or write to whatever gateway comes next.
     func abandon() {
         isAbandoned = true
+        usedBrowserInSession = false
         browserWatch.teardown()
         keepingSpace?.cancel()
         sending?.cancel()
