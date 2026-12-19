@@ -132,6 +132,237 @@ _SAMPLE_BROWSER_JPEG_B64 = (
 )
 
 
+def _default_browser_config():
+    return {
+        "browser": {
+            "inactivity_timeout": 120,
+            "command_timeout": 30,
+            "headed": False,
+            "use_real_profile": False,
+            "user_data_dir": "",
+            "engine": "auto",
+            "cdp_url": "",
+            "cloud_provider": "",
+        },
+        "bot_desktop": {
+            "geometry": "1440x900",
+            "auto_start": False,
+            "placement": "auto",
+        },
+    }
+
+
+BROWSER_SETTINGS = {
+    "configs": {
+        "default": _default_browser_config(),
+        "garden": _default_browser_config(),
+        "books": _default_browser_config(),
+        "trips": _default_browser_config(),
+    },
+    "desktop": {
+        "profile": "default",
+        "supported": False,
+        "installed": False,
+        "missing": [],
+        "running": False,
+        "display": None,
+        "geometry": "1440x900",
+        "install_command": None,
+        "browser": "/opt/hermes/tools/chromium/chrome",
+        "blocker": None,
+        "placement": "gateway",
+        "memory_available_mb": 6400,
+        "memory_limit_mb": 8192,
+    },
+    "real_browser_profile": True,
+    "real_browser_profile_blocker": None,
+    "can_update_hermes": True,
+    "config_unset": ["personalities"],
+    "config_file_tooling": True,
+}
+
+
+def seed_browser_settings():
+    d = BROWSER_SETTINGS["desktop"]
+    if BUSY_MODE in ("browser-linux-ready", "browser-paired-mac"):
+        BROWSER_SETTINGS["real_browser_profile"] = False
+        BROWSER_SETTINGS["real_browser_profile_blocker"] = "no_default_browser"
+        if BUSY_MODE == "browser-paired-mac":
+            d.update(supported=True, installed=True, running=True, display=":20", install_command=None)
+            BROWSER_SETTINGS["configs"]["default"]["browser"]["headed"] = True
+            BROWSER_SETTINGS["configs"]["default"]["bot_desktop"]["auto_start"] = True
+        else:
+            d.update(supported=True, installed=True, running=False, display=None, install_command=None)
+    elif BUSY_MODE in ("browser-linux-install", "browser-linux-install-fail", "browser-linux-install-drop"):
+        BROWSER_SETTINGS["real_browser_profile"] = False
+        BROWSER_SETTINGS["real_browser_profile_blocker"] = "no_default_browser"
+        BROWSER_SETTINGS["can_update_hermes"] = True
+        d.update(
+            supported=True,
+            installed=False,
+            missing=["Xvnc", "xfwm4"],
+            running=False,
+            display=None,
+            install_command="sudo apt-get install -y --no-install-recommends tigervnc-standalone-server xfce4-panel xfwm4",
+        )
+    elif BUSY_MODE in ("browser-docker", "browser-docker-nosudo"):
+        BROWSER_SETTINGS["real_browser_profile"] = False
+        BROWSER_SETTINGS["real_browser_profile_blocker"] = "no_default_browser"
+        BROWSER_SETTINGS["can_update_hermes"] = False
+        d.update(
+            supported=True,
+            installed=False,
+            missing=["Xvnc", "xfwm4"],
+            running=False,
+            display=None,
+            install_command="sudo apt-get install -y --no-install-recommends tigervnc-standalone-server xfce4-panel xfwm4",
+        )
+    elif BUSY_MODE == "browser-sandbox-missing":
+        # Upstream reports installed=True for terminal sandboxes even when the image lacks Xvnc.
+        BROWSER_SETTINGS["real_browser_profile"] = False
+        BROWSER_SETTINGS["real_browser_profile_blocker"] = "no_default_browser"
+        d.update(
+            supported=True,
+            installed=True,
+            missing=["Xvnc"],
+            running=False,
+            display=None,
+            placement="terminal:docker",
+            blocker="This sandbox image lacks the desktop stack. Use nousresearch/hermes-sandbox:desktop.",
+        )
+    elif BUSY_MODE == "browser-mac":
+        BROWSER_SETTINGS["real_browser_profile"] = True
+        BROWSER_SETTINGS["real_browser_profile_blocker"] = None
+        d.update(supported=False, installed=False, running=False)
+    elif BUSY_MODE == "browser-mac-safari":
+        BROWSER_SETTINGS["real_browser_profile"] = False
+        BROWSER_SETTINGS["real_browser_profile_blocker"] = "no_default_browser"
+        d.update(supported=False, installed=False, running=False)
+
+
+def browser_status_fields():
+    fields = {
+        "can_update_hermes": BROWSER_SETTINGS["can_update_hermes"],
+        "config_unset": BROWSER_SETTINGS["config_unset"],
+        "config_file_tooling": BROWSER_SETTINGS["config_file_tooling"],
+        "real_browser_profile": BROWSER_SETTINGS["real_browser_profile"],
+        "profiles": sorted(BROWSER_SETTINGS["configs"].keys()),
+    }
+    if BROWSER_SETTINGS["real_browser_profile_blocker"]:
+        fields["real_browser_profile_blocker"] = BROWSER_SETTINGS["real_browser_profile_blocker"]
+    return fields
+
+
+_MAC_BROWSER_HUB_LOCK = threading.Lock()
+_MAC_BROWSER_HUB = None
+
+
+def _get_mac_browser_hub():
+    global _MAC_BROWSER_HUB
+    with _MAC_BROWSER_HUB_LOCK:
+        if _MAC_BROWSER_HUB is None:
+            import tempfile as _tf
+            repo_root = Path(__file__).resolve().parent.parent
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            from Device.plugin import mac_browser as mb
+            tmp_dir = Path(_tf.mkdtemp(prefix="hermie-fake-gw-mac-browser-"))
+            _MAC_BROWSER_HUB = mb.MacBrowserHub(tmp_dir)
+        return _MAC_BROWSER_HUB
+
+
+def mac_browser_fixture_rpc(params):
+    hub = _get_mac_browser_hub()
+    from Device.plugin import mac_browser as mb
+    action = params.get("action")
+    result = mb.handle_mac_browser_rpc(hub, params)
+    # For UI screenshots when no live Mac relay has connected yet, present a realistic awake
+    # paired Mac so Settings → Browser shows the full Paired Mac row & active subtitle.
+    if action in ("status", "set_enabled") and result.get("ok") and not result.get("macs"):
+        enabled = bool(result.get("enabled"))
+        result["macs"] = [{
+            "id": "fixture-macbook-1",
+            "name": "Alex’s MacBook Air",
+            "mode": "dedicated",
+            "browser_name": "Google Chrome",
+            "running": enabled,
+            "available": True,
+            "last_error": "",
+        }]
+        result["active"] = enabled
+        result["active_mac"] = "Alex’s MacBook Air" if enabled else None
+        result["active_mode"] = "dedicated" if enabled else None
+        result["active_running"] = enabled
+    return result
+
+
+def mac_browser_e2e_probe(body):
+    """Run a real CDP round-trip through `MacBrowserHub`'s loopback tunnel into the connected Swift Mac relay."""
+    try:
+        return _mac_browser_e2e_probe_inner(body)
+    except Exception as exc:
+        import traceback
+        return 500, {"ok": False, "error": repr(exc), "trace": traceback.format_exc()}
+
+
+def _mac_browser_e2e_probe_inner(body):
+    hub = _get_mac_browser_hub()
+    from Device.plugin import mac_browser as mb
+    from Device.tests.test_mac_browser import _TestWSClient
+    data = body if isinstance(body, dict) else (json.loads(body.decode("utf-8")) if body else {})
+    profile_key = str(data.get("profile_key") or "e2e_bot")
+    route = hub.ensure_ready_tunnel(profile_key=profile_key, timeout=20.0)
+    if route is None:
+        return 503, {"ok": False, "error": "no_ready_route", "status": hub.status()}
+    client = _TestWSClient(route.url)
+    try:
+        client.send_text(json.dumps({"id": 1, "method": "Browser.getVersion", "params": {}}))
+        ver = None
+        for _ in range(10):
+            msg = json.loads(client.recv_text())
+            if msg.get("id") == 1:
+                ver = msg.get("result", {})
+                break
+        client.send_text(json.dumps({"id": 2, "method": "Target.createTarget", "params": {"url": "file:///etc/hosts"}}))
+        blocked = None
+        for _ in range(10):
+            msg = json.loads(client.recv_text())
+            if msg.get("id") == 2:
+                blocked = msg
+                break
+        client.send_text(json.dumps({"id": 3, "method": "Target.createTarget", "params": {"url": "about:blank"}}))
+        created = None
+        for _ in range(10):
+            msg = json.loads(client.recv_text())
+            if msg.get("id") == 3:
+                created = msg
+                break
+        return 200, {
+            "ok": True,
+            "route_url": route.url,
+            "slot_instance_id": route.slot_instance_id,
+            "user_agent": (ver or {}).get("userAgent", ""),
+            "blocked_file_error": (blocked or {}).get("error", {}).get("message", ""),
+            "created_target_id": (created or {}).get("result", {}).get("targetId", ""),
+            "confirmed_dead_before_stop": mb.is_confirmed_dead_tunnel_url(route.url),
+        }
+    finally:
+        client.close()
+
+
+def mac_browser_e2e_status(body):
+    hub = _get_mac_browser_hub()
+    from Device.plugin import mac_browser as mb
+    data = body if isinstance(body, dict) else (json.loads(body.decode("utf-8")) if body else {})
+    url = str(data.get("route_url") or "")
+    return 200, {
+        "ok": True,
+        "status": hub.status(),
+        "is_active": mb.is_active_tunnel_url(url) if url else False,
+        "is_confirmed_dead": mb.is_confirmed_dead_tunnel_url(url) if url else False,
+    }
+
+
 def browser_watch_rpc(params):
     action = params.get("action")
     viewer = str(params.get("viewer") or "")
@@ -1891,10 +2122,34 @@ class Handler(socketserver.StreamRequestHandler):
             MODEL_OPTIONS_RELEASE.set()
             return self.reply(200, {"released": True})
         if url.path == "/api/status":
-            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "gateway_running": True, "push_installs": PUSH["installs"], "restarts": PUSH["restarts"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES, "group_sends": GROUP_SENDS, "saved_key_providers": SAVED_KEY_PROVIDERS, "provider_connected": PROVIDER_CONNECTED, "oauth_ended": OAUTH_ENDED, "model_options_reads": MODEL_OPTIONS_READS, "profiles_configured": PROFILES_CONFIGURED, "overtaken": OVERTAKEN, **install_id()})
+            extra = {} if BUSY_MODE == "browser-old" else browser_status_fields()
+            return self.reply(200, {"version": VERSION, "auth_required": True, "auth_providers": ["session-token"], "gateway_running": True, "push_installs": PUSH["installs"], "restarts": PUSH["restarts"], "interrupts": INTERRUPTS, "refreshes": REFRESHES, "order": ORDER, "answers": ANSWERS, "open_requests": len(REQUESTS), "resumes": RESUMES, "group_sends": GROUP_SENDS, "saved_key_providers": SAVED_KEY_PROVIDERS, "provider_connected": PROVIDER_CONNECTED, "oauth_ended": OAUTH_ENDED, "model_options_reads": MODEL_OPTIONS_READS, "profiles_configured": PROFILES_CONFIGURED, "overtaken": OVERTAKEN, **extra, **install_id()})
         if url.path == "/api/auth/providers":
             # Like a real gateway that takes only a token: no ways of signing in are listed.
             return self.reply(200, {"providers": []})
+        if url.path == "/fixture/phone-browser-demo" and request[0] == "GET":
+            html = (
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Northstar Demo Flights</title>"
+                "<style>body{font-family:-apple-system,sans-serif;padding:24px;background:#f8fafc;color:#0f172a}"
+                "input,button{font-size:16px;padding:10px 14px;border-radius:10px;border:1px solid #cbd5e1}"
+                "button{background:#2563eb;color:#fff;border:none;margin-left:8px}</style></head><body>"
+                "<h1>Northstar Demo Flight Search</h1>"
+                "<p>Enter a destination to verify live iPhone WKWebView browsing.</p>"
+                "<form id='f' onsubmit='event.preventDefault();runSearch()'>"
+                "<input id='dest' name='destination' placeholder='Destination' />"
+                "<button id='go' type='submit'>Search Flights</button></form>"
+                "<div id='out' style='margin-top:16px;font-weight:600'>Ready</div>"
+                "<script>function runSearch(){const d=document.getElementById('dest').value||'Anywhere';"
+                "document.getElementById('out').textContent='Found 3 nonstop flights to '+d+' via iPhone WebKit ('+navigator.userAgent.slice(0,40)+')';}</script>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.wfile.write(
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len(html)}\r\nConnection: close\r\n\r\n".encode()
+                + html
+            )
+            return
         if url.path == "/api/ws":
             if BUSY_MODE.startswith("tickets"):
                 # Hermes on the same Mac: no token, a pass named as a second protocol.
@@ -1918,6 +2173,10 @@ class Handler(socketserver.StreamRequestHandler):
             code, data = WATCH.respond(body)
             self.wfile.write(f"HTTP/1.1 {code} X\r\nCache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
             return
+        if BUSY_MODE == "browser-paired-mac" and url.path == "/fixture/mac-browser-e2e" and request[0] == "POST":
+            return self.reply(*mac_browser_e2e_probe(body))
+        if BUSY_MODE == "browser-paired-mac" and url.path == "/fixture/mac-browser-e2e-status" and request[0] == "POST":
+            return self.reply(*mac_browser_e2e_status(body))
         self.read(url, method=request[0], body=body)
 
     def read(self, url, method="GET", body=None):
@@ -2005,6 +2264,32 @@ class Handler(socketserver.StreamRequestHandler):
                 return self.reply(200, {"ok": True, "plugin_name": "hermes-bot-push", "enabled": True})
             return self.reply(200, {"ok": True, "plugin_name": "hermes-bot-push", "enabled": True, "gateway_reloaded": reloaded, "restart_required": not reloaded,
                                     "activation": activation, "missing_env": []})
+        if parts == ["api", "config"] and method == "GET":
+            if BUSY_MODE == "browser-old":
+                return self.reply(404, {"detail": "Not found"})
+            q = parse_qs(url.query)
+            profile = (q.get("profile") or ["default"])[0] or "default"
+            cfg = BROWSER_SETTINGS["configs"].get(profile)
+            if cfg is None:
+                return self.reply(404, {"detail": f"Unknown profile {profile}"})
+            return self.reply(200, cfg)
+        if parts == ["api", "config"] and method == "PUT":
+            if BUSY_MODE == "browser-old":
+                return self.reply(404, {"detail": "Not found"})
+            q = parse_qs(url.query)
+            profile = (q.get("profile") or ["default"])[0] or "default"
+            cfg = BROWSER_SETTINGS["configs"].get(profile)
+            if cfg is None:
+                return self.reply(404, {"detail": f"Unknown profile {profile}"})
+            incoming = body.get("config") if isinstance(body, dict) else None
+            if not isinstance(incoming, dict):
+                return self.reply(400, {"detail": "config object required"})
+            for section, values in incoming.items():
+                if isinstance(values, dict) and isinstance(cfg.get(section), dict):
+                    cfg[section].update(values)
+                else:
+                    cfg[section] = values
+            return self.reply(200, {"ok": True})
         if parts == ["api", "gateway", "restart"] and method == "POST":
             plugin = push_plugin()
             PUSH["restarts"] += 1
@@ -2295,7 +2580,7 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{chosen}\r\n".encode())
         # "authority": chats go through the gateway's session authority, as on a gateway that
         # hosts its own listener.
-        ready = {"session_authority": True} if BUSY_MODE in ("authority", "browser-live") else {}
+        ready = {"session_authority": True} if BUSY_MODE in ("authority", "browser-live", "browser-paired-mac") else {}
         # "+late-ready" after a mode: the greeting comes a moment after the connection opens.
         if LATE_READY:
             time.sleep(LATE_READY)
@@ -2338,9 +2623,85 @@ class Handler(socketserver.StreamRequestHandler):
             elif BUSY_MODE == "authority" and method == "plugin.hermie-device.capabilities":
                 self.result(frame, {"ok": True, "version": "0.12.0", "tools": ["hermie_mac", "hermie_phone"], "browser_view": True})
             elif BUSY_MODE == "browser-live" and method == "plugin.hermie-device.capabilities":
-                self.result(frame, {"ok": True, "version": "0.12.0", "tools": ["hermie_mac", "hermie_phone"], "browser_view": True})
+                self.result(frame, {"ok": True, "version": "0.13.0", "tools": ["hermie_mac", "hermie_phone"], "browser_view": True, "mac_browser": False})
             elif BUSY_MODE == "browser-live" and method == "plugin.hermie-device.browser":
                 self.result(frame, browser_watch_rpc(params))
+            elif BUSY_MODE == "browser-paired-mac" and method == "plugin.hermie-device.capabilities":
+                self.result(frame, {
+                    "ok": True,
+                    "version": "0.14.0",
+                    "tools": ["hermie_mac", "hermie_phone", "hermie_phone_browser"],
+                    "browser_view": True,
+                    "mac_browser": True,
+                    "phone_browser": True,
+                })
+            elif BUSY_MODE == "browser-paired-mac" and method == "plugin.hermie-device.mac_browser":
+                self.result(frame, mac_browser_fixture_rpc(params))
+            elif BUSY_MODE == "browser-paired-mac" and method == "plugin.hermie-device.mac_host":
+                self.result(frame, {"ok": True, "macs": []})
+            elif method == "display.status" and BUSY_MODE != "browser-old":
+                self.result(frame, dict(BROWSER_SETTINGS["desktop"]))
+            elif method == "display.start" and BUSY_MODE != "browser-old":
+                d = BROWSER_SETTINGS["desktop"]
+                if not d["supported"] or not d["installed"]:
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 5300, "message": "Screen packages not installed"}})
+                else:
+                    d["running"] = True
+                    d["display"] = ":20"
+                    self.result(frame, dict(d))
+            elif method == "display.stop" and BUSY_MODE != "browser-old":
+                d = BROWSER_SETTINGS["desktop"]
+                d["running"] = False
+                d["display"] = None
+                self.result(frame, dict(d))
+            elif method == "display.install" and BUSY_MODE != "browser-old":
+                d = BROWSER_SETTINGS["desktop"]
+                if not d["supported"]:
+                    self.send({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": 5300, "message": "Bot Desktop runs on Linux gateway hosts only"}})
+                else:
+                    profile_key = "/opt/data"
+                    self.result(frame, {"started": True, "command": d["install_command"], "profile_key": profile_key})
+                    def run_install(conn=self, pkey=profile_key):
+                        time.sleep(0.05)
+                        if BUSY_MODE in ("browser-docker", "browser-docker-nosudo"):
+                            conn.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "display.install.log", "payload": {"profile_key": pkey, "line": f"install needs root and this host has no sudo; run on the host as root: {(d['install_command'] or '').removeprefix('sudo ')}"}}})
+                            conn.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "display.install.done", "payload": {"profile_key": pkey, "code": -2, "status": dict(d)}}})
+                            return
+                        rid = "srq-display-" + uuid.uuid4().hex[:8]
+                        wait = threading.Event()
+                        slot = {"id": rid, "method": "display.install.sudo", "chat": "", "kind": "request", "event": wait, "result": None}
+                        REQUESTS[rid] = slot
+                        conn.send({"jsonrpc": "2.0", "id": rid, "method": "display.install.sudo", "params": {"profile_key": pkey}})
+                        wait.wait(timeout=10)
+                        REQUESTS.pop(rid, None)
+                        res = slot.get("result") or {}
+                        note_answer("display.install.sudo", res)
+                        pw = res.get("value", "") if isinstance(res, dict) else ""
+                        if not pw:
+                            conn.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "display.install.done", "payload": {"profile_key": pkey, "code": -1, "status": dict(d)}}})
+                            return
+                        if BUSY_MODE == "browser-linux-install-fail":
+                            conn.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "display.install.log", "payload": {"profile_key": pkey, "line": "E: Unable to locate package tigervnc-standalone-server"}}})
+                            conn.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "display.install.done", "payload": {"profile_key": pkey, "code": 100, "status": dict(d)}}})
+                            return
+                        conn.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "display.install.log", "payload": {"profile_key": pkey, "line": "Setting up tigervnc-standalone-server..."}}})
+                        if BUSY_MODE == "browser-linux-install-drop":
+                            time.sleep(0.05)
+                            try:
+                                conn.connection.shutdown(2)
+                            except OSError:
+                                pass
+                            time.sleep(0.05)
+                            d["installed"] = True
+                            d["missing"] = []
+                            d["install_command"] = None
+                            return
+                        time.sleep(0.05)
+                        d["installed"] = True
+                        d["missing"] = []
+                        d["install_command"] = None
+                        conn.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "display.install.done", "payload": {"profile_key": pkey, "code": 0, "status": dict(d)}}})
+                    threading.Thread(target=run_install, daemon=True).start()
             elif BUSY_MODE == "devices" and method == "hermie.device.describe":
                 self.result(frame, DEVICE_AUDIENCE)
             elif BUSY_MODE == "devices" and method == "hermie.device.audit":
@@ -3158,7 +3519,7 @@ class Handler(socketserver.StreamRequestHandler):
             # As the real gateway does: a stop drops a message that was waiting, without a word.
             try:
                 if not (status == "queued" and DROPS.get(chat_id, 0) != drops):
-                    device = BUSY_MODE == "authority" or (BUSY_MODE == "devices" and status == "streaming")
+                    device = BUSY_MODE in ("authority", "browser-paired-mac") or (BUSY_MODE == "devices" and status == "streaming")
                     self.answer(chat_id, text, stopped, hidden, frame.get("params") if device else None)
                 while True:
                     # A message the bot was turned to in its last moments still gets its answer;
@@ -3307,6 +3668,43 @@ class Handler(socketserver.StreamRequestHandler):
             phone_key = submission.split(":", 1)[1].split("+", 1)[0]
         elif "+phone:" in submission:
             phone_key = submission.split("+phone:", 1)[1].split("+", 1)[0]
+        pbrowser_key = None
+        if submission.startswith("hermie-pbrowser-v1:"):
+            pbrowser_key = submission.split(":", 1)[1].split("+", 1)[0]
+        elif "+pbrowser:" in submission:
+            pbrowser_key = submission.split("+pbrowser:", 1)[1].split("+", 1)[0]
+        if BUSY_MODE == "browser-paired-mac" and pbrowser_key and "phone browser demo" in text.lower():
+            def _pb(extra, timeout=20):
+                c = str(uuid.uuid4()).upper()
+                pl = {"profile": device_params["profile"], "id": pbrowser_key, "call": c, **extra}
+                res = self.ask(chat_id, "plugin.request", {"plugin": "hermie-device", "name": "phone_browser", "payload": pl}, timeout, emit, stopped)
+                if not isinstance(res, dict) or not res.get("ok"):
+                    return None
+                val = res.get("value") or {}
+                if val.get("call") != c:
+                    return None
+                try:
+                    return json.loads(val.get("answer", "{}"))
+                except Exception:
+                    return None
+
+            port = self.server.server_address[1]
+            nav = _pb({"action": "navigate", "url": f"http://127.0.0.1:{port}/fixture/phone-browser-demo"})
+            snap1 = _pb({"action": "snapshot"}) if nav and nav.get("ok") else None
+            typed = _pb({"action": "type", "ref": "@e1", "text": "Tokyo", "clear": True, "submit": False}) if snap1 and snap1.get("ok") else None
+            clicked = _pb({"action": "click", "ref": "@e2"}) if typed and typed.get("ok") else None
+            snap2 = _pb({"action": "snapshot"}) if clicked and clicked.get("ok") else None
+            shot = _pb({"action": "screenshot"}) if snap2 and snap2.get("ok") else None
+            if snap2 and snap2.get("ok") and shot and shot.get("ok") and shot.get("image_base64"):
+                b64_len = len(shot["image_base64"])
+                out_text = snap2.get("text", "")
+                reply = f"iPhone WKWebView live E2E succeeded ({b64_len} b64 bytes): {out_text}"
+            else:
+                reply = f"Phone browser demo failed: nav={nav} snap1={bool(snap1)} typed={typed} clicked={clicked} shot={bool(shot)}"
+            steps = ["browser_navigate", "browser_snapshot"]
+        elif BUSY_MODE == "browser-paired-mac" and "phone browser demo" in text.lower():
+            reply = "This iPhone browser is turned off (no pbrowser grant attached); fell back to server Bot Browser."
+            steps = []
         if BUSY_MODE == "authority" and phone_key and text == "Check my phone calendar":
             call = str(uuid.uuid4()).upper()
             payload = {"profile": device_params["profile"], "id": phone_key, "source": "calendar", "query": "", "call": call}
@@ -4189,6 +4587,7 @@ if __name__ == "__main__":
         changed("chat-main")
     if BUSY_MODE in ("groups", "groups-work", "groups-more", "groups-no-driver", "groups-pages", "groups-unheard", "groups-no-revisions", "groups-not-kept", "groups-no-edits"):
         seed_groups()
+    seed_browser_settings()
     REDIRECT_TO = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0
     if BUSY_MODE.endswith("+late-ready"):
         BUSY_MODE, LATE_READY = BUSY_MODE[:-len("+late-ready")], 0.3

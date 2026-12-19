@@ -179,6 +179,16 @@ struct Root: View {
                                     guard let sources, let phone else { return nil }
                                     return await PhoneToolEngine.handle(request, sources: sources, phone: phone, valid: valid)
                                 }
+                                sources.phoneBrowserHandler = { [weak sources] request, valid in
+                                    guard let sources else { return nil }
+                                    return await PhoneBrowserEngine.shared.handle(request, sources: sources, valid: valid)
+                                }
+                                sources.onPhoneBrowserDisabled = { scopeKey, closeLiveViews in
+                                    PhoneBrowserEngine.shared.handleScopeDisabled(scopeKey: scopeKey, closeLiveViews: closeLiveViews)
+                                }
+                                roster.onClearPhoneBrowserData = { scopeKey, profiles in
+                                    await PhoneBrowserEngine.shared.clearAllData(scopeKey: scopeKey, profiles: profiles)
+                                }
                             }
                         }
                         if sources.active { sources.companion?.refresh() }
@@ -193,6 +203,16 @@ struct Root: View {
                             sources.phoneToolHandler = { [weak sources, weak phone] request, valid in
                                 guard let sources, let phone else { return nil }
                                 return await PhoneToolEngine.handle(request, sources: sources, phone: phone, valid: valid)
+                            }
+                            sources.phoneBrowserHandler = { [weak sources] request, valid in
+                                guard let sources else { return nil }
+                                return await PhoneBrowserEngine.shared.handle(request, sources: sources, valid: valid)
+                            }
+                            sources.onPhoneBrowserDisabled = { scopeKey, closeLiveViews in
+                                PhoneBrowserEngine.shared.handleScopeDisabled(scopeKey: scopeKey, closeLiveViews: closeLiveViews)
+                            }
+                            roster.onClearPhoneBrowserData = { scopeKey, profiles in
+                                await PhoneBrowserEngine.shared.clearAllData(scopeKey: scopeKey, profiles: profiles)
                             }
                             if sources.active { sources.companion?.refresh() }
                         }
@@ -288,7 +308,20 @@ struct Root: View {
             default: break
             }
         }
+        .onAppear {
+            if roster.deviceAccessFolder == nil {
+                roster.deviceAccessFolder = URL.applicationSupportDirectory.appending(path: "DeviceAccess", directoryHint: .isDirectory)
+            }
+            if roster.onClearPhoneBrowserData == nil {
+                roster.onClearPhoneBrowserData = { scopeKey, profiles in
+                    await PhoneBrowserEngine.shared.clearAllData(scopeKey: scopeKey, profiles: profiles)
+                }
+            }
+        }
         .onChange(of: scenePhase, initial: true) {
+            // Face ID, Password AutoFill, and Apple authorization sheets briefly set `.inactive`;
+            // keep the in-app browser alive during `.inactive` and cancel only on `.background`.
+            PhoneBrowserEngine.shared.setAppActive(scenePhase != .background)
             if let sources = roster.deviceConnections {
                 // Apple's authorization sheets temporarily make the app inactive.
                 if scenePhase == .background { sources.active = false }
@@ -317,6 +350,15 @@ struct Root: View {
             guard scenePhase == .active else { return }
             TelemetryModel.shared.appBecameActive()
             Task { await push.opened() }
+        }
+        .sheet(isPresented: Binding(
+            get: { PhoneBrowserEngine.shared.presentedKey != nil },
+            set: { if !$0 { PhoneBrowserEngine.shared.presentedKey = nil } }
+        )) {
+            if let key = PhoneBrowserEngine.shared.presentedKey {
+                PhoneBrowserSheet(key: key)
+                    .id(key)
+            }
         }
     }
 }

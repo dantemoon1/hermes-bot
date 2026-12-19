@@ -3,6 +3,37 @@ import Observation
 import HermesKit
 import Security
 
+/// How this Mac hosts browser sessions for a remote Hermes gateway while awake.
+public enum MacBrowserProfile: String, Codable, Equatable, Sendable, CaseIterable, Identifiable {
+    /// Isolated persistent profile dedicated to bots (`~/Library/Application Support/Hermie/mac-browser/...`).
+    case dedicated
+    /// Explicit local opt-in snapshot of this Mac's default Chrome/Brave/Edge profile.
+    case realProfile
+    /// Never host browser sessions for remote bots on this Mac.
+    case off
+
+    public var id: String { rawValue }
+
+    /// Wire mode string advertised to `plugin.hermie-device.mac_browser`.
+    public var wireMode: String? {
+        switch self {
+        case .dedicated: "dedicated"
+        case .realProfile: "real_profile"
+        case .off: nil
+        }
+    }
+}
+
+/// Why `MacLink` notified the Mac browser host / relay of a lifecycle or policy transition.
+public enum MacBrowserPolicyTrigger: Sendable, Equatable {
+    /// Explicit policy change, sleep pause, Keychain failure, scope switch, or sign-out.
+    case policyChanged
+    /// Startup / reconnect reconciliation after loading saved state for the active gateway scope.
+    case reconciled
+    /// Transport-only reconnect on the same gateway; preserve surviving browser instances.
+    case transportReset
+}
+
 /// Direct Hermes-to-Mac host connection scoped to one authenticated gateway installation.
 /// On Mac, polls `mac_host` while remote access is enabled so any of the user's devices
 /// (iPhone, iPad, Mac, even after locking the phone) can reach this Mac without QR pairing.
@@ -12,11 +43,18 @@ import Security
         var hostID: UUID = UUID()
         var remoteAccess: Bool = true
         var fullAccess: Bool = false
+        var browserProfile: MacBrowserProfile = .dedicated
 
-        init(hostID: UUID = UUID(), remoteAccess: Bool = true, fullAccess: Bool = false) {
+        init(
+            hostID: UUID = UUID(),
+            remoteAccess: Bool = true,
+            fullAccess: Bool = false,
+            browserProfile: MacBrowserProfile = .dedicated
+        ) {
             self.hostID = hostID
             self.remoteAccess = remoteAccess
             self.fullAccess = fullAccess
+            self.browserProfile = browserProfile
         }
 
         init(from decoder: Decoder) throws {
@@ -24,35 +62,45 @@ import Security
             hostID = try container.decodeIfPresent(UUID.self, forKey: .hostID) ?? UUID()
             remoteAccess = try container.decodeIfPresent(Bool.self, forKey: .remoteAccess) ?? true
             fullAccess = try container.decodeIfPresent(Bool.self, forKey: .fullAccess) ?? false
+            browserProfile = try container.decodeIfPresent(MacBrowserProfile.self, forKey: .browserProfile) ?? .dedicated
         }
     }
 
     /// Start fail-closed until `prepare()` reads Keychain (or initializes the default on a fresh install).
-    private var saved = Saved(remoteAccess: false, fullAccess: false)
+    private var saved = Saved(remoteAccess: false, fullAccess: false, browserProfile: .off)
     @ObservationIgnored private let persist: (Data, String) throws -> Void
     @ObservationIgnored private let loadRecord: (String) throws -> Data?
     @ObservationIgnored private let removeRecord: (String) -> Void
     @ObservationIgnored private let isRevokedRecord: (String) -> Bool
     @ObservationIgnored private let setRevokedRecord: (Bool, String) -> Void
     @ObservationIgnored private var host: MacHostTransport?
+    @ObservationIgnored private var lastKnownScope: String?
     @ObservationIgnored private var listenerOwner: UUID?
     @ObservationIgnored private var activeRemoteWork: Task<MacReply, Never>?
     private var generation = 0
     private var accessRevision = 0
+    private var browserAccessRevision = 0
 
     public var revision: Int { generation }
     public var commandRevision: Int { accessRevision }
+    public var browserRevision: Int { browserAccessRevision }
     public private(set) var available = false
+    public private(set) var supportsBrowserRouting = false
     public private(set) var storageFailed = false
+    public var snapshotCleanupError: String?
     public private(set) var onlineMacs: [MacHostInfo] = []
     public var hasScope: Bool { host != nil }
+    public var scopeKey: String? { host?.scope }
     public var remoteAccess: Bool { saved.remoteAccess }
     public var fullAccess: Bool { saved.fullAccess }
+    public var browserProfile: MacBrowserProfile { saved.browserProfile }
     public var hasOnlineMac: Bool { !onlineMacs.isEmpty }
     public var hostID: String { saved.hostID.uuidString.uppercased() }
 
     public typealias Handler = @MainActor (MacLookup) async -> MacReply
     @ObservationIgnored public var local: Handler?
+    /// Invoked immediately on Mac whenever remote access, browser profile, pause, or scope reset changes.
+    @ObservationIgnored public var onBrowserPolicyChange: (@MainActor (_ scope: String?, _ remoteAccess: Bool, _ profile: MacBrowserProfile, _ trigger: MacBrowserPolicyTrigger) -> Void)?
 
     init() {
         persist = LocalRecord.write
@@ -77,20 +125,32 @@ import Security
         self.isRevokedRecord = isRevoked
         self.setRevokedRecord = setRevoked
         self.host = transport
+        self.lastKnownScope = transport.scope
         self.saved = Saved(remoteAccess: remoteAccess, fullAccess: false)
     }
 
     public func prepare(_ roster: RosterModel) async {
         let start = generation
         guard let transport = await MacHostTransport.gateway(roster), !Task.isCancelled, start == generation else { return }
-        if host?.scope != transport.scope, host != nil { reset() }
+        if let priorScope = host?.scope ?? lastKnownScope, priorScope != transport.scope {
+            reset(forget: false, preserveBrowser: false)
+        }
+        let settledGeneration = generation
         if host == nil || storageFailed {
             host = transport
+            lastKnownScope = transport.scope
             #if os(macOS)
             loadSavedState(for: transport.scope)
             #endif
         }
+        let browserSupported = await roster.webClient?.supportsMacBrowserPlugin() ?? false
+        if generation == settledGeneration {
+            supportsBrowserRouting = browserSupported
+        }
         await refreshStatus()
+        #if os(macOS)
+        onBrowserPolicyChange?(transport.scope, saved.remoteAccess, saved.browserProfile, .reconciled)
+        #endif
     }
 
     #if os(macOS)
@@ -102,21 +162,23 @@ import Security
                 if isRevokedRecord(scope) {
                     saved.remoteAccess = false
                     saved.fullAccess = false
+                    saved.browserProfile = .off
                 }
             } else if isRevokedRecord(scope) {
                 // A previous revocation failed Keychain persistence; stay disabled even after Keychain recovers.
-                saved = Saved(hostID: saved.hostID, remoteAccess: false, fullAccess: false)
+                saved = Saved(hostID: saved.hostID, remoteAccess: false, fullAccess: false, browserProfile: .off)
             } else {
-                // Brand-new installation with no saved preference defaults remoteAccess ON, fullAccess OFF.
-                let fresh = Saved(remoteAccess: true, fullAccess: false)
+                // Brand-new installation with no saved preference defaults remoteAccess ON, fullAccess OFF,
+                // and isolated dedicated browser hosting ON (real-profile personal cookies remain opt-in).
+                let fresh = Saved(remoteAccess: true, fullAccess: false, browserProfile: .dedicated)
                 if !save(fresh) {
-                    saved = Saved(hostID: fresh.hostID, remoteAccess: false, fullAccess: false)
+                    saved = Saved(hostID: fresh.hostID, remoteAccess: false, fullAccess: false, browserProfile: .off)
                 }
             }
         } catch {
             // Fail closed if the saved preference cannot be read from Keychain.
             storageFailed = true
-            saved = Saved(hostID: saved.hostID, remoteAccess: false, fullAccess: false)
+            saved = Saved(hostID: saved.hostID, remoteAccess: false, fullAccess: false, browserProfile: .off)
         }
     }
     #endif
@@ -144,6 +206,7 @@ import Security
         var next = saved
         next.remoteAccess = enabled
         accessRevision += 1
+        browserAccessRevision += 1
         if !enabled {
             activeRemoteWork?.cancel()
             activeRemoteWork = nil
@@ -153,6 +216,7 @@ import Security
             let id = saved.hostID.uuidString.uppercased()
             Task { try? await host.offline(hostID: id) }
         }
+        onBrowserPolicyChange?(host?.scope, saved.remoteAccess, saved.browserProfile, .policyChanged)
     }
 
     public func setFullAccess(_ enabled: Bool) {
@@ -161,6 +225,15 @@ import Security
         next.fullAccess = enabled
         accessRevision += 1
         _ = save(next)
+    }
+
+    public func setBrowserProfile(_ profile: MacBrowserProfile) {
+        guard profile != browserProfile else { return }
+        var next = saved
+        next.browserProfile = profile
+        browserAccessRevision += 1
+        _ = save(next)
+        onBrowserPolicyChange?(host?.scope, saved.remoteAccess, saved.browserProfile, .policyChanged)
     }
     #endif
 
@@ -216,12 +289,14 @@ import Security
             setRevokedRecord(true, host.scope)
             activeRemoteWork?.cancel()
             activeRemoteWork = nil
-            saved = Saved(hostID: saved.hostID, remoteAccess: false, fullAccess: false)
+            saved = Saved(hostID: saved.hostID, remoteAccess: false, fullAccess: false, browserProfile: .off)
             accessRevision += 1
+            browserAccessRevision += 1
             storageFailed = true
             #if os(macOS)
             let id = saved.hostID.uuidString.uppercased()
             Task { try? await host.offline(hostID: id) }
+            onBrowserPolicyChange?(host.scope, false, .off, .policyChanged)
             #endif
             return false
         }
@@ -237,31 +312,49 @@ import Security
         if let host {
             let id = saved.hostID.uuidString.uppercased()
             Task { try? await host.offline(hostID: id) }
+            onBrowserPolicyChange?(host.scope, false, saved.browserProfile, .policyChanged)
         }
         #endif
     }
 
-    func reset(forget: Bool = false) {
+    func reset(forget: Bool = false, preserveBrowser: Bool = false) {
         let previousHost = host
+        let previousScope = previousHost?.scope ?? lastKnownScope
         let previousID = saved.hostID.uuidString.uppercased()
         listenerOwner = nil
         activeRemoteWork?.cancel()
         activeRemoteWork = nil
         generation += 1
-        if forget, let previousHost {
-            removeRecord(previousHost.scope)
-            setRevokedRecord(false, previousHost.scope)
+        browserAccessRevision += 1
+        if forget, let scope = previousScope {
+            removeRecord(scope)
+            setRevokedRecord(false, scope)
         }
         #if os(macOS)
         if let previousHost {
             Task { try? await previousHost.offline(hostID: previousID) }
         }
+        if preserveBrowser {
+            if let previousHost {
+                onBrowserPolicyChange?(previousHost.scope, saved.remoteAccess, saved.browserProfile, .transportReset)
+            }
+        } else if let scope = previousScope {
+            lastKnownScope = nil
+            onBrowserPolicyChange?(scope, false, forget ? .off : saved.browserProfile, .policyChanged)
+        }
         #endif
+        if preserveBrowser {
+            lastKnownScope = previousScope
+        } else {
+            lastKnownScope = nil
+        }
         host = nil
         available = false
+        supportsBrowserRouting = false
         storageFailed = false
+        snapshotCleanupError = nil
         onlineMacs = []
-        saved = Saved(remoteAccess: false, fullAccess: false)
+        saved = Saved(remoteAccess: false, fullAccess: false, browserProfile: .off)
     }
 
     #if os(macOS)

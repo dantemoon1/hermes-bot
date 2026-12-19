@@ -167,15 +167,32 @@ struct ChatView: View {
     let target: ChatTarget
     let roster: RosterModel
     @Binding var reactionPicker: ReactionPickerTarget?
+    var openBrowserSettings: (() -> Void)?
 
-    init(target: ChatTarget, roster: RosterModel, reactionPicker: Binding<ReactionPickerTarget?>) {
+    init(
+        target: ChatTarget,
+        roster: RosterModel,
+        reactionPicker: Binding<ReactionPickerTarget?>,
+        openBrowserSettings: (() -> Void)? = nil
+    ) {
         self.target = target
         self.roster = roster
         _reactionPicker = reactionPicker
+        self.openBrowserSettings = openBrowserSettings
     }
 
-    init(bot: Bot, roster: RosterModel, reactionPicker: Binding<ReactionPickerTarget?>) {
-        self.init(target: ChatTarget(bot), roster: roster, reactionPicker: reactionPicker)
+    init(
+        bot: Bot,
+        roster: RosterModel,
+        reactionPicker: Binding<ReactionPickerTarget?>,
+        openBrowserSettings: (() -> Void)? = nil
+    ) {
+        self.init(
+            target: ChatTarget(bot),
+            roster: roster,
+            reactionPicker: reactionPicker,
+            openBrowserSettings: openBrowserSettings
+        )
     }
     /// Raised by Try Again. Part of the load's identity, so a retry is cancelled like any
     /// other load when another bot is selected.
@@ -296,6 +313,10 @@ struct ChatView: View {
                                 activity: chat.browserWatchActivity
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if chat.usedBrowserInSession, let browserPrompt = roster.browserPromptModel {
+                            browserSetupCard(browserPrompt, theme: theme)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if let progress = chat.progress, !chat.absorbsLiveBrowserNarration {
                             WorkingMark(progress)
@@ -578,8 +599,18 @@ struct ChatView: View {
             await chat.load(target, from: roster)
             new.place(in: chat)
         }
-        .task(id: "\(chat.viewID):\(roster.loadCount):\(roster.connectionGeneration):\(chat.browserWatchSessionID ?? ""):\(chat.isWorking):\(chat.isUsingBrowser)") {
+        .task(id: "\(chat.viewID):\(roster.loadCount):\(roster.connectionGeneration):\(chat.browserWatchSessionID ?? ""):\(chat.isWorking):\(chat.isUsingBrowser):\(chat.isUsingWebBrowser)") {
+            if chat.isUsingWebBrowser || chat.browserWatch.isVisibleInChat || chat.usedBrowserInSession {
+                chat.noteBrowserUse()
+                roster.checkBrowserSetupIfNeeded()
+            }
             await chat.browserWatch.observe(chat: chat, target: target, roster: roster)
+        }
+        .onChange(of: chat.browserWatch.isVisibleInChat) { _, visible in
+            if visible {
+                chat.noteBrowserUse()
+                roster.checkBrowserSetupIfNeeded()
+            }
         }
         // On Mac, keep watching when the window stays visible beside another app; pause when hidden or off-screen.
         .onAppear {
@@ -738,6 +769,49 @@ struct ChatView: View {
     /// Where the part of the chat nothing floats over begins: below the fade, or below the
     /// field for finding where it sits under the bot's name (56 down, 38 tall).
     static func clearTop(_ isFinding: Bool) -> CGFloat { isFinding ? max(fade, 56 + 38 + 4) : fade }
+
+    /// Quiet first-browser-use prompt shown once per gateway `installID` when a bot browses
+    /// on stock throwaway headless defaults.
+    private func browserSetupCard(_ browserModel: BrowserSettingsModel, theme: Theme) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "globe")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.secondaryText)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+                Text(browserModel.browserUsePromptMessage)
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 10) {
+                if let openBrowserSettings {
+                    WhenHovered { isHovered in
+                        Button("Set up", action: openBrowserSettings)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.text)
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .background(isHovered ? theme.raisedHover : theme.raised, in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.hairline))
+                            .buttonStyle(.plain)
+                    }
+                }
+                Button("Keep headless") {
+                    browserModel.markSetupDecided()
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(theme.secondaryText)
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, 23)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.bubble, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.bubbleEdge))
+    }
 
     private func notice(_ text: String, _ theme: Theme) -> some View {
         Text(text)

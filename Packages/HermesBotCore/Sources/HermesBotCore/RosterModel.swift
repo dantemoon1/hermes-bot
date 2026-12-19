@@ -31,6 +31,10 @@ public final class RosterModel {
     @ObservationIgnored private var retrying = false
     /// Settings → Plugins for this connection, kept past Settings closing so a restart owed is not forgotten.
     @ObservationIgnored var plugins: PluginsModel?
+    /// Settings → Browser for this connection, kept across Settings visits so the row summary and installs stay current.
+    /// Shared across Settings → Browser and the quiet first-browser-use prompt for the current gateway session.
+    var browserSettings: BrowserSettingsModel?
+    @ObservationIgnored var browserCheckTask: Task<Void, Never>?
     private var retryableLaunch = false
 
     private func interrupted(in load: Int) {
@@ -201,7 +205,7 @@ public final class RosterModel {
         didSet {
             if oldValue !== client {
                 readyClient = nil
-                macLink.reset()
+                macLink.reset(preserveBrowser: true)
                 oldValue?.setBeforeOpenChat(nil)
                 client?.setBeforeOpenChat { [weak self] current, session, profile in
                     await self?.reattachPhoneTurns(on: current, session: session, profile: profile)
@@ -285,6 +289,13 @@ public final class RosterModel {
     /// Pending `hermie_phone` turn grants whose socket dropped mid-turn (e.g. phone locked
     /// right after sending). Re-registered on the reconnected client before `session.resume`
     /// so the bot's waiting phone-tool call succeeds once the user unlocks or taps the push.
+    /// Optional iOS hook invoked on sign-out to wipe per-bot `WKWebsiteDataStore` caches for the signed-out gateway.
+    /// Returns any profile names whose store removal failed so callers can retain them for retry.
+    @ObservationIgnored public var onClearPhoneBrowserData: (@MainActor (_ scopeKey: String, _ profiles: [String]) async -> Set<String>)?
+    /// Remembered `DeviceAccess` folder so even an offline sign-out (when `deviceConnections == nil`)
+    /// can still discover and wipe persisted phone-browser scopes cleanly.
+    @ObservationIgnored public var deviceAccessFolder: URL?
+
     private struct ResumablePhoneTurn {
         let id: String
         let session: String
@@ -294,22 +305,32 @@ public final class RosterModel {
         weak var chat: ChatModel?
         let load: Int
         let turnNumber: Int
+        let isBrowser: Bool
         let expires: ContinuousClock.Instant
     }
     private var resumablePhoneTurns: [String: [ResumablePhoneTurn]] = [:]
 
     func preservePhoneTurns(
-        _ ids: [String], session: String, storedChat: BotChat, profile: String,
+        _ ids: [String], browserIDs: [String] = [], session: String, storedChat: BotChat, profile: String,
         target: ChatTarget, chat: ChatModel, turnNumber: Int, append: Bool = false
     ) {
-        guard !ids.isEmpty, phase == .loaded else { return }
-        let deadline = ContinuousClock.now + .seconds(90)
-        let fresh = ids.map { id in
+        guard (!ids.isEmpty || !browserIDs.isEmpty), phase == .loaded else { return }
+        let phoneDeadline = ContinuousClock.now + .seconds(90)
+        let browserDeadline = ContinuousClock.now + .seconds(300)
+        var fresh = ids.map { id in
             ResumablePhoneTurn(
                 id: id, session: session, storedChat: storedChat, profile: profile,
-                target: target, chat: chat, load: loadCount, turnNumber: turnNumber, expires: deadline
+                target: target, chat: chat, load: loadCount, turnNumber: turnNumber,
+                isBrowser: false, expires: phoneDeadline
             )
         }
+        fresh.append(contentsOf: browserIDs.map { id in
+            ResumablePhoneTurn(
+                id: id, session: session, storedChat: storedChat, profile: profile,
+                target: target, chat: chat, load: loadCount, turnNumber: turnNumber,
+                isBrowser: true, expires: browserDeadline
+            )
+        })
         if append, var existing = resumablePhoneTurns[target.key] {
             let known = Set(existing.map(\.id))
             existing.append(contentsOf: fresh.filter { !known.contains($0.id) })
@@ -327,7 +348,11 @@ public final class RosterModel {
         guard let dropped = resumablePhoneTurns.removeValue(forKey: chatKey) else { return }
         if let current = client {
             for entry in dropped {
-                Task { await current.expirePhoneTool(entry.id) }
+                if entry.isBrowser {
+                    Task { await current.expirePhoneBrowserTool(entry.id) }
+                } else {
+                    Task { await current.expirePhoneTool(entry.id) }
+                }
             }
         }
     }
@@ -358,7 +383,11 @@ public final class RosterModel {
                 return self.loadCount == load && self.webClient === client && ContinuousClock.now < expires &&
                     chat.matchesPhoneResume(turnNumber: turnNumber, target: target, in: self)
             }
-            if let tool = connections.tool(id: entry.id, client: client, current: current) {
+            if entry.isBrowser {
+                if let tool = connections.phoneBrowserTool(id: entry.id, client: client, current: current) {
+                    await client.registerPhoneBrowserTool(tool, session: entry.session, profile: entry.profile)
+                }
+            } else if let tool = connections.tool(id: entry.id, client: client, current: current) {
                 await client.registerPhoneTool(tool, session: entry.session, profile: entry.profile)
             }
         }
@@ -1008,6 +1037,7 @@ public final class RosterModel {
                 guard installAttempt == attempt, !installSettled else { return }
                 _ = settle(.failed(stage: "Starting Hermes", reason: failure.text, lastLine: ""))
             } else {
+                await applyFreshMacBrowserDefault()
                 _ = settle(.idle)
             }
         } catch HermesInstaller.Failure.cancelled {
@@ -2866,7 +2896,7 @@ public final class RosterModel {
             failingOver = nil
             failoverAt = nil
         }
-        macLink.reset()
+        macLink.reset(preserveBrowser: true)
         resumablePhoneTurns.removeAll()
         deviceConnections?.deactivate()
         deviceConnections = nil
@@ -4784,17 +4814,141 @@ public final class RosterModel {
             onSignOutCacheScope?(scope)
         }
         macLink.reset(forget: true)
-        if let file = deviceConnections?.file { try? FileManager.default.removeItem(at: file) }
+
+        // Capture ONLY the departing gateway account's DeviceAccess targets BEFORE disconnecting
+        // or clearing Keychain, using local cached metadata for DeviceAccess lookup so sign-out
+        // adds no extra network RPC or DNS lookup on top of existing connection cleanup.
+        let departingConnections = deviceConnections
+        let clientInstallID = await webClient?.installID
+        let departingKey = departingConnections?.file?.lastPathComponent
+            ?? store.deviceAccessKey
+        let departingInstallID = departingConnections?.gatewayInstallID
+            ?? clientInstallID
+            ?? store.deviceInstallID
+        let departingAccount = departingConnections?.gatewayAccount ?? store.deviceAccount
+        let accessFolder = departingConnections?.file?.deletingLastPathComponent() ?? deviceAccessFolder
+
+        struct DepartingBrowserTarget {
+            let file: URL?
+            let scopeKey: String
+            let profiles: [String]
+            let pendingWipes: [DeviceConnections.PendingBrowserWipe]
+            let installID: String?
+            let account: String?
+        }
+        var targets: [DepartingBrowserTarget] = []
+        var seenFiles: Set<URL> = []
+        if let connections = departingConnections, !connections.isSample {
+            let standardized = connections.file?.standardizedFileURL
+            if let standardized { seenFiles.insert(standardized) }
+            targets.append(DepartingBrowserTarget(
+                file: connections.file,
+                scopeKey: connections.scopeKey,
+                profiles: Array(connections.phoneBrowserProfiles),
+                pendingWipes: connections.pendingBrowserWipes,
+                installID: departingInstallID,
+                account: departingAccount
+            ))
+        }
+        if let folder = accessFolder,
+           let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+            for file in files {
+                let standardized = file.standardizedFileURL
+                if seenFiles.contains(standardized) { continue }
+                let matchesKey = departingKey != nil && file.lastPathComponent == departingKey
+                let record = DeviceConnections.readPersistedBrowserRecord(from: file)
+                // Only match sibling LAN/Tailscale origin files for signed-in accounts when BOTH
+                // installID and account are non-empty, equal, and NOT the shared "Token account" label
+                // (token accounts already share one install-scoped `identity.key`).
+                let matchesInstallAccount: Bool = {
+                    guard let recInstall = record?.installID, !recInstall.isEmpty,
+                          let depInstall = departingInstallID, !depInstall.isEmpty,
+                          recInstall == depInstall,
+                          let recAcc = record?.account, !recAcc.isEmpty,
+                          let depAcc = departingAccount, !depAcc.isEmpty,
+                          recAcc != "Token account", depAcc != "Token account" else { return false }
+                    return recAcc == depAcc
+                }()
+                guard matchesKey || matchesInstallAccount else { continue }
+                seenFiles.insert(standardized)
+                if let record {
+                    targets.append(DepartingBrowserTarget(
+                        file: file,
+                        scopeKey: record.scopeKey,
+                        profiles: record.profiles,
+                        pendingWipes: record.pendingWipes,
+                        installID: record.installID ?? departingInstallID,
+                        account: record.account ?? departingAccount
+                    ))
+                } else if matchesKey {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+
+        // Strip all device grants/writes on disk AND mark `pendingBrowserWipe = true` BEFORE any
+        // async wipe or reconnect so a force-quit can never revive old grants OR reopen old cookies.
+        for target in targets {
+            if let file = target.file {
+                if onClearPhoneBrowserData != nil {
+                    DeviceConnections.stripToPendingBrowserWipe(
+                        file: file,
+                        scopeKey: target.scopeKey,
+                        failedProfiles: Set(target.profiles),
+                        pendingWipes: target.pendingWipes,
+                        installID: target.installID,
+                        account: target.account
+                    )
+                } else {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+
+        // Disconnect and transition UI immediately before awaiting WebKit store cleanup.
         store.setLeftSynced(true)
         let old = forgetConnection()
         resetRegularChatsForSignOut()
         phase = .needsSetup
         findSavedConnections()
+
+        let clearHook = onClearPhoneBrowserData
         let clearing = Task { () -> Bool in
-            (try? await keeper.clear()) != nil
+            let keychainOK = (try? await keeper.clear()) != nil
+            if let clearHook {
+                for target in targets {
+                    let failed = await clearHook(target.scopeKey, target.profiles)
+                    var remainingPending: [DeviceConnections.PendingBrowserWipe] = []
+                    for extra in target.pendingWipes where extra.scopeKey != target.scopeKey {
+                        let extraFailed = await clearHook(extra.scopeKey, extra.profiles)
+                        if !extraFailed.isEmpty {
+                            remainingPending.append(DeviceConnections.PendingBrowserWipe(
+                                scopeKey: extra.scopeKey,
+                                profiles: Array(extraFailed).sorted()
+                            ))
+                        }
+                    }
+                    if let file = target.file {
+                        if failed.isEmpty && remainingPending.isEmpty {
+                            try? FileManager.default.removeItem(at: file)
+                        } else {
+                            DeviceConnections.stripToPendingBrowserWipe(
+                                file: file,
+                                scopeKey: target.scopeKey,
+                                failedProfiles: failed,
+                                pendingWipes: remainingPending,
+                                installID: target.installID,
+                                account: target.account
+                            )
+                        }
+                    }
+                }
+            }
+            return keychainOK
         }
-        // Setup waits for this before it saves; see `setUp`.
+        // Setup waits for BOTH Keychain clear and bounded WebKit/file cleanup before saving a new connection.
         self.clearing = Task { _ = await clearing.value }
+
         let cleared = await clearing.value
         // Said only while setup is still what is on screen: a gateway connected since then
         // has its own token, safely saved after this finished.

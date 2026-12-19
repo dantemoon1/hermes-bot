@@ -97,6 +97,62 @@ public struct PhoneTool: Sendable {
     }
 }
 
+/// Structured parameters for an in-app iPhone/iPad WKWebView browser action (`hermie_phone_browser`).
+public struct PhoneBrowserRequest: Sendable, Equatable {
+    public let action: String
+    public let url: String?
+    public let ref: String?
+    public let text: String?
+    public let key: String?
+    public let direction: String?
+    public let clear: Bool
+    public let submit: Bool
+    public let waitMs: Int?
+    public let sessionID: String
+    public let profile: String
+    public let call: UUID
+
+    public init(
+        action: String,
+        url: String? = nil,
+        ref: String? = nil,
+        text: String? = nil,
+        key: String? = nil,
+        direction: String? = nil,
+        clear: Bool = true,
+        submit: Bool = false,
+        waitMs: Int? = nil,
+        sessionID: String = "",
+        profile: String = "default",
+        call: UUID
+    ) {
+        self.action = action
+        self.url = url
+        self.ref = ref
+        self.text = text
+        self.key = key
+        self.direction = direction
+        self.clear = clear
+        self.submit = submit
+        self.waitMs = waitMs
+        self.sessionID = sessionID
+        self.profile = profile
+        self.call = call
+    }
+}
+
+/// Capability for one visible chat turn on an open iPhone/iPad using its in-app WKWebView.
+public struct PhoneBrowserTool: Sendable {
+    /// 1 MiB ceiling so JPEG screenshot captures fit comfortably without blowing memory.
+    public static let maxAnswerBytes = 1_048_576
+    public let id: String
+    public let execute: @MainActor @Sendable (PhoneBrowserRequest) async -> String?
+    public init(id: String = UUID().uuidString, execute: @escaping @MainActor @Sendable (PhoneBrowserRequest) async -> String?) {
+        self.id = id
+        self.execute = execute
+    }
+}
+
 /// Never encoded in the prompt. Only a matching request on the original
 /// websocket can take the short-lived answer.
 public struct DeviceRead: Sendable {
@@ -440,7 +496,7 @@ extension GatewayClient {
     @discardableResult
     public func send(
         _ text: String, in chat: LiveChat, profile: String, pictures: [StagedPicture] = [], hidden: Bool = false,
-        rewinding: Rewind? = nil, fence: RewindFence? = nil, deviceOffer: JSONValue? = nil, deviceRead: DeviceRead? = nil, deviceGuide: Bool = false, macTool: MacTool? = nil, phoneTool: PhoneTool? = nil
+        rewinding: Rewind? = nil, fence: RewindFence? = nil, deviceOffer: JSONValue? = nil, deviceRead: DeviceRead? = nil, deviceGuide: Bool = false, macTool: MacTool? = nil, phoneTool: PhoneTool? = nil, phoneBrowserTool: PhoneBrowserTool? = nil
     ) async throws -> SendReceipt {
         if let rewinding, usesSessionAuthority { try await authorityRewind(rewinding, fence: fence, in: chat, profile: profile) }
         var params: [String: JSONValue] = [
@@ -456,28 +512,41 @@ extension GatewayClient {
         // does not know the field, so it is sent only where the gateway said it is wanted.
         let attachedMac = (usesSessionAuthority && !hidden) ? macTool : nil
         let attachedPhone = (usesSessionAuthority && !hidden) ? phoneTool : nil
+        let attachedPhoneBrowser = (usesSessionAuthority && !hidden) ? phoneBrowserTool : nil
         if let read = deviceRead {
             guard usesSessionAuthority else { throw GatewayError.unsupported(method: "plugin.hermie-device.describe") }
             var submission = "hermie-device-v1:" + read.id
             if let attachedPhone { submission += "+phone:" + attachedPhone.id }
+            if let attachedPhoneBrowser { submission += "+pbrowser:" + attachedPhoneBrowser.id }
             if let attachedMac { submission += "+mac:" + attachedMac.id }
             params["submission_id"] = .string(submission)
             deviceReads[read.id] = (chat.sessionID, profile, read)
             if let attachedPhone { phoneTurns[attachedPhone.id] = (chat.sessionID, profile, attachedPhone, []) }
+            if let attachedPhoneBrowser { phoneBrowserTurns[attachedPhoneBrowser.id] = (chat.sessionID, profile, attachedPhoneBrowser, []) }
             if let attachedMac { macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, []) }
         } else if usesSessionAuthority {
             if deviceGuide {
                 var submission = "hermie-guide-v1:" + UUID().uuidString
                 if let attachedPhone { submission += "+phone:" + attachedPhone.id }
+                if let attachedPhoneBrowser { submission += "+pbrowser:" + attachedPhoneBrowser.id }
                 if let attachedMac { submission += "+mac:" + attachedMac.id }
                 params["submission_id"] = .string(submission)
                 if let attachedPhone { phoneTurns[attachedPhone.id] = (chat.sessionID, profile, attachedPhone, []) }
+                if let attachedPhoneBrowser { phoneBrowserTurns[attachedPhoneBrowser.id] = (chat.sessionID, profile, attachedPhoneBrowser, []) }
                 if let attachedMac { macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, []) }
             } else if let attachedPhone {
                 var submission = "hermie-phone-v1:" + attachedPhone.id
+                if let attachedPhoneBrowser { submission += "+pbrowser:" + attachedPhoneBrowser.id }
                 if let attachedMac { submission += "+mac:" + attachedMac.id }
                 params["submission_id"] = .string(submission)
                 phoneTurns[attachedPhone.id] = (chat.sessionID, profile, attachedPhone, [])
+                if let attachedPhoneBrowser { phoneBrowserTurns[attachedPhoneBrowser.id] = (chat.sessionID, profile, attachedPhoneBrowser, []) }
+                if let attachedMac { macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, []) }
+            } else if let attachedPhoneBrowser {
+                var submission = "hermie-pbrowser-v1:" + attachedPhoneBrowser.id
+                if let attachedMac { submission += "+mac:" + attachedMac.id }
+                params["submission_id"] = .string(submission)
+                phoneBrowserTurns[attachedPhoneBrowser.id] = (chat.sessionID, profile, attachedPhoneBrowser, [])
                 if let attachedMac { macTurns[attachedMac.id] = (chat.sessionID, profile, attachedMac, []) }
             } else if let attachedMac {
                 params["submission_id"] = .string("hermie-mac-v1:" + attachedMac.id)
@@ -501,6 +570,7 @@ extension GatewayClient {
         catch {
             if let attachedMac { expireMacTool(attachedMac.id) }
             if let attachedPhone { expirePhoneTool(attachedPhone.id) }
+            if let attachedPhoneBrowser { expirePhoneBrowserTool(attachedPhoneBrowser.id) }
             if let deviceRead { deviceReads[deviceRead.id] = nil }
             throw error
         }
@@ -511,6 +581,8 @@ extension GatewayClient {
             result["status"] == .string("redirected") { expireMacTool(attachedMac.id) }
         if let attachedPhone, result["voice_stopped"] == .bool(true) || result["status"] == .string("steered") ||
             result["status"] == .string("redirected") { expirePhoneTool(attachedPhone.id) }
+        if let attachedPhoneBrowser, result["voice_stopped"] == .bool(true) || result["status"] == .string("steered") ||
+            result["status"] == .string("redirected") { expirePhoneBrowserTool(attachedPhoneBrowser.id) }
         // The bot's voice chat was ended instead, and nothing was queued.
         if result["voice_stopped"] == .bool(true) {
             throw GatewayError.rejected(code: 4090, message: "The bot's voice chat was ended instead. Nothing was sent.")

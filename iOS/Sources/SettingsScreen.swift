@@ -40,6 +40,7 @@ struct SettingsScreen: View {
     @State private var isConfirmingSignOut = false
     /// Kept while Settings is open, so a restart owed is still shown after going back.
     @State private var plugins: PluginsModel?
+    @State private var browser: BrowserSettingsModel?
     @State private var isConfirmingNeverAsk = false
     @State private var diagnosticsSnapshot: DiagnosticsSnapshot?
     private let telemetry = TelemetryModel.shared
@@ -81,6 +82,17 @@ struct SettingsScreen: View {
                         }
                     }
                     if roster.phase == .loaded {
+                        NavigationLink { PhoneBrowserSettings(roster: roster, model: $browser) } label: {
+                            let summary: String? = {
+                                if browser?.macBrowserRoutingEnabled == true { return browser?.settingsSummary }
+                                if roster.deviceConnections?.phoneBrowserEnabled == true,
+                                   roster.deviceConnections?.gatewaySupportsPhoneBrowser == true {
+                                    return "This \(Device.name)"
+                                }
+                                return browser?.settingsSummary
+                            }()
+                            row(.browser, "Browser", value: summary)
+                        }
                         NavigationLink { PhonePluginsSettings(roster: roster, model: $plugins) } label: { row(.plugins, "Plugins") }
                         NavigationLink { walletPage(theme) } label: { row(.wallet, "Wallet") }
                     }
@@ -135,9 +147,12 @@ struct SettingsScreen: View {
         // Read when Settings opens, again once the roster finishes loading, and quietly
         // checked again while it stays open, so bots or modes changed elsewhere cannot leave
         // a stale claim.
-        .task(id: roster.phase) {
-            guard roster.phase == .loaded else { return }
+        .task(id: "\(roster.phase)-\(roster.loadCount)-\(roster.recoveries)") {
+            guard roster.phase == .loaded else { browser = nil; return }
+            if browser?.isCurrentConnection != true { browser = roster.browserSettingsModel() }
+            async let loadBrowser: Void = browser?.load() ?? ()
             await roster.readApprovals()
+            await loadBrowser
             while !Task.isCancelled {
                 try? await Task.sleep(for: roster.approvalsRecheckInterval)
                 guard !Task.isCancelled else { return }

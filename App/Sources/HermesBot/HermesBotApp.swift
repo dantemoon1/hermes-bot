@@ -91,7 +91,7 @@ struct HermesBotApp: App {
                                 isBotsCompact = was
                             }
                             if wanted == "newgroup" { panel = .newGroup }
-                            if wanted == "settings" { panel = .settings }
+                            if wanted == "settings" { panel = .settings() }
                             if wanted == "provider" { roster.addProvider() }
                         }
                         .task {
@@ -135,7 +135,7 @@ struct HermesBotApp: App {
                 }
             }
             CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { panel = .settings }
+                Button("Settings…") { panel = .settings() }
                     .keyboardShortcut(",")
                     .disabled(roster.setupCoversWindow || roster.isMakingBot)
             }
@@ -322,7 +322,7 @@ struct MainWindow: View {
                                 SpacesPanel(roster: roster, previews: previews, initial: initial,
                                             close: { self.panel = nil })
                                     .id(opening)
-                            case .settings: SettingsView(roster: roster) { self.panel = nil }
+                            case .settings(let page): SettingsView(roster: roster, page: page) { self.panel = nil }
                             case .shortcuts: ShortcutsView { self.panel = nil }
                             // Closes itself only: by the time a bot is made, another panel may be up.
                             case .newBot: NewBotView(roster: roster) { if self.panel == .newBot { self.panel = nil } }.id(roster.loadCount)
@@ -342,7 +342,7 @@ struct MainWindow: View {
                                     case .newBot: self.panel = .newBot
                                     case .newChat: roster.startNewRegularChat()
                                     case .switchMode(let mode): roster.appMode = mode
-                                    case .settings: self.panel = .settings
+                                    case .settings: self.panel = .settings()
                                     case .details: showsDetails.toggle()
                                     case .rename:
                                         if roster.currentTarget?.isDraft != true {
@@ -576,7 +576,7 @@ struct MainWindow: View {
             // Where the person is to sign in again, whichever list was up says so.
             if roster.appMode == .bots || roster.isToSignInAgain {
                 RosterView(
-                    roster: roster, openSettings: { panel = .settings }, newBot: { panel = .newBot }, search: { panel = .search },
+                    roster: roster, openSettings: { panel = .settings() }, newBot: { panel = .newBot }, search: { panel = .search },
                     rename: { bot in
                         roster.selectedID = bot.id
                         renameAsks += 1
@@ -609,7 +609,7 @@ struct MainWindow: View {
             } else if !hidesChatsSidebar {
                 ChatsSidebarView(
                     roster: roster,
-                    openSettings: { panel = .settings },
+                    openSettings: { panel = .settings() },
                     search: { panel = .search },
                     rename: { chat in
                         roster.selectRegularChat(chat.id)
@@ -650,7 +650,12 @@ struct MainWindow: View {
                     .padding(.horizontal, 24)
                 }
                 if let target = roster.currentTarget {
-                    ChatView(target: target, roster: roster, reactionPicker: $reactionPicker)
+                    ChatView(
+                        target: target,
+                        roster: roster,
+                        reactionPicker: $reactionPicker,
+                        openBrowserSettings: { panel = .settings(.browser) }
+                    )
                         // A fresh view per chat; draft promotion keeps its `viewID`.
                         .id(roster.chat(for: target).viewID)
                         .environment(\.pillWidth, target.isDraft ? 0 : pillWidth)
@@ -868,7 +873,7 @@ struct ChatPill: View {
 
 /// What can be open over the window.
 enum Panel: Equatable {
-    case settings
+    case settings(SettingsPage = .server)
     case newBot
     case newGroup
     case search

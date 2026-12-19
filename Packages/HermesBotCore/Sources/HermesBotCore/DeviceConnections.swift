@@ -14,6 +14,7 @@ public final class DeviceConnections {
     public enum Access: String, Sendable { case available, connected, denied, unavailable, off }
 
     public typealias PhoneToolHandler = @MainActor @Sendable (PhoneToolRequest, @escaping @MainActor @Sendable () -> Bool) async -> String?
+    public typealias PhoneBrowserHandler = @MainActor @Sendable (PhoneBrowserRequest, @escaping @MainActor @Sendable () -> Bool) async -> String?
 
     private var permissions: [Source: Permission] = [:]
     var choices: [Source: Bool] = [:]
@@ -24,15 +25,50 @@ public final class DeviceConnections {
     /// Live native iPhone/iPad handler for the `hermie_phone` tool. When both this handler and
     /// `gatewaySupportsPhoneTool` are active, ordinary chat messages go straight to the bot.
     @ObservationIgnored public var phoneToolHandler: PhoneToolHandler?
+    /// Live native iPhone/iPad handler for the `hermie_phone_browser` WKWebView tool (`0.14.0+`).
+    @ObservationIgnored public var phoneBrowserHandler: PhoneBrowserHandler?
+    /// Invoked immediately when phone browsing is turned off, the app backgrounds, or the scope deactivates.
+    /// Passes `(scopeKey, closeLiveViews)` — `closeLiveViews` is true on disable/scope-switch/sign-out and
+    /// false on temporary backgrounding so a user's open tab state can still be inspected if they return.
+    @ObservationIgnored public var onPhoneBrowserDisabled: (@MainActor (_ scopeKey: String, _ closeLiveViews: Bool) -> Void)?
     /// True when the connected gateway plugin advertises `hermie_phone` (`0.10.0+`).
     /// Keeps older `0.9.1` gateways working with plain `hermie-mac-v1:` and local fallback.
     public internal(set) var gatewaySupportsPhoneTool = false
+    /// True when the connected gateway plugin advertises `phone_browser` (`0.14.0+`).
+    public internal(set) var gatewaySupportsPhoneBrowser = false
+    /// User opt-in for "Use This iPhone While Open" (default OFF, scoped per gateway install).
+    public internal(set) var phoneBrowserEnabled = false
+    var pendingPhoneBrowserEnabled: Bool?
+    public struct PendingBrowserWipe: Codable, Sendable, Equatable {
+        public let scopeKey: String
+        public let profiles: [String]
+
+        public init(scopeKey: String, profiles: [String]) {
+            self.scopeKey = scopeKey
+            self.profiles = profiles
+        }
+    }
+
+    /// Bot profiles that have created a persistent `WKWebsiteDataStore` under this gateway scope.
+    public internal(set) var phoneBrowserProfiles: Set<String> = []
+    /// Retired `scopeKey`s awaiting disk cleanup (their active `scopeKey` was already rotated to a
+    /// brand-new empty store so old cookies can never be reopened even after a crash/force-quit).
+    public internal(set) var pendingBrowserWipes: [PendingBrowserWipe] = []
     public var phoneToolEnabled: Bool { phoneToolHandler != nil && gatewaySupportsPhoneTool }
+    public var canAttachPhoneBrowser: Bool {
+        live && !isSample && active && phoneBrowserEnabled && gatewaySupportsPhoneBrowser && phoneBrowserHandler != nil
+    }
     /// Persist only the namespace, never the source values. Removing the
     /// account file also retires the old on-device choices on re-pairing.
     public internal(set) var scopeKey = UUID().uuidString
     public var active = true {
-        didSet { if !active && oldValue { generation += 1; companion?.cancelAll() } }
+        didSet {
+            if !active && oldValue {
+                generation += 1
+                companion?.cancelAll()
+                onPhoneBrowserDisabled?(scopeKey, false)
+            }
+        }
     }
     private(set) var generation = 0
     public var finishedSetup = false { didSet { if finishedSetup { _ = persist() } } }
@@ -46,12 +82,81 @@ public final class DeviceConnections {
     public func limited(_ source: Source) -> Bool { permissions[source] == .limited }
     public internal(set) var requesting: Source?
     var file: URL?
+    var gatewayInstallID: String?
+    var gatewayAccount: String?
     var writes: [String: DeviceWrite] = [:]
     var live = true
 
     func deactivate() {
         live = false
         active = false
+        onPhoneBrowserDisabled?(scopeKey, true)
+    }
+
+    public func setPhoneBrowserEnabled(_ enabled: Bool) {
+        guard live, !isSample, phoneBrowserEnabled != enabled else { return }
+        phoneBrowserEnabled = enabled
+        if pluginPending { pendingPhoneBrowserEnabled = enabled }
+        if !enabled {
+            persistRevocation()
+            onPhoneBrowserDisabled?(scopeKey, true)
+        } else {
+            _ = persist()
+        }
+    }
+
+    public func recordPhoneBrowserProfile(_ profile: String) {
+        let trimmed = profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard live, !isSample, !trimmed.isEmpty else { return }
+        if phoneBrowserProfiles.insert(trimmed).inserted {
+            _ = persist()
+        }
+    }
+
+    public func clearPhoneBrowserProfiles(keeping failed: Set<String> = []) {
+        guard live, !isSample else { return }
+        if phoneBrowserProfiles != failed {
+            phoneBrowserProfiles = failed
+            _ = persist()
+        }
+    }
+
+    /// Immediately retires the current `scopeKey` and mints a fresh empty `scopeKey` on disk,
+    /// closing live tabs for the old scope so subsequent browsing can NEVER see old cookies even
+    /// if WebKit cleanup hangs or the app is force-quit mid-wipe.
+    @discardableResult
+    public func rotatePhoneBrowserScope() -> (oldScopeKey: String, oldProfiles: [String]) {
+        let oldScope = scopeKey
+        let oldProfiles = Array(phoneBrowserProfiles).sorted()
+        guard live, !isSample else { return (oldScope, oldProfiles) }
+        scopeKey = UUID().uuidString
+        phoneBrowserProfiles.removeAll()
+        if !pendingBrowserWipes.contains(where: { $0.scopeKey == oldScope }) {
+            pendingBrowserWipes.append(PendingBrowserWipe(scopeKey: oldScope, profiles: oldProfiles))
+        }
+        if !persist() {
+            // Fail closed: if the rotated scope cannot be saved, remove the old access file
+            // so the retired scopeKey and its cookies can never be restored on next launch.
+            persistRevocation()
+        }
+        onPhoneBrowserDisabled?(oldScope, true)
+        return (oldScope, oldProfiles)
+    }
+
+    /// Records the outcome of cleaning up a retired `scopeKey` from disk.
+    public func finishPendingBrowserWipe(scopeKey retiredScope: String, remainingProfiles: Set<String>) {
+        guard live, !isSample else { return }
+        if remainingProfiles.isEmpty {
+            pendingBrowserWipes.removeAll { $0.scopeKey == retiredScope }
+        } else {
+            let sorted = Array(remainingProfiles).sorted()
+            if let idx = pendingBrowserWipes.firstIndex(where: { $0.scopeKey == retiredScope }) {
+                pendingBrowserWipes[idx] = PendingBrowserWipe(scopeKey: retiredScope, profiles: sorted)
+            } else {
+                pendingBrowserWipes.append(PendingBrowserWipe(scopeKey: retiredScope, profiles: sorted))
+            }
+        }
+        _ = persist()
     }
     public func disconnect(_ source: Source) {
         choose(source, enabled: false)
@@ -106,6 +211,47 @@ public final class DeviceConnections {
                   expectedKey == nil || after.key == expectedKey else { return nil }
             return answer
         }
+    }
+
+    func phoneBrowserTool(id: String = UUID().uuidString, client: GatewayClient, current: @escaping @MainActor @Sendable () -> Bool) -> PhoneBrowserTool? {
+        guard canAttachPhoneBrowser, let handler = phoneBrowserHandler else { return nil }
+        let expectedKey = file?.lastPathComponent
+        let preExecutionRefusal = #"{"ok":false,"error":"phone_backgrounded","fallback":"server","dispatched":false,"message":"Hermie is not open in the foreground or phone browsing is off."}"#
+        return PhoneBrowserTool(id: id) { [weak self, weak client] request in
+            guard let self, let client, live, !isSample, active, phoneBrowserEnabled,
+                  current(), !Task.isCancelled else {
+                return preExecutionRefusal
+            }
+            guard await client.usesSessionAuthority,
+                  let identity = await client.deviceIdentity(), identity.trusted else {
+                return preExecutionRefusal
+            }
+            if let expectedKey, identity.key != expectedKey { return preExecutionRefusal }
+            let expectedScope = scopeKey
+            let stillValid: @MainActor @Sendable () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return live && !isSample && active && phoneBrowserEnabled && scopeKey == expectedScope
+                    && current() && !Task.isCancelled
+            }
+            let answer = await handler(request, stillValid)
+            // Preserve confirmed pre-execution refusals (`dispatched: false` + `fallback: "server"`)
+            // even if the app backgrounded while queued so the gateway can safely fall back to server.
+            if let answer, Self.isConfirmedPreExecutionFallback(answer) {
+                return answer
+            }
+            guard stillValid(),
+                  let after = await client.deviceIdentity(), after.trusted,
+                  expectedKey == nil || after.key == expectedKey else { return nil }
+            return answer
+        }
+    }
+
+    private static func isConfirmedPreExecutionFallback(_ raw: String) -> Bool {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (obj["ok"] as? Bool) == false
+            && (obj["dispatched"] as? Bool) == false
+            && (obj["fallback"] as? String) == "server"
     }
 
     // The 6A simulator fixture keeps fictional grants and reminders in memory.

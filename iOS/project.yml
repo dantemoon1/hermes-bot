@@ -75,9 +75,10 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         # A gateway is the person's own server: https anywhere, plain http on the local
-        # network and over Tailscale.
+        # network and over Tailscale. WKWebView web content also allows plain http sites.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoadsInWebContent: true
           NSExceptionDomains:
             ts.net:
               NSIncludesSubdomains: true
